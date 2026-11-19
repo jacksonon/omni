@@ -69,6 +69,8 @@ export interface Row {
   tokensIdx?: number;
   /** 审批卡片的 id（state.approval；点击「批准/拒绝」区域用） */
   approvalId?: number;
+  /** 审批卡片的「[y] 批准 [n] 拒绝」提示行（仅点击该行才解析批准/拒绝，点正文不误批） */
+  approvalHint?: boolean;
   /** 本行内的可点击本地文件链接（行内代码里的真实文件路径）：{ 行内起始列, 显示宽度, 绝对路径 } */
   fileLinks?: { col: number; width: number; path: string }[];
   /** 菜单面板行的选项下标（menuPanelRows 窗口内选项行；标题/提示/底边行 = undefined，点击忽略） */
@@ -263,7 +265,7 @@ function toolCardRow(line: ToolCardLine, status: ToolStatus, theme: TuiTheme, to
       return { text: '', style: {} };
     }
     const contentStyle = toolRowStyle(line.role, status, theme);
-    if (line.text.includes('● Bash') || line.text.startsWith('$ ') || line.text.trim().startsWith('$')) {
+    if (line.role === 'cmd' && (line.text.includes('● Bash') || line.text.startsWith('$ ') || line.text.trim().startsWith('$'))) {
       const match = line.text.match(/^(\s*)(\$|●\s*Bash)(\s*)(.*)$/);
       if (match) {
         const [, sp1, prompt, sp2, cmd] = match;
@@ -338,7 +340,12 @@ export function modelMenuRows(menu: TuiMenu, contentWidth: number, lang: TuiLang
   let top = Math.max(0, Math.min(menu.scrollTop, maxTop));
   if (menu.selectedIndex < top) top = menu.selectedIndex;
   else if (menu.selectedIndex >= top + win) top = menu.selectedIndex - win + 1;
+  // 选中项位于窗口首行且前一项是分组头：连带拉入分组头，避免组头孤立在视口外
+  if (win >= 2 && top > 0 && menu.selectedIndex === top && menu.options[top - 1]?.group) {
+    top -= 1;
+  }
   menu.scrollTop = top;
+  menu.window = win;
   const line = (text: string, fg = theme.suggestText, bg = theme.suggestBg, bold = false): Row => ({
     text: flatPanelLine(text, contentWidth),
     style: {},
@@ -396,10 +403,15 @@ export function menuPanelRows(
   const win = maxVisible === undefined ? menu.options.length : Math.max(1, Math.min(maxVisible, menu.options.length));
   // 滚动位置收敛：选中项必须保持在窗口内（交互层已维护，这里兜底外部状态变更）
   const maxTop = Math.max(0, menu.options.length - win);
-  let top = Math.min(menu.scrollTop ?? 0, maxTop);
+  let top = Math.max(0, Math.min(menu.scrollTop ?? 0, maxTop));
   if (menu.selectedIndex < top) top = menu.selectedIndex;
   else if (menu.selectedIndex >= top + win) top = Math.max(0, Math.min(maxTop, menu.selectedIndex - win + 1));
+  // 选中项位于窗口首行且前一项是分组头：连带拉入分组头，避免组头孤立在视口外
+  if (win >= 2 && top > 0 && menu.selectedIndex === top && menu.options[top - 1]?.group) {
+    top -= 1;
+  }
   menu.scrollTop = top;
+  menu.window = win;
   const above = top; // 窗口上方还有的项数
   const below = Math.max(0, menu.options.length - (top + win)); // 窗口下方还有的项数
   // 顶部留白行（空格，空文本高度 0 不能用）：标题不贴面板顶边（用户要求）
@@ -487,9 +499,9 @@ export function cmdPanelRows(panel: CmdPanel, contentWidth: number, footerTop: n
 
 /**
  * 工具调用审批卡片（安全护栏）：`state.approval` 非空时渲染。
- * 与工具卡片同款圆角方框：标题行 `╭─ 需要审批 ─╮` + 工具/原因 + 批准/拒绝按钮行。
- * 点击左侧区域批准、右侧区域拒绝（approvalId 标记整卡，startTui 按点击 x 列判定）；
- * 键盘：y/Enter 批准、n/Esc 拒绝（interactive.ts 在 state.approval 时拦截）。
+ * 与工具卡片同款圆角方框：标题行 `╭─ 需要审批 ─╮` + 工具/摘要/原因（多行自动折行并封顶）+ 批准/拒绝提示行。
+ * 点击提示行 `[y]` 区域批准、`[n]` 及右侧区域拒绝（点正文行不误批）；
+ * 键盘：仅 `y` 批准，`n`/`Enter`/`Esc` 均安全拒绝（fail-safe）。
  */
 export function approvalPanelRows(
   approval: { tool: string; summary: string; reason: string },
@@ -497,13 +509,35 @@ export function approvalPanelRows(
   lang: TuiLang = 'zh'
 ): Row[] {
   const inner = cardInnerWidth(contentWidth);
+  const wrapW = Math.max(4, inner - 1);
   const rows: Row[] = [{ text: `╭${'─'.repeat(inner)}╮`, style: { fg: 'yellow' } }];
   rows.push({ text: cardContentLine(tf(lang, 'approval.tool', { tool: approval.tool }), inner), style: { bold: true } });
-  rows.push({ text: cardContentLine(approval.summary, inner), style: { dim: true } });
-  rows.push({ text: cardContentLine(tf(lang, 'approval.reason', { reason: approval.reason }), inner), style: { dim: true } });
+  const MAX_SUMMARY_LINES = 4;
+  const summaryLines: string[] = [];
+  for (const seg of approval.summary.split('\n')) {
+    for (const w of wrapText(seg, wrapW)) summaryLines.push(w);
+  }
+  const cappedSummary = summaryLines.length > MAX_SUMMARY_LINES
+    ? [...summaryLines.slice(0, MAX_SUMMARY_LINES - 1), '…']
+    : summaryLines;
+  for (const line of cappedSummary) {
+    rows.push({ text: cardContentLine(line, inner), style: { dim: true } });
+  }
+  const MAX_REASON_LINES = 10;
+  const reasonLines: string[] = [];
+  for (const seg of tf(lang, 'approval.reason', { reason: approval.reason }).split('\n')) {
+    for (const w of wrapText(seg, wrapW)) reasonLines.push(w);
+  }
+  const cappedReason = reasonLines.length > MAX_REASON_LINES
+    ? [...reasonLines.slice(0, MAX_REASON_LINES - 1), '…']
+    : reasonLines;
+  for (const line of cappedReason) {
+    rows.push({ text: cardContentLine(line, inner), style: { dim: true } });
+  }
   rows.push({
     text: cardContentLine(t(lang, 'approval.hint'), inner),
     style: { bold: true },
+    approvalHint: true,
   });
   rows.push({ text: cardBottomLine(inner), style: { fg: 'yellow' } });
   return rows;
@@ -617,7 +651,11 @@ export function buildBody(state: TuiState, width: number): Row[] {
       // 已有完整交互（问题/选项/自定义输入），流内只留一行 dim 问题记录——无底色，
       // 与其它非主要模块（思考/meta）融合
       if (line.card.name === 'ask_user') {
-        body.push({ text: line.card.summary, style: rowStyle('meta'), cardId: line.card.id });
+        for (const seg of line.card.summary.split('\n')) {
+          for (const r of wrapRow({ text: seg, style: rowStyle('meta'), cardId: line.card.id }, width)) {
+            body.push(r);
+          }
+        }
         continue;
       }
       // delegate 子代理结果卡：thought 式扁平渲染（对齐 thought/Web 透明卡——无底色块）：
@@ -653,14 +691,25 @@ export function buildBody(state: TuiState, width: number): Row[] {
           continue;
         }
         const dDur = sa.durationMs != null && sa.durationMs > 0 ? ` · ${formatToolDur(sa.durationMs)}` : '';
+        const headFixed = `  - ${dLabel}:`;
+        const statusPart = ` · ${dStatus}`;
+        const tailBudget = Math.max(4, width - visualWidth(headFixed));
+        const tailFull = `${statusPart}${dDur}`;
+        const tailTrunc = truncateToWidth(tailFull, tailBudget);
+        const statusFit = truncateToWidth(statusPart, tailBudget);
+        const durFit = visualWidth(tailFull) <= tailBudget
+          ? dDur
+          : visualWidth(statusPart) < tailBudget
+            ? truncateToWidth(dDur, Math.max(0, tailBudget - visualWidth(statusPart)))
+            : '';
         body.push({
-          text: `  - ${dLabel}: · ${dStatus}${dDur}`,
+          text: `${headFixed}${tailTrunc}`,
           style: {},
           chunks: [
             { text: '  - ', dim: true },
             { text: `${dLabel}:`, fg: 'yellow', bold: true },
-            { text: ` · ${dStatus}`, ...(dStrong ? { fg: theme.diffRem } : { dim: true }) },
-            ...(dDur ? [{ text: dDur, dim: true }] : []),
+            { text: statusFit, ...(dStrong ? { fg: theme.diffRem } : { dim: true }) },
+            ...(durFit ? [{ text: durFit, dim: true }] : []),
           ],
           cardId: line.card.id,
         });
@@ -755,15 +804,19 @@ export function buildBody(state: TuiState, width: number): Row[] {
       const isPlan = line.tokens.plan === true;
       const modeLabel = isPlan ? 'Plan' : 'Build';
       const modeFg = isPlan ? theme.modePlan : theme.modeBuild;
-      const buildText = `${modeLabel} · ${model}${durStr ? ` · ${durStr}` : ''}${ftStr}${rateStr}`;
+      const buildRest = truncateToWidth(
+        ` · ${model}${durStr ? ` · ${durStr}` : ''}${ftStr}${rateStr}`,
+        Math.max(4, width - visualWidth(modeLabel))
+      );
+      const buildText = `${modeLabel}${buildRest}`;
 
-      // 第一行：模式元信息（模式词用模式色，余段 dim）
+      // 第一行：模式元信息（模式词用模式色，余段 dim；窄屏截断防溢出）
       body.push({
         text: buildText,
         style: {},
         chunks: [
           { text: modeLabel, fg: modeFg, bold: true },
-          { text: ` · ${model}${durStr ? ` · ${durStr}` : ''}${ftStr}${rateStr}`, dim: true },
+          { text: buildRest, dim: true },
         ],
         tokensIdx: li,
       });
@@ -776,25 +829,29 @@ export function buildBody(state: TuiState, width: number): Row[] {
         tokensIdx: li,
       });
 
-      // 第二行：Tokens 汇总（展开时 -，收起时 +）
+      // 第二行：Tokens 汇总（展开时 -，收起时 +；窄屏截断防溢出）
       const prefix = line.tokens.expanded ? '- ' : '+ ';
       const stepCount = Math.max(1, usages.length);
       const sumNew = Math.max(0, sum.prompt - sum.cached);
       const sumTot = sum.prompt + sum.completion;
-      const tokensText = `${prefix}Tokens: ${stepCount} step${stepCount > 1 ? 's' : ''} · ${fmt(sumNew)} new · ${fmt(sum.cached)} cached · ${fmt(sumTot)} total`;
+      const tokensRest = truncateToWidth(
+        `${stepCount} step${stepCount > 1 ? 's' : ''} · ${fmt(sumNew)} new · ${fmt(sum.cached)} cached · ${fmt(sumTot)} total`,
+        Math.max(4, width - visualWidth(prefix) - visualWidth('Tokens: '))
+      );
+      const tokensText = `${prefix}Tokens: ${tokensRest}`;
       body.push({
         text: tokensText,
         style: {},
         chunks: [
           { text: prefix, dim: true },
           { text: 'Tokens: ', dim: true, bold: true },
-          { text: `${stepCount} step${stepCount > 1 ? 's' : ''} · ${fmt(sumNew)} new · ${fmt(sum.cached)} cached · ${fmt(sumTot)} total`, dim: true },
+          { text: tokensRest, dim: true },
         ],
         tokensIdx: li,
       });
 
       if (line.tokens.expanded) {
-        // 展开态：Step 表格严格对齐（固定列宽 + 表头/数据右对齐）
+        // 展开态：Step 表格严格对齐（固定列宽 + 表头/数据右对齐，窄视口截断防溢出）
         const colStep = 14;
         const colNew = 10;
         const colCached = 10;
@@ -804,7 +861,7 @@ export function buildBody(state: TuiState, width: number): Row[] {
         const hNew = 'New'.padStart(colNew);
         const hCached = 'Cached'.padStart(colCached);
         const hTotal = 'Total'.padStart(colTotal);
-        const headerText = `  ${hStep}${hNew}${hCached}${hTotal}`;
+        const headerText = truncateToWidth(`  ${hStep}${hNew}${hCached}${hTotal}`, Math.max(4, width));
 
         body.push({
           text: headerText,
@@ -824,7 +881,7 @@ export function buildBody(state: TuiState, width: number): Row[] {
           const dNew = fmt(uNew).padStart(colNew);
           const dCached = fmt(uCached).padStart(colCached);
           const dTotal = fmt(uTot).padStart(colTotal);
-          const rowText = `  ${dStep}${dNew}${dCached}${dTotal}`;
+          const rowText = truncateToWidth(`  ${dStep}${dNew}${dCached}${dTotal}`, Math.max(4, width));
 
           body.push({
             text: rowText,
@@ -918,9 +975,10 @@ export function buildBody(state: TuiState, width: number): Row[] {
   if (state.generating && body.length > 0) {
     const last = body[body.length - 1];
     if (last.cardId === undefined && last.approvalId === undefined) {
-      if (last.chunks && last.chunks.length > 0) {
-        // 行式 Markdown：追到最后一个片段的文本（StyledText 渲染用 chunks 而非 text）
-        last.chunks[last.chunks.length - 1].text += STREAM_CURSOR;
+      if (last.chunks) {
+        // 行式 Markdown：追到最后一个片段；尾随换行产生 chunks=[] 时补独立光标片段（避免 StyledText 渲染空白）
+        if (last.chunks.length > 0) last.chunks[last.chunks.length - 1].text += STREAM_CURSOR;
+        else last.chunks.push({ text: STREAM_CURSOR });
         last.text += STREAM_CURSOR;
       } else {
         last.text += STREAM_CURSOR;
@@ -1067,9 +1125,16 @@ export function computeRows(
     state.scrollTop = null;
     return body;
   }
+  // 极小内容区预算（cap <= 1）：严守行数预算不溢出（否则压垮底部输入区）
+  if (cap <= 0) return [];
+  if (cap === 1) {
+    const idx = state.scrollTop == null ? total - 1 : Math.max(0, Math.min(state.scrollTop, total - 1));
+    if (state.scrollTop != null && idx >= total - 1) state.scrollTop = null;
+    return [body[idx]!];
+  }
+  const contentCap = cap - 1;
   if (state.scrollTop == null) {
     // 跟随最新 + 溢出：窗口顶部加一行提示（否则用户不知道上面还有内容可上滚）
-    const contentCap = Math.max(1, cap - 1);
     const visible = body.slice(total - contentCap);
     visible.unshift({
       text: tf(state.language, 'scroll.topHint', { n: total - contentCap }),
@@ -1079,13 +1144,17 @@ export function computeRows(
   }
 
   // 上滚模式：内容窗 cap-1 行 + 底部滚动提示行
-  const contentCap = Math.max(1, cap - 1);
   const top = Math.min(state.scrollTop, Math.max(0, total - contentCap));
   state.scrollTop = top;
   if (top + contentCap >= total) {
-    // 已滚到内容最底（内容收缩等边界情况）→ 回到跟随模式
+    // 已滚到内容最底（内容收缩等边界情况）→ 回到跟随模式（与上方分支保持一致，避免 1 行跳动）
     state.scrollTop = null;
-    return body.slice(total - cap);
+    const visible = body.slice(total - contentCap);
+    visible.unshift({
+      text: tf(state.language, 'scroll.topHint', { n: total - contentCap }),
+      style: { dim: true },
+    });
+    return visible;
   }
   const visible = body.slice(top, top + contentCap);
   visible.push({

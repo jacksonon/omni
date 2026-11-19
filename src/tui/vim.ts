@@ -28,8 +28,26 @@ export interface VimEdit {
 
 const isWordChar = (ch: string): boolean => /[\p{L}\p{N}_]/u.test(ch);
 
+/** 代理对安全回退一个完整字符（避免 h 落在 emoji 代理对中间） */
+function prevCharIndex(text: string, cursor: number): number {
+  if (cursor <= 0) return 0;
+  const prev = cursor - 1;
+  if (prev > 0 && text.charCodeAt(prev) >= 0xdc00 && text.charCodeAt(prev) <= 0xdfff) {
+    return prev - 1;
+  }
+  return prev;
+}
+
+/** 代理对安全前进一个完整字符（避免 l/a/x 切分 emoji 代理对） */
+function nextCharIndex(text: string, cursor: number): number {
+  if (cursor >= text.length) return text.length;
+  const cp = text.codePointAt(cursor)!;
+  return cursor + (cp > 0xffff ? 2 : 1);
+}
+
 function lineStartOf(text: string, cursor: number): number {
-  const nl = text.lastIndexOf('\n', Math.max(0, cursor - 1));
+  if (cursor <= 0) return 0;
+  const nl = text.lastIndexOf('\n', cursor - 1);
   return nl < 0 ? 0 : nl + 1;
 }
 
@@ -61,16 +79,13 @@ function prevWordStart(text: string, cursor: number): number {
   return Math.max(0, i);
 }
 
-/** 词尾（e）：移动到当前/下一个词的最后一个字符 */
+/** 词尾（e）：先向前推进 1 位再移动到当前/下一个词的最后一个字符（避免停在词尾卡死） */
 function wordEnd(text: string, cursor: number): number {
-  let i = cursor;
-  if (i < text.length && isWordChar(text[i])) {
-    while (i + 1 < text.length && isWordChar(text[i + 1])) i++;
-    return i;
-  }
+  if (text.length === 0) return 0;
+  let i = Math.min(nextCharIndex(text, cursor), text.length - 1);
   while (i < text.length && !isWordChar(text[i])) i++;
   while (i + 1 < text.length && isWordChar(text[i + 1])) i++;
-  return Math.min(Math.max(0, i), Math.max(0, text.length - 1));
+  return Math.min(Math.max(0, i), text.length - 1);
 }
 
 /** 上下移动一行（保持列号，clamp 到行尾） */
@@ -163,9 +178,9 @@ export function applyVimNormal(
 
   switch (key) {
     case 'h':
-      return base({ cursor: Math.max(0, cursor - 1) });
+      return base({ cursor: prevCharIndex(text, cursor) });
     case 'l':
-      return base({ cursor: Math.min(text.length, cursor + 1) });
+      return base({ cursor: nextCharIndex(text, cursor) });
     case 'j':
       return base({ cursor: moveLine(text, cursor, 1) });
     case 'k':
@@ -190,7 +205,7 @@ export function applyVimNormal(
     case 'i':
       return base({ insert: true });
     case 'a':
-      return base({ cursor: Math.min(text.length, cursor + 1), insert: true });
+      return base({ cursor: nextCharIndex(text, cursor), insert: true });
     case 'I':
       return base({ cursor: lineStartOf(text, cursor), insert: true });
     case 'A':
@@ -204,7 +219,9 @@ export function applyVimNormal(
       return base({ text: text.slice(0, start) + '\n' + text.slice(start), cursor: start, insert: true });
     }
     case 'x':
-      return cursor < text.length ? base({ text: text.slice(0, cursor) + text.slice(cursor + 1) }) : base();
+      return cursor < text.length
+        ? base({ text: text.slice(0, cursor) + text.slice(nextCharIndex(text, cursor)) })
+        : base();
     case 'p': {
       if (!rt.register) return base();
       const end = lineEndOf(text, cursor);

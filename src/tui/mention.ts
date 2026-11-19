@@ -14,6 +14,7 @@
  */
 import fs from 'node:fs';
 import path from 'node:path';
+import { charIndexToDisplayOffset } from './layout.js';
 import type { MentionSuggestion } from './state.js';
 
 /** 递归检索时跳过的噪音目录（依赖/产物/版本库等） */
@@ -165,7 +166,8 @@ export function insertMention(
   input.setText(newText);
   try {
     if (typeof input.cursorOffset === 'number') {
-      input.cursorOffset = m.atIndex + 1 + item.length + sep.length;
+      const charEnd = m.atIndex + 1 + item.length + sep.length;
+      input.cursorOffset = charIndexToDisplayOffset(newText, charEnd);
     }
   } catch {
     // 测试环境光标不可用不影响插入

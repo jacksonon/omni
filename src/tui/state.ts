@@ -61,10 +61,12 @@ export interface ToolCard {
   /**
    * 主循环工具配对序号（loop 的 toolSeq，onToolStep 第 6 参；与 delegate 子代理
    * 事件的 ev.seq / runOpts.subagentStops 注册 key 同一命名空间）。card.id 是
-   * TUI 本地自增（点击命中/展开唯一）；seq 用于子代理事件/停止的精确配对——
+   * TUI 本地自增（点击命中/展开唯一）；seq 用于子代理事件/停止与并行工具结果的精确配对——
    * 二者不同源（loop 每轮从 0 起、TUI 全局递增），不可混用。
    */
   seq?: number;
+  /** 并行 read_file 合并成单张卡片时记录关联的全部 toolSeq，确保后续结果精确配对不误伤其它运行中卡片 */
+  seqs?: number[];
   name: string;
   /** 人类可读摘要（如 `$ echo mock-ok` / `→ Read 路径`） */
   summary: string;
@@ -189,12 +191,13 @@ export const TOAST_MS = 2600;
  */
 export function pushToast(state: TuiState, text: string, type: TuiToastType = 'info'): void {
   state.toast = { text, type, expiresAt: Date.now() + TOAST_MS };
-  setTimeout(() => {
+  const timer = setTimeout(() => {
     if (state.toast && state.toast.expiresAt <= Date.now()) {
       state.toast = null;
       state.schedulePaint?.();
     }
   }, TOAST_MS + 60);
+  timer.unref?.();
 }
 
 /** 待发送消息类型：queue = 正常排队（Enter）；steer = 打断优先（Cmd/Ctrl/Option+Enter，插入最前） */
@@ -234,6 +237,8 @@ export interface TuiMenu {
    * selectedIndex，渲染兜底把窗口跟随到选中项）。
    */
   scrollTop: number;
+  /** 渲染层计算的当前可见窗口行数（供数字快捷键 1..9 限制在可见窗口内） */
+  window?: number;
   /** 共享 Server 菜单：确认/取消只返回选择，运行时切换由服务端执行。 */
   resolve?: (value: string | null) => void;
 }

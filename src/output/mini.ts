@@ -1,7 +1,7 @@
 import { MiniHistory, miniExpandedRows, openMiniExpansion } from '../cli/mini-expand.js';
 import { ENABLE_MINI_KEYBOARD, DISABLE_MINI_KEYBOARD, type MiniInputActions, type MiniSubmitMode } from '../cli/mini-input.js';
 import { miniPanelBackground } from '../cli/mini-theme.js';
-import { pickFromList, type PickerItem, type PickerOptions } from '../cli/picker.js';
+import { DISABLE_BRACKETED_PASTE, ENABLE_BRACKETED_PASTE, pickFromList, type PickerItem, type PickerOptions } from '../cli/picker.js';
 import { tokenRate, validRateSample } from './token-rate.js';
 /**
  * MiniOutput：`omni mini` 纯终端 CLI 模式的渲染层。
@@ -87,7 +87,7 @@ export function formatApprovalPrompt(req: ApprovalRequest): string {
 export function parseAskAnswer(ans: string, options: string[]): AskResult | null {
   const t = ans.trim();
   if (!t) return null;
-  if (/^[\d,\s]+$/.test(t)) {
+  if (/^[\d,，\s]+$/.test(t)) {
     const idxs = [
       ...new Set(t.split(/[,，\s]+/).map((s) => parseInt(s, 10)).filter((n) => n >= 1 && n <= options.length)),
     ];
@@ -390,10 +390,13 @@ export function renderTurnStats(stats: TurnStats): string {
  * 一行**——超宽行会被终端折成多行，`\x1b[NA` 上移就会错位（实测长思考直接画花）。
  */
 function tailToWidth(text: string, width: number): string {
+  if (width <= 0) return '';
   if (visualWidth(text) <= width) return text;
+  if (width === 1) return '…';
+  const chars = Array.from(text);
   let out = '';
-  for (let i = text.length - 1; i >= 0; i--) {
-    const ch = text[i]!;
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const ch = chars[i]!;
     if (visualWidth(ch + out) > width - 1) break;
     out = ch + out;
   }
@@ -781,9 +784,9 @@ class StreamingCell {
     const body = this.renderPartialText
       ? this.renderPartialText(this.buf, room)
       : this.style(this.hooks.wrapStreaming ? this.buf : tailToWidth(this.buf, room));
-    // 首尾垫空行（padLiveLines：和 `› ` 输入行留呼吸位）
+    // 单元格已开始输出后不再在当前行上方插入额外空行，消除流式正文逐行跳动；下方保持 1 行呼吸位。
     const line = `${this.prefix()}${body}${dim(CURSOR)}`;
-    this.live.update(this.hooks.wrapStreaming && this.started ? [line, ''] : padLiveLines([line]));
+    this.live.update(this.started ? [line, ''] : padLiveLines([line]));
   }
 
   private prefix(): string {
@@ -803,21 +806,23 @@ class StreamingCell {
     return foldRows(this.hooks.normalize?.(line) ?? line, this.avail()).map((row) => (row === '' ? '' : this.style(row)));
   }
 
-  /** 提交可见行：仅单元格首行挂 •，其余 2 空格缩进；空数组（围栏标记/表格收集中）直接跳过 */
+  /** 提交可见行：仅单元格首个非空行挂 •，其余 2 空格缩进；前导空行跳过，不丢失 bullet */
   private emitRows(rows: string[]): void {
     if (rows.length === 0) return;
-    if (!this.started) this.hooks.beforeFirst?.();
-    rows.forEach((row, idx) => {
+    let emitted = false;
+    for (const row of rows) {
       if (row === '') {
+        if (!this.started) continue;
         this.print('');
-        return;
+        continue;
       }
-      // 仅整个单元格的首行挂 •，其余（含首个逻辑行折出来的续行）全部 2 空格缩进
-      const prefix = !this.started && idx === 0 ? this.first : this.rest;
+      if (!this.started) this.hooks.beforeFirst?.();
+      const prefix = !this.started ? this.first : this.rest;
       this.print(`${prefix}${row}`);
-    });
-    this.started = true;
-    this.hooks.afterLine?.();
+      this.started = true;
+      emitted = true;
+    }
+    if (emitted) this.hooks.afterLine?.();
   }
 
   private commit(line: string): void {

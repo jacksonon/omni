@@ -198,7 +198,7 @@
       
       const leftCol = `<div class="md-diff-col ${lCls}"><span class="md-diff-gutter">${lNo}</span><span class="md-diff-line">${esc(r.left.text)}</span></div>`;
       const rightCol = `<div class="md-diff-col ${rCls}"><span class="md-diff-gutter">${rNo}</span><span class="md-diff-line">${esc(r.right.text)}</span></div>`;
-      out.push(`<div class="md-diff-split-row">${leftCol}<div class="md-diff-divider">│</div>${rightCol}</div>`);
+      out.push(`<div class="md-diff-split-row">${leftCol}<div class="md-diff-divider" aria-hidden="true"></div>${rightCol}</div>`);
     }
 
     const head = node.language ? `<div class="md-diff-head">${esc(node.language)}</div>` : '';
@@ -320,7 +320,7 @@
       }).join('');
       return `<tr>${cells}</tr>`;
     };
-    return `<table><thead>${rowHtml(node.header, true)}</thead><tbody>${(node.rows || []).map((r) => rowHtml(r, false)).join('')}</tbody></table>`;
+    return `<div class="md-table-wrap"><table><thead>${rowHtml(node.header, true)}</thead><tbody>${(node.rows || []).map((r) => rowHtml(r, false)).join('')}</tbody></table></div>`;
   }
 
   /** 列表节点：node.ordered / node.start / node.items (ListItemNode[]) */
@@ -487,8 +487,15 @@
    * language 缺省 = 纯文本（与 TUI `unifiedDiff` 不传 language 时的全 add/ctx 行为对齐）。
    */
   function renderUnifiedDiffAsMarkdown(diffText, language) {
+    const text = String(diffText ?? '');
     const lang = language ? ' ' + language : '';
-    const md = '```diff' + lang + '\n' + diffText + '\n```';
+    let maxTicks = 2;
+    const matches = text.match(/`+/g);
+    if (matches) {
+      for (const m of matches) if (m.length > maxTicks) maxTicks = m.length;
+    }
+    const fence = '`'.repeat(maxTicks + 1);
+    const md = fence + 'diff' + lang + '\n' + text + '\n' + fence;
     return render(md, { final: true });
   }
 
@@ -534,15 +541,15 @@
     const max = Math.max(o.length, n.length);
     const lines = [];
     for (let i = 0; i < max; i++) {
-      const oldLine = i < o.length ? o[i] : '';
-      const newLine = i < n.length ? n[i] : '';
-      if (oldLine && newLine) {
-        lines.push('-' + oldLine);
-        lines.push('+' + newLine);
-      } else if (oldLine) {
-        lines.push('-' + oldLine);
-      } else if (newLine) {
-        lines.push('+' + newLine);
+      const hasOld = i < o.length;
+      const hasNew = i < n.length;
+      if (hasOld && hasNew) {
+        lines.push('-' + o[i]);
+        lines.push('+' + n[i]);
+      } else if (hasOld) {
+        lines.push('-' + o[i]);
+      } else if (hasNew) {
+        lines.push('+' + n[i]);
       }
     }
     const diffText = lines.join('\n');

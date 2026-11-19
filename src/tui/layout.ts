@@ -130,19 +130,58 @@ export function colToChar(text: string, col: number): number {
   return i;
 }
 
-/** 文本中段截断（保留头尾，省略号指示省略）：长路径只显示首段与末段 */
+/**
+ * OpenTUI Textarea.cursorOffset（显示列偏移：CJK=2、emoji=2、\n=1）→ UTF-16 字符下标。
+ * 代理对安全：按码点推进，绝不落在代理对中间；offset 超出总显示宽 → text.length。
+ */
+export function displayOffsetToCharIndex(text: string, offset: number): number {
+  if (offset <= 0) return 0;
+  let cols = 0;
+  let i = 0;
+  while (i < text.length) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = text.slice(i, i + step);
+    const w = ch === '\n' ? 1 : charWidth(ch);
+    if (cols + w > offset) break;
+    cols += w;
+    i += step;
+  }
+  return i;
+}
+
+/**
+ * UTF-16 字符下标 → OpenTUI Textarea.cursorOffset（显示列偏移：CJK=2、emoji=2、\n=1）。
+ * 代理对安全：按码点累计到不超过 charIndex 的边界。
+ */
+export function charIndexToDisplayOffset(text: string, idx: number): number {
+  const end = Math.max(0, Math.min(idx, text.length));
+  let cols = 0;
+  let i = 0;
+  while (i < end) {
+    const cp = text.codePointAt(i)!;
+    const step = cp > 0xffff ? 2 : 1;
+    const ch = text.slice(i, i + step);
+    cols += ch === '\n' ? 1 : charWidth(ch);
+    i += step;
+  }
+  return cols;
+}
+
+/** 文本中段截断（保留头尾，省略号指示省略；代理对安全）：长路径只显示首段与末段 */
 export function truncateMiddle(text: string, max: number): string {
   if (max < 8 || visualWidth(text) <= max) return text;
+  const chars = Array.from(text);
   const tailMax = Math.max(4, Math.floor(max / 3));
   let tail = '';
-  for (let i = text.length - 1; i >= 0; i--) {
-    const c = text[i];
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const c = chars[i]!;
     if (visualWidth(c + tail) > tailMax) break;
     tail = c + tail;
   }
   const headMax = max - 1 - visualWidth(tail); // 留 1 列给 '…'
   let head = '';
-  for (const c of text) {
+  for (const c of chars) {
     if (visualWidth(head + c) > headMax) break;
     head += c;
   }

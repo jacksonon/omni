@@ -216,10 +216,12 @@
       root.addEventListener('contextmenu',e=>{e.preventDefault();void window.omniPet.action('menu');});
     }
     const visibility=()=>{if(document.hidden&&drag)endDrag();imageKey='';render();};document.addEventListener('visibilitychange',visibility);motion.addEventListener('change',visibility);
-    const timer=setInterval(()=>{if(!native&&!document.hidden)void refresh();},2000);const off=native?window.omniPet.onUpdate(s=>{snapshot=s;connected=s.connected!==false;render();}):null;
+    const onKeyDown=e=>{if(e.key==='Escape'&&!e.defaultPrevented&&!e.isComposing&&!panel.hidden){e.preventDefault();panel.hidden=true;}};
+    document.addEventListener('keydown',onKeyDown);
+    const timer=setInterval(()=>{if(!native&&!document.hidden&&snapshot.settings?.enabled===true)void refresh();},2000);const off=native?window.omniPet.onUpdate(s=>{snapshot=s;connected=s.connected!==false;render();}):null;
     const offPointer=native?window.omniPet.onPointer?.(lookAt):null;
     void refresh();
-    return {refresh,openSettings,setSession(id){selected=id||null;render();},destroy(){disposed=true;clearInterval(timer);clearTimeout(frameTimer);clearTimeout(attentionTimer);clearTimeout(touched);resetGaze();if(watching)void window.omniPet.action('watch-pointer',{enabled:false});off?.();offPointer?.();document.removeEventListener('pointermove',pointerMove);if(hitMove)document.removeEventListener('pointermove',hitMove);document.documentElement.removeEventListener('pointerleave',pointerLeave);document.removeEventListener('visibilitychange',visibility);motion.removeEventListener('change',visibility);root.remove();}};
+    return {refresh,openSettings,setSession(id){selected=id||null;render();},destroy(){disposed=true;clearInterval(timer);clearTimeout(frameTimer);clearTimeout(attentionTimer);clearTimeout(touched);resetGaze();if(watching)void window.omniPet.action('watch-pointer',{enabled:false});off?.();offPointer?.();document.removeEventListener('pointermove',pointerMove);if(hitMove)document.removeEventListener('pointermove',hitMove);document.documentElement.removeEventListener('pointerleave',pointerLeave);document.removeEventListener('visibilitychange',visibility);document.removeEventListener('keydown',onKeyDown);motion.removeEventListener('change',visibility);root.remove();}};
   }
   window.OmniPet={mount};
   if(document.body.classList.contains('pet-desktop')&&window.omniPet)mount(document.getElementById('pet-root'),{desktop:true});

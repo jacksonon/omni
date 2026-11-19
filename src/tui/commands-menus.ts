@@ -115,15 +115,26 @@ export function handleMenuKey(key: TuiKey, state: TuiState): boolean {
       closeMenu(state);
       return true;
     default: {
-      // 数字键 1..9 直接选中（窗口内第 N 项；scrollTop 由渲染层收敛）
+      // 数字键 1..9 直接选中当前可见窗口内第 N 个可选条目（跳过分组头、不越出可见窗口）
       const n = Number(key.name);
-      if (Number.isInteger(n) && n >= 1 && n <= 9 && menu.scrollTop + n - 1 < menu.options.length) {
-        let target = menu.scrollTop + n - 1;
-        if (menu.options[target]?.group) { // 落在组头 → 顺延到下一个可选模型
-          while (target < menu.options.length - 1 && menu.options[target]?.group) target++;
+      if (Number.isInteger(n) && n >= 1 && n <= 9) {
+        const winEnd = menu.window && menu.window > 0
+          ? Math.min(menu.options.length, menu.scrollTop + menu.window)
+          : menu.options.length;
+        let seen = 0;
+        let target = -1;
+        for (let idx = menu.scrollTop; idx < winEnd; idx++) {
+          if (menu.options[idx]?.group) continue;
+          seen++;
+          if (seen === n) {
+            target = idx;
+            break;
+          }
         }
-        menu.selectedIndex = target;
-        confirmMenu(state);
+        if (target >= 0) {
+          menu.selectedIndex = target;
+          confirmMenu(state);
+        }
         return true;
       }
       return true; // 模态选择期间其它按键也不能泄漏到主输入框。
@@ -514,10 +525,51 @@ export function pickRemoteMenu(
       label: endpoints?.find(model => model.name === value)?.displayName || value,
       value,
     })), endpoints, current ?? state.model);
-  } else {
+  } else if (id === 'permission') {
     state.menu = {
       id,
-      title: t(state.language, `menu.${id}.title`),
+      title: t(state.language, 'menu.permission.title'),
+      options: values.map(value => ({
+        label: menuLabel(state, 'permission', { label: value, value }),
+        value,
+      })),
+      selectedIndex: Math.max(0, values.indexOf(current ?? '')),
+      currentValue: current ?? '',
+      scrollTop: 0,
+    };
+  } else if (id === 'context') {
+    const en = state.language === 'en';
+    const labelOf = (value: string): string => {
+      if (value === '默认' || value === 'default' || value === 'clear') {
+        return en ? 'Default · Follow model' : '默认 · 跟随模型自动';
+      }
+      const n = Number(value);
+      if (Number.isFinite(n) && n > 0) return `${n}K（${formatTokenCount(n * 1000)} tokens）`;
+      return value;
+    };
+    state.menu = {
+      id,
+      title: t(state.language, 'menu.context.title'),
+      options: values.map(value => ({ label: labelOf(value), value })),
+      selectedIndex: Math.max(0, values.indexOf(current ?? '')),
+      currentValue: current ?? '',
+      scrollTop: 0,
+    };
+  } else if (id === 'resume' || id === 'session') {
+    state.menu = {
+      id: 'session',
+      title: t(state.language, 'menu.session.title'),
+      options: values.map(value => ({ label: truncateToWidth(value, 60), value })),
+      selectedIndex: Math.max(0, values.indexOf(current ?? '')),
+      currentValue: current ?? '',
+      scrollTop: 0,
+    };
+  } else {
+    const titleKey = `menu.${id}.title`;
+    const resolvedTitle = t(state.language, titleKey);
+    state.menu = {
+      id,
+      title: resolvedTitle === titleKey ? command : resolvedTitle,
       options: values.map(value => ({ label: value, value })),
       selectedIndex: Math.max(0, values.indexOf(current ?? '')),
       currentValue: current ?? '',
@@ -764,6 +816,7 @@ export function scheduleCmdPanelAutoClose(
       void Promise.resolve(paint()).catch(() => {}); // 兼容非 Promise 的 paint（测试假 session）
     }
   }, delayMs);
+  panelAutoCloseTimer.unref?.();
 }
 /**
  * /mcp 子命令分发（resources / prompts / read / get / add / remove / login / reconnect）。

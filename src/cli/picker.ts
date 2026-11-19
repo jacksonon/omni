@@ -18,6 +18,8 @@ export interface PickerItem {
   value: string;
   /** 与名称分列展示的能力或说明。 */
   description?: string;
+  /** 多选面板下是否允许勾选（缺省 true；如「自定义回答…」传 false 禁止勾选）。 */
+  markable?: boolean;
 }
 
 export interface PickerOptions {
@@ -33,6 +35,8 @@ export interface PickerOptions {
   filterable?: boolean;
   /** 多选面板：空格勾选，Enter 提交；索引对应原始 items。 */
   marked?: Set<number>;
+  /** 非过滤单选面板的字母快捷键映射（如审批 `{ y: 0, a: 1, n: 2 }`）。 */
+  hotkeys?: Record<string, number>;
   /** 当前交互已在其它端解决或会话结束时，关闭此面板并返回取消。 */
   signal?: AbortSignal;
 }
@@ -403,6 +407,13 @@ export async function pickFromList(
   let inlineVisible = false;
   const isFilter = opts.filterable === true;
   let query = '';
+  let pageSize = 8;
+
+  // 单次任务或独立入口调用时 stdin 可能不在 raw/flowing 模式，激活后在 done() 精确恢复。
+  const wasRaw = stdin.isRaw;
+  const wasPaused = stdin.isPaused();
+  if (!wasRaw && typeof stdin.setRawMode === 'function') stdin.setRawMode(true);
+  if (wasPaused) stdin.resume();
 
   const getFiltered = (): { item: PickerItem; origIdx: number }[] => {
     if (!isFilter || !query) return items.map((item, origIdx) => ({ item, origIdx }));
@@ -420,7 +431,9 @@ export async function pickFromList(
   const renderRow = (i: number, width: number): string => {
     const it = curItems[i]!.item;
     const selected = i === sel;
-    const check = opts.marked ? (opts.marked.has(curItems[i]!.origIdx) ? '[✓] ' : '[ ] ') : '';
+    const check = opts.marked
+      ? (it.markable === false ? '    ' : opts.marked.has(curItems[i]!.origIdx) ? '[✓] ' : '[ ] ')
+      : '';
     const prefix = `${selected ? '›' : ' '} ${i + 1}. ${check}`;
     const label = stripVTControlCharacters(it.label).replace(/[\r\n\t]/g, ' ');
     const labelWidth = Math.min(38, Math.max(12, Math.floor(width * 0.4)));
@@ -446,6 +459,7 @@ export async function pickFromList(
     }
     if (showFilter) rows.push(`${panelBg()}${dim(truncateToWidth(`  filter: ${query}▌`, width - 1))}${panelBg()}\x1b[K\x1b[0m`);
     const maxVisible = Math.max(1, Math.min(12, height - rows.length - 1));
+    pageSize = maxVisible;
     const start = Math.max(0, Math.min(sel - Math.floor(maxVisible / 2), curItems.length - maxVisible));
     const slice = curItems.slice(start, start + maxVisible);
     if (slice.length === 0) rows.push(`${panelBg()}${dim(truncateToWidth('  (无匹配项)', width - 1))}${panelBg()}\x1b[K\x1b[0m`);
@@ -490,6 +504,12 @@ export async function pickFromList(
       stdin.removeListener('end', onEnd);
       opts.signal?.removeEventListener('abort', onAbort);
       for (const fn of saved) stdin.on('keypress', fn as (...args: unknown[]) => void);
+      if (!stdin.destroyed) {
+        if (typeof stdin.setRawMode === 'function' && stdin.isRaw !== wasRaw) {
+          try { stdin.setRawMode(wasRaw); } catch { /* ignore */ }
+        }
+        if (wasPaused) stdin.pause();
+      }
       resolve(n);
     };
     const onKey = (ch: unknown, key?: { name?: string; ctrl?: boolean; meta?: boolean; sequence?: string; miniBuffered?: boolean }): void => {
@@ -503,33 +523,65 @@ export async function pickFromList(
         return;
       }
       const count = isFilter ? curItems.length : items.length;
-      if (name === 'up') {
+      if (name === 'up' || (key?.ctrl && name === 'p')) {
         if (count > 0) {
           sel = (sel - 1 + count) % count;
           paint();
         }
         return;
       }
-      if (name === 'down') {
+      if (name === 'down' || (key?.ctrl && name === 'n')) {
         if (count > 0) {
           sel = (sel + 1) % count;
           paint();
         }
         return;
       }
-      if (opts.marked && name === 'space') {
-        const idx = curItems[sel]?.origIdx;
-        if (idx !== undefined) {
-          if (opts.marked.has(idx)) opts.marked.delete(idx);
-          else opts.marked.add(idx);
+      if (name === 'pageup') {
+        if (count > 0) {
+          sel = Math.max(0, sel - pageSize);
           paint();
         }
         return;
       }
-      // 回车确认见 isPickerConfirmKey（两键都接受）
+      if (name === 'pagedown') {
+        if (count > 0) {
+          sel = Math.min(count - 1, sel + pageSize);
+          paint();
+        }
+        return;
+      }
+      if (name === 'home') {
+        if (count > 0) {
+          sel = 0;
+          paint();
+        }
+        return;
+      }
+      if (name === 'end') {
+        if (count > 0) {
+          sel = count - 1;
+          paint();
+        }
+        return;
+      }
+      if (opts.marked && name === 'space') {
+        const entry = curItems[sel];
+        if (entry && entry.item.markable !== false) {
+          if (opts.marked.has(entry.origIdx)) opts.marked.delete(entry.origIdx);
+          else opts.marked.add(entry.origIdx);
+          paint();
+        }
+        return;
+      }
+      // 回车确认见 isPickerConfirmKey（两键都接受）；过滤无匹配时忽略 Enter 不误取消
       if (isPickerConfirmKey(name)) {
-        if (isFilter) done(curItems[sel]?.origIdx ?? -1);
-        else done(sel);
+        if (isFilter) {
+          if (curItems.length === 0) return;
+          done(curItems[sel]?.origIdx ?? -1);
+        } else {
+          done(sel);
+        }
         return;
       }
       if (name === 'escape') {
@@ -539,14 +591,33 @@ export async function pickFromList(
       if (isFilter) {
         if (name === 'backspace') {
           if (query.length > 0) {
-            query = query.slice(0, -1);
+            query = Array.from(query).slice(0, -1).join('');
             curItems = getFiltered();
             sel = 0;
             paint();
           }
           return;
         }
-        if (typeof ch === 'string' && ch.length === 1 && !key?.ctrl && !key?.meta && ch.charCodeAt(0) >= 32) {
+        if (key?.ctrl && name === 'u') {
+          if (query.length > 0) {
+            query = '';
+            curItems = getFiltered();
+            sel = 0;
+            paint();
+          }
+          return;
+        }
+        if (key?.ctrl && name === 'w') {
+          if (query.length > 0) {
+            query = query.replace(/\S+\s*$/, '');
+            curItems = getFiltered();
+            sel = 0;
+            paint();
+          }
+          return;
+        }
+        // 允许 IME 多字符中文/Unicode 输入片段，只排除控制字符
+        if (typeof ch === 'string' && ch.length > 0 && !key?.ctrl && !key?.meta && !/[\x00-\x1f\x7f]/.test(ch)) {
           query += ch;
           curItems = getFiltered();
           sel = 0;
@@ -554,10 +625,29 @@ export async function pickFromList(
           return;
         }
       } else {
-        // 数字 1-9 立即确认对应下标（超界忽略）
+        if (!opts.marked && !key?.ctrl && !key?.meta && opts.hotkeys) {
+          const hkKey = (typeof ch === 'string' && ch.length === 1 ? ch : name).toLowerCase();
+          const hkIdx = opts.hotkeys[hkKey];
+          if (hkIdx !== undefined && hkIdx >= 0 && hkIdx < items.length) {
+            done(hkIdx);
+            return;
+          }
+        }
+        // 数字 1-9：单选立即确认，多选切换勾选（不可勾选项忽略）
         if (/^[1-9]$/.test(name)) {
           const idx = Number(name) - 1;
-          if (idx < items.length) done(idx);
+          if (idx < items.length) {
+            if (opts.marked) {
+              if (items[idx]!.markable !== false) {
+                if (opts.marked.has(idx)) opts.marked.delete(idx);
+                else opts.marked.add(idx);
+                sel = idx;
+                paint();
+              }
+            } else {
+              done(idx);
+            }
+          }
           return;
         }
       }
@@ -666,7 +756,7 @@ export function installSlashSuggest(opts: SlashSuggestOptions): SlashSuggestHand
   const render = (): void => {
     if (modal || disposed) return;
     const line = getLine() ?? '';
-    if (!isActive() || !/^\/[a-z-]*$/.test(line)) {
+    if (!isActive() || !/^\/[a-zA-Z-]*$/.test(line)) {
       close();
       return;
     }
@@ -679,7 +769,7 @@ export function installSlashSuggest(opts: SlashSuggestOptions): SlashSuggestHand
     const pos = getPosition();
     const width = Math.max(1, out.columns || 80);
     if (inline) {
-      const available = width - pos.endCols;
+      const available = width - pos.endCols - 1;
       if (available < 4) {
         close();
         return;
@@ -727,7 +817,7 @@ export function installSlashSuggest(opts: SlashSuggestOptions): SlashSuggestHand
     out.write('\r');
     if (tailRows > 0) out.write(`\x1b[${tailRows}B`);
     out.write('\n\r\x1b[0J');
-    for (const r of rows) print(dim(truncateToWidth(`  ${r}`, width)));
+    for (const r of rows) print(dim(truncateToWidth(`  ${r}`, Math.max(1, width - 1))));
     out.write(`\x1b[${tailRows + rows.length + 1}A\r`);
     if (pos.cols > 0) out.write(`\x1b[${pos.cols}C`);
     visible = true;
@@ -786,7 +876,7 @@ export function installSlashSuggest(opts: SlashSuggestOptions): SlashSuggestHand
       if (inline) {
         if (modal || disposed || !isActive()) return;
         const line = getLine();
-        if (!/^\/[a-z-]*$/.test(line)) return;
+        if (!/^\/[a-zA-Z-]*$/.test(line)) return;
         const commands = fuzzySlashMatch(line.slice(1));
         if (commands.length === 0) return;
         close();

@@ -11,6 +11,8 @@ export interface MiniInputActions {
   submit(text: string, mode: MiniSubmitMode): boolean;
   editLastQueued(): string | null;
   continueLine(text: string): void;
+  /** 当前多行草稿中已缓冲的前置行（用于输入栏内预览）。 */
+  continuedLines?(): readonly string[];
 }
 export interface MiniInputKey {
   name?: string;
@@ -29,8 +31,8 @@ export const DISABLE_MINI_KEYBOARD = '\x1b[<u';
 
 /** 仅解码 mini 需要的控制键；返回 null 表示原生 readline 继续负责。 */
 export function miniExtendedKey(sequence: string): (MiniInputKey & { release: boolean; text: string }) | null {
-  const kitty = /^\x1b\[(\d+)(?:;(\d+)(?::([123]))?)?u$/.exec(sequence);
-  const xterm = /^\x1b\[27;(\d+);(13|9|27|127)~$/.exec(sequence);
+  const kitty = /^\x1b\[(\d+)(?::\d+){0,2}(?:;(\d+)(?::([123]))?)?u$/.exec(sequence);
+  const xterm = /^\x1b\[27;(\d+);(\d+)~$/.exec(sequence);
   if (!kitty && !xterm) return null;
   const code = Number(kitty?.[1] ?? xterm![2]);
   if (![13, 9, 27, 127].includes(code) && (code < 32 || code > 126)) return null;
@@ -52,21 +54,55 @@ export function isMiniSteerKey(key?: MiniInputKey): boolean {
   return (key?.name === 'return' || key?.name === 'enter') && !!(key.ctrl || key.super);
 }
 
-/** 先于所有快捷键监听器规范化，保证 CSI-u 下 Ctrl+C/Ctrl+T 等仍然工作。 */
+/** 先于所有快捷键监听器规范化，保证 CSI-u 下 Ctrl+C/Ctrl+T 等仍然工作，并吞掉迟到的 OSC 11 应答。 */
 export function installMiniKeyNormalizer(input: NodeJS.EventEmitter): () => void {
   let pending = '';
   let pendingAt = 0;
+  let osc11 = '';
+  let osc11At = 0;
+  const swallow = (key: MiniInputKey) => {
+    Object.assign(key, { name: undefined, ctrl: false, meta: false, super: false, miniHandled: true, miniBuffered: true });
+  };
   const normalize = (text: string, key?: MiniInputKey) => {
     if (!key) return;
-    let sequence = key.sequence ?? text ?? '';
+    const rawSeq = key.sequence ?? text ?? '';
+    const now = Date.now();
+    // 吞掉迟到的 OSC 11 背景色应答（完整序列或被 Node 拆成 `\x1b]` + `11;rgb:...` + `\x07`/`\x1b\\`）
+    if (osc11 && now - osc11At >= 300) osc11 = '';
+    if (!osc11 && /^\x1b\]11;[^\x07\x1b]*(?:\x07|\x1b\\)?$/.test(rawSeq)) {
+      swallow(key);
+      return;
+    }
+    if (!osc11 && rawSeq === '\x1b]') {
+      osc11 = rawSeq;
+      osc11At = now;
+      swallow(key);
+      return;
+    }
+    if (osc11) {
+      osc11 += rawSeq;
+      osc11At = now;
+      if (osc11.endsWith('\x07') || osc11.endsWith('\x1b\\')) {
+        osc11 = '';
+        swallow(key);
+        return;
+      }
+      if (/^\x1b\](?:1(?:1(?:;(?:r(?:g(?:b(?::[\da-fA-F/]*)?)?)?)?)?)?)?$/.test(osc11)) {
+        swallow(key);
+        return;
+      }
+      // 并非 OSC 11，放弃缓冲并让当前键正常流过
+      osc11 = '';
+    }
+    let sequence = rawSeq;
     // Node 会拆开 modifyOtherKeys 和 CSI-u 的事件类型字段，先在此重组。
-    if (pending && Date.now() - pendingAt < 200) sequence = pending + sequence;
+    if (pending && now - pendingAt < 200) sequence = pending + sequence;
     pending = '';
     const decoded = miniExtendedKey(sequence);
-    if (!decoded && /^\x1b\[(?:27;\d+;\d*|\d+;\d+:[123]?)$/.test(sequence)) {
+    if (!decoded && /^\x1b\[(?:27;\d+;\d*|\d+(?::\d+){0,2};\d+:[123]?)$/.test(sequence)) {
       pending = sequence;
-      pendingAt = Date.now();
-      Object.assign(key, { name: undefined, ctrl: false, meta: false, super: false, miniHandled: true, miniBuffered: true });
+      pendingAt = now;
+      swallow(key);
       return;
     }
     if (!decoded) return;

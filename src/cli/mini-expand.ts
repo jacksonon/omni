@@ -5,18 +5,19 @@ import { dim } from '../ui.js';
 import { truncateToWidth } from '../output/format.js';
 import type { MiniInputKey } from './mini-input.js';
 
-/** 保留 SGR 样式的物理折行；其它终端控制序列不得进入历史重绘。 */
+/** 保留 SGR 样式的物理折行；跨换行延续当前 SGR 样式，其它终端控制序列不得进入历史重绘。 */
 export function miniExpandedRows(text: string, width: number, first = '', rest = first): string[] {
   const rows: string[] = [];
   let initial = true;
+  let style = '';
   for (const line of text.replace(/\t/g, '    ').split('\n')) {
     const safe = line.replace(/\x1b\].*?(?:\x07|\x1b\\)/g, '').replace(/\x1b\[[0-?]*[ -/]*([@-~])/g, (seq, end) => end === 'm' ? seq : '');
     let prefix = initial ? first : rest;
     initial = false;
-    let row = prefix, columns = visualWidth(stripVTControlCharacters(prefix)), style = '';
+    let row = prefix + style, columns = visualWidth(stripVTControlCharacters(prefix));
     for (const token of safe.match(/\x1b\[[0-9;:]*m|[^\x00-\x1f\x7f]/gu) ?? []) {
       if (token.startsWith('\x1b[')) {
-        style = token === '\x1b[0m' ? '' : style + token;
+        style = token === '\x1b[0m' || token === '\x1b[m' ? '' : style + token;
         row += token;
         continue;
       }
@@ -74,7 +75,13 @@ export function openMiniExpansion(options: ExpansionOptions): () => void {
     const offset = top ?? last;
     const rows = content.slice(offset, offset + room);
     while (rows.length < room) rows.push('');
-    rows.push(dim(truncateToWidth(`  ctrl+t collapse · ↑↓ scroll · PgUp/PgDn · Esc return  ${offset + 1}/${Math.max(1, content.length)}`, width)), ...footer);
+    const counter = `${offset + 1}/${Math.max(1, content.length)}`;
+    const counterW = visualWidth(counter);
+    const leftRoom = Math.max(0, width - counterW - 2);
+    const leftHint = leftRoom > 0 ? truncateToWidth('  ctrl+t collapse · ↑↓ scroll · PgUp/PgDn · q/Esc return', leftRoom) : '';
+    const gap = leftRoom > 0 ? ' '.repeat(Math.max(1, width - visualWidth(leftHint) - counterW)) : '';
+    const statusBar = leftRoom > 0 ? `${leftHint}${gap}${counter}` : truncateToWidth(counter, width);
+    rows.push(dim(statusBar), ...footer);
     write('\x1b[?2026h\x1b[?25l\x1b[H\x1b[2J' + rows.map((row, i) => `\x1b[${i + 1};1H${row}${row.endsWith('\x1b[K') ? '\x1b[0m' : '\x1b[0m\x1b[K'}`).join('') + '\x1b[?2026l');
   };
   const schedule = () => { if (!timer && !closed) timer = setTimeout(paint, 32); };
@@ -102,7 +109,15 @@ export function openMiniExpansion(options: ExpansionOptions): () => void {
   const onKey = (text: string, key?: MiniInputKey) => {
     if (key?.miniBuffered) return;
     const name = key?.name;
-    if ((key?.ctrl && name === 't') || name === 'escape') { close(); return; }
+    // Ctrl+T / Ctrl+C / Esc / q 均直接收起展开视图，不转发给 readline（保留原草稿）
+    if (
+      (key?.ctrl && (name === 't' || name === 'c')) ||
+      name === 'escape' ||
+      (!key?.ctrl && !key?.meta && !key?.super && name === 'q')
+    ) {
+      close();
+      return;
+    }
     const page = Math.max(1, (out.rows || 24) - 8);
     if (['up', 'down', 'pageup', 'pagedown', 'home', 'end'].includes(name ?? '') && !key?.ctrl) {
       const room = Math.max(1, (out.rows || 24) - options.footer(Math.max(4, (out.columns || 80) - 1)).length - 1);

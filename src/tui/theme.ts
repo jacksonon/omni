@@ -111,7 +111,7 @@ const DARK_THEME: TuiTheme = {
   modeBuild: '#22d3ee', // Build：青色（cyan-300）——避开思考级别色阶（原绿与 low 绿重合）
   modePlan: '#f472b6', // Plan：洋红粉（pink-400）——与 Build 青互异、避开思考级别色阶
   inputText: '#e2e8f0',
-  placeholder: '#6b7280',
+  placeholder: '#a1a1aa', // zinc-400：深灰底（#3f3f46）上占位符对比度清晰
   contentText: '#e2e8f0',
   markText: '#ffffff',
   contentDim: '#9ca3af',
@@ -155,12 +155,12 @@ const LIGHT_THEME: TuiTheme = {
   modeBuild: '#0891b2', // Build：青色（cyan-600，浅底对比够）——避开思考级别色阶
   modePlan: '#db2777', // Plan：洋红粉（pink-600，浅底对比够）——避开思考级别色阶
   inputText: '#27272a',
-  placeholder: '#9ca3af', // zinc-400
+  placeholder: '#64748b', // slate-500：淡灰底（#e4e4e7）上占位符清晰可读
   contentText: '#27272a', // 内容区文字改深色（修复浅底白字）
   markText: '#000000',
   contentDim: '#52525b', // zinc-600：思考/meta/提示在浅底上仍清晰
-  suggestBg: '#ffffff', // 亮色下浮层用白底，与淡灰 footer 区分
-  suggestBorder: '#a1a1aa', // zinc-400：亮色下圆角边框用中灰
+  suggestBg: '#f4f4f5', // zinc-100：亮色下浮层略深于白画布，形成轻度层级感
+  suggestBorder: '#71717a', // zinc-500：亮色下边框/竖线对比度更清晰
   suggestText: '#27272a',
   suggestSelBg: '#c2703d', // 亮色下选中行深桃色（浅底对比够）+ 白字
   suggestSelFg: '#ffffff',

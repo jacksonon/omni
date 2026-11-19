@@ -62,7 +62,7 @@ import { logCrash } from './crashlog.js';
 import { copyTextToClipboard, dim } from '../ui.js';
 import { t, tf } from './i18n.js';
 import { detectMention, insertMention, listMentionCandidates } from './mention.js';
-import { ACCENT_BAR, CONTENT_PAD, contextPercent, estimateInputLines, fitCount, formatCompact, formatContextUsage, formatCostUsd, formatMiniBar, sessionAvgRate, truncatePathHead } from './layout.js';
+import { ACCENT_BAR, CONTENT_PAD, contextPercent, displayOffsetToCharIndex, estimateInputLines, fitCount, formatCompact, formatContextUsage, formatCostUsd, formatMiniBar, sessionAvgRate, truncatePathHead } from './layout.js';
 import { effortColor, hslToHex, isLightTheme, modeCycleColor, themeColor, themeFor, type TuiTheme } from './theme.js';
 import { SPINNER_FRAMES, pushLine, pushToast, type CmdSuggestion, type MentionSuggestion, type TuiState } from './state.js';
 import { editPending } from './pending.js';
@@ -123,6 +123,11 @@ export interface TuiSession {
    * 全局监听先于输入框（renderable）执行，回调可调用 preventDefault() 阻止输入框处理该键。
    */
   onKeyPress(cb: (key: TuiKey) => void): () => void;
+  /**
+   * 订阅空输入 Ctrl+C 请求退出事件（interactive.ts 注入清理逻辑：取消运行中任务、
+   * 跳出主循环、落盘 autoMemory/session 后由入口统一 stop；未注册时回退直接退出）。
+   */
+  onExit?(cb: () => void): () => void;
 }
 
 /** 按键事件（KeyEvent 的结构化子集，含阻止派发能力） */
@@ -194,9 +199,13 @@ export interface TuiTree {
    */
   delegateBox: BoxRenderable | null;
   delegateCells: TextRenderable[];
-  /** 每次重绘刷新：delegate 面板行的屏幕 y → 动作（toggle 展开/收起 · stop 停止；点击命中用） */
+  /** delegate 面板内部行 → 动作映射，屏幕命中坐标由已布局细胞 screenY 实时计算 */
+  delegateRowMap: Map<number, { run: number; kind: 'toggle' | 'stop' }>;
+  /** 每次访问按已布局细胞 screenY 返回：delegate 面板行的屏幕 y → 动作（toggle 展开/收起 · stop 停止） */
   delegateRects: Map<number, { run: number; kind: 'toggle' | 'stop' }>;
-  /** 每次重绘刷新：待发送消息行的屏幕 y → pending 下标（点击选中用；仅消息行，不含标题/还有 N 条） */
+  /** 待发送区内部行 → pending 下标映射，屏幕命中坐标由已布局细胞 screenY 实时计算 */
+  pendingRowMap: Map<number, number>;
+  /** 每次访问按已布局细胞 screenY 返回：待发送消息行的屏幕 y → pending 下标 */
   pendingRects: Map<number, number>;
   /** 每次重绘刷新：卡片 id → 本次可见的屏幕 y 范围（点击命中用） */
   cardRects: Map<number, CardRect>;
@@ -208,6 +217,8 @@ export interface TuiTree {
   fileRects: Map<number, { col: number; width: number; path: string }[]>;
   /** 每次重绘刷新：审批卡片本次可见的屏幕 y 范围（点击批准/拒绝用；无审批为 null） */
   approvalRect: { top: number; bottom: number } | null;
+  /** 每次重绘刷新：审批卡片 `[y] 批准 [n] 拒绝` 提示行的屏幕 y（仅点击该行才解析审批） */
+  approvalHintY: number | null;
   /** 命令联想 / @ 提及列表（独立浮层：圆角方框 + 背景，绝对定位悬停在输入框上方，不占内容流；非模态） */
   suggestBox: BoxRenderable | null;
   suggestCells: TextRenderable[];
@@ -224,6 +235,8 @@ export interface TuiTree {
   menuRowMap: number[];
   /** 命令输出面板浮层（所有 / 命令的独立窗口：绝对定位居中，不占用内容流/不参与滚动） */
   cmdPanelOverlay: BoxRenderable | null;
+  /** 命令输出面板内容列（供 cmdPanelCells 按需惰性扩容，避免超高终端截断） */
+  cmdPanelContent: BoxRenderable | null;
   cmdPanelCells: TextRenderable[];
   /** 命令输出面板左侧深灰竖线（同输入区蓝线写法，独立渲染列） */
   cmdPanelBar: TextRenderable | null;
@@ -692,13 +705,20 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
     todoCells,
     delegateBox,
     delegateCells,
-    delegateRects: new Map(),
-    pendingRects: new Map(),
+    delegateRowMap: new Map(),
+    get delegateRects() {
+      return new Map([...this.delegateRowMap].map(([row, action]) => [this.delegateCells[row]!.screenY, action]));
+    },
+    pendingRowMap: new Map(),
+    get pendingRects() {
+      return new Map([...this.pendingRowMap].map(([row, idx]) => [this.queueCells[row]!.screenY, idx]));
+    },
     cardRects: new Map(),
     thinkingRects: new Map(),
     tokensRects: new Map(),
     fileRects: new Map(),
     approvalRect: null,
+    approvalHintY: null,
     askBox,
     askCells,
     askRowMap: new Map(),
@@ -714,6 +734,7 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
     menuBar,
     menuRowMap: [],
     cmdPanelOverlay,
+    cmdPanelContent,
     cmdPanelCells,
     cmdPanelBar,
     lastRows: [],
@@ -726,10 +747,20 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
   return tree;
 }
 
-/** 按列宽截断文本（CJK 感知；超出补省略号——ask 面板选项/问题行用） */
+/** 按列宽截断文本（CJK/emoji 代理对安全；超出补省略号——ask/delegate/queue/todo 面板共用） */
 function fitAsk(text: string, cols: number): string {
-  const n = fitCount(text, cols);
-  return n < text.length ? text.slice(0, Math.max(0, n - 1)) + '…' : text;
+  if (cols <= 0) return '';
+  if (visualWidth(text) <= cols) return text;
+  if (cols === 1) return '…';
+  const n = fitCount(text, cols - 1);
+  return text.slice(0, n) + '…';
+}
+
+/** 输入区及上延面板宽度：普通模式撑满可用宽；hero 模式取 75%（下限 32）并钳制到可用宽内防窄屏溢出 */
+function heroFooterWidth(viewportWidth: number, heroFooter: boolean): number {
+  const avail = Math.max(12, viewportWidth - CONTENT_PAD);
+  if (!heroFooter) return avail;
+  return Math.min(avail, Math.max(32, Math.round(avail * 0.75)));
 }
 
 /** 最近一条 applyRowToCell 错误（去重：连续相同错误只记一次，避免长会话刷爆崩溃日志） */
@@ -822,7 +853,10 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   const theme = themeFor(state);
   // 根背景：亮色白色 / 深色不设置（undefined 恢复透终端底色）；主题切换（/theme 或检测晚到）即时生效
   tree.root.backgroundColor = theme.background ?? undefined;
-  if (tree.footerBox) tree.footerBox.backgroundColor = theme.footerBg;
+  if (tree.footerBox) {
+    tree.footerBox.backgroundColor = theme.footerBg;
+    tree.footerBox.borderColor = theme.footerBg;
+  }
   if (tree.input) {
     tree.input.textColor = theme.inputText;
     tree.input.placeholderColor = theme.placeholder;
@@ -890,13 +924,14 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     // 残留占 1 行（探针实测），故组高只计 margin 1 行——按全 2 行预算会让居中偏上。
     const inputLines = Math.max(1, state.inputLines);
     const askRows = state.ask ? state.ask.options.length + 5 : 0;
-    const groupH = 1 + HERO_LINES + 1 + todoRows + pendingRows + delegateRows + askRows + (inputLines + 4) + 1;
+    const statusExtra = state.shortcutPrefix ? 1 : 0; // Ctrl+X 前缀激活时显示状态栏提示，多占 1 行
+    const groupH = 1 + statusExtra + HERO_LINES + 1 + todoRows + pendingRows + delegateRows + askRows + (inputLines + 4) + 1;
     // 居中偏移 = 内容盒（视口 - 根 paddingY 2）剩余空间的一半，**round 而非 floor**：
     // yoga 对半行居中做四舍五入（floor 会在奇数剩余时把灰块算低 1 行 → 联想浮层
     // 与输入区之间漏出 1 行缝隙；40 例宽高矩阵探针实测，见 scripts/probe-tmp/dbg-hero-formula.ts）
     const groupTop = Math.max(1, 1 + Math.round(((height ?? 24) - 2 - groupH) / 2));
-    // 灰色块顶 = 组顶 + 状态栏 margin(1) + 字标(HERO_LINES) + 间距(1)；底部钉住时的灰块顶 = height - 7 - pendingRows - todoRows - delegateRows - inputLines
-    const grayTopCentered = groupTop + 1 + HERO_LINES + 1;
+    // 灰色块顶 = 组顶 + 状态栏 margin(1) + 状态栏内容(statusExtra) + 字标(HERO_LINES) + 间距(1)；底部钉住时的灰块顶 = height - 7 - pendingRows - todoRows - delegateRows - inputLines
+    const grayTopCentered = groupTop + 1 + statusExtra + HERO_LINES + 1;
     const grayTopBottom = (height ?? 24) - 7 - pendingRows - todoRows - delegateRows - inputLines;
     // 高点阵在矮窗口中可能把输入区推到原钉底位置下方，必须保留负偏移。
     // 截成 0 会让联想/菜单浮层比真实输入区高一行。
@@ -913,16 +948,10 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       tree.omniCells[i]!.content = frame[i]!;
       tree.omniCells[i]!.fg = parseColor(theme.markText);
     }
-    (tree.status as { visible?: boolean }).visible = false; // hero 下隐藏「就绪」状态栏
-    // 无对话（hero）时输入区宽度：用户要求可用宽的 0.75（不到满宽、留两侧白）。
-    // **必须用显式 width 而非 maxWidth**：alignSelf:center 下容器宽 = 内容宽，flexGrow
-    // 没有剩余空间可分 → maxWidth 设多大都不会撑开（实测盒子缩到内容宽）。显式 width
-    // 给了确定宽度供 contentCol flexGrow 填满 + 居中。退出 hero 恢复（else 分支清 width）。
-    // 待发送/任务清单面板（todo/queue）跟随灰块同宽居中——它们是灰块的上延面板，
-    // 边角场景（/clear 后残留）下背景与灰块对齐，不会整行通铺。
+    (tree.status as { visible?: boolean }).visible = state.shortcutPrefix; // hero 下隐藏「就绪」，仅 Ctrl+X 前缀激活时显示快捷键提示
+    // 无对话（hero）时输入区宽度：用户要求可用宽的 0.75（不到满宽、留两侧白），窄屏钳制到可用宽内。
     if (tree.footerBox) {
-      const avail = Math.max(24, (width ?? 80) - CONTENT_PAD);
-      const footerW = Math.max(32, Math.round(avail * 0.75));
+      const footerW = heroFooterWidth(width ?? 80, true);
       tree.footerBox.alignSelf = 'center';
       tree.footerBox.width = footerW;
       if (tree.delegateBox) {
@@ -982,7 +1011,9 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     // 面板是圆角方框（内部行 + 上下边框 2）：底部边框距灰色块 ≥1 行、顶部 ≥1 行
     // → 最大内部行数 ≤ footerTop - 3（footerTop = 视口 - 根底内边距(1) - 任务清单(todoRows) - 待发送区(pendingRows) - delegate 面板(delegateRows) - 灰色块(inputLines+4，含圆角边框)）
     footerTop = (height ?? 24) - 7 - pendingRows - todoRows - delegateRows - state.inputLines - heroOffset; // 灰色块顶部（0-based 屏幕行）；hero 居中模式再减 heroOffset
-    if (!state.menu && state.inputText.startsWith('/')) {
+    // 模态浮层（菜单/输出面板/提问/审批）打开时不显示联想或提及浮层，避免叠层错乱
+    const modalBlocking = !!(state.menu || state.cmdPanel || state.ask || state.approval);
+    if (!modalBlocking && state.inputText.startsWith('/')) {
       // 用户按 Esc 关闭过联想且文本未变 → 保持隐藏（否则 repaintTree 每次
       // 按 inputText 重新生成列表，Esc 就失效了——review 抓到的 bug）
       if (state.cmdSuggestDismissedText === state.inputText) {
@@ -1007,13 +1038,13 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       state.mention = null; // / 命令文本不显示 @ 提及
     } else {
       state.cmdSuggest = null;
-      // @ 提及：光标前最后一个 @ 后的文本作查询，列出当前目录候选（非 / 命令文本时）。
-      // 与命令联想同机制：Esc 关闭后同文本保持隐藏；命中集合未变保留高亮。
-      const cursor =
+      // @ 提及：OpenTUI cursorOffset 为显示列偏移（CJK/emoji=2），先换算成 UTF-16 下标再检测
+      const rawCursor =
         typeof (tree.input as unknown as { cursorOffset?: unknown }).cursorOffset === 'number'
           ? (tree.input as unknown as { cursorOffset: number }).cursorOffset
-          : state.inputText.length;
-      const m = state.menu ? null : detectMention(state.inputText, cursor);
+          : -1;
+      const cursor = rawCursor >= 0 ? displayOffsetToCharIndex(state.inputText, rawCursor) : state.inputText.length;
+      const m = modalBlocking ? null : detectMention(state.inputText, cursor);
       if (m) {
         const key = `${m.atIndex}:${m.query}`;
         if (state.mentionDismissedKey === key) {
@@ -1036,7 +1067,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
         }
       } else {
         state.mention = null;
-        if (!state.menu) state.mentionDismissedKey = null; // 提及结束（文本变化）→ 清空 Esc 记录
+        if (!modalBlocking) state.mentionDismissedKey = null; // 提及结束（文本变化）→ 清空 Esc 记录
       }
     }
   }
@@ -1079,21 +1110,30 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   let showCache = cacheText !== '';
   let showCtx = ctxText !== '';
   let showCost = costText !== '';
-  // 右侧总宽：隐藏后重算，保证不残留已隐藏段的宽度
-  const calcRightW = (): number =>
-    (showIO ? wIO + 1 : 0) +
-    (showCache ? wCache + 1 : 0) +
-    (showCtx ? wCtx + 1 : 0) +
-    (showCost ? wCost + 1 : 0);
+  // 右侧总宽：逐段计入文本宽 + 后续段的 `'· '` 前缀(2)与 flex gap(1)，外加左侧间距(1)
+  const calcRightW = (): number => {
+    let w = 0;
+    let count = 0;
+    const add = (segW: number): void => {
+      w += segW + (count > 0 ? 3 : 0);
+      count++;
+    };
+    if (showIO) add(wIO);
+    if (showCache) add(wCache);
+    if (showCtx) add(wCtx);
+    if (showCost) add(wCost);
+    return count > 0 ? w + 1 : 0;
+  };
+  const minLeft = Math.min(8, Math.max(4, visualWidth(folderFull)));
   let rightW = calcRightW();
-  while ((showCache || showCtx || showCost || showIO) && (width ?? 80) - 6 - rightW < 8) {
+  while ((showCache || showCtx || showCost || showIO) && (width ?? 80) - 6 - rightW < minLeft) {
     if (showCache) showCache = false;
     else if (showCtx) showCtx = false;
     else if (showCost) showCost = false;
     else showIO = false;
     rightW = calcRightW();
   }
-  const leftAvail = Math.max(8, (width ?? 80) - 6 - rightW);
+  const leftAvail = Math.max(minLeft, (width ?? 80) - 6 - rightW);
   // 窄屏退化（用户要求）：全路径放不下时只显示当前文件夹名（basename + 分支）——
   // 头部截断的 `…/a/b/cd` 信息量低；basename 也放不下再头部截断
   const folderName = state.cwd.split('/').filter(Boolean).pop() ?? state.cwd;
@@ -1108,11 +1148,13 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   }
   if (tree.footerIO) {
     tree.footerIO.content = ioText;
+    tree.footerIO.fg = parseColor(theme.footerDim);
     tree.footerIO.visible = showIO;
   }
   if (tree.footerCache) {
     // 缓存段：左侧有可见段时加 · 前缀（IO 隐藏时不留悬空分隔符）；隐藏时内容清空
     tree.footerCache.content = showCache ? (showIO ? '· ' : '') + cacheText : '';
+    tree.footerCache.fg = parseColor(theme.footerDim);
     tree.footerCache.visible = showCache;
   }
   if (tree.metaCtx) {
@@ -1131,6 +1173,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   if (tree.footerCost) {
     // 成本段（最右侧）：左侧有可见段时加 · 前缀；无估算/超宽折叠时隐藏
     tree.footerCost.content = showCost ? ((showIO || showCache || showCtx ? '· ' : '') + costText) : '';
+    tree.footerCost.fg = parseColor(theme.footerDim);
     tree.footerCost.visible = showCost;
   }
   // 模型行（输入框下方，灰色块内）：模式/模型/级别/均值 + loading/esc 打断提示
@@ -1173,6 +1216,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   }
   if (tree.footerAvg) {
     tree.footerAvg.content = avgText;
+    tree.footerAvg.fg = parseColor(theme.footerDim);
     tree.footerAvg.visible = showAvg;
   }
   if (tree.footerLoad) {
@@ -1201,14 +1245,12 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     tree.queueBox.visible = pendingCount > 0;
     // 主题切换（/theme）每帧跟随（与灰块/联想浮层同底）
     tree.queueBox.backgroundColor = theme.footerBg;
-    tree.pendingRects.clear();
+    tree.pendingRowMap.clear();
     let idx = 0;
     if (pendingCount > 0) {
       const lang = state.language;
-      // 行铺满输入区宽（同 ask 面板口径；hero 0.75 居中对齐）：短文本右补空格块自带底
-      const stripW = hero && !!tree.footerBox
-        ? Math.max(32, Math.round(Math.max(24, (width ?? 80) - CONTENT_PAD) * 0.75))
-        : Math.max(16, (width ?? 80) - CONTENT_PAD);
+      // 行铺满输入区宽（同 ask 面板口径；hero 0.75 居中对齐，窄屏钳制）：短文本右补空格块自带底
+      const stripW = heroFooterWidth(width ?? 80, hero && !!tree.footerBox);
       const padChunk = (used: number) => {
         const n = Math.max(0, stripW - used);
         return { __isChunk: true as const, text: ' '.repeat(n), bg: parseColor(theme.footerBg), attributes: 0 };
@@ -1231,14 +1273,17 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
         const t = m.text.replace(/\s+/g, ' ').trim();
         const selected = i === state.pendingSelected;
         const label = tf(lang, m.mode === 'steer' ? 'pending.steerItem' : 'pending.item', { n: i + 1 });
-        const body = t.length > 38 ? `${t.slice(0, 37)}…` : t;
-        const cell = tree.queueCells[idx++]!;
+        const mid = ` ${selected ? '›' : ' '} ${label}`;
+        const bodyBudget = Math.max(4, stripW - 1 - visualWidth(mid) - 3);
+        const body = fitAsk(t, bodyBudget);
+        const rowIdx = idx++;
+        const cell = tree.queueCells[rowIdx]!;
         cell.visible = true;
+        if (opts?.withInput) tree.pendingRowMap.set(rowIdx, i);
         const lineFg = parseColor(selected ? theme.accentBlue : theme.footerText);
         try {
           // 行 = 竖线 ▍ + 1 空格 + 选中标记/序号 + 文本（透明处露出面板 footerBg 底；
           // 文本起始与输入区文字同列——灰块内是 蓝线1 + padding 1）
-          const mid = ` ${selected ? '›' : ' '} ${label}`;
           const tail = ` · ${body}`;
           cell.content = new StyledText([
             barChunk,
@@ -1254,7 +1299,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       if (pendingCount > 4) {
         const c2 = tree.queueCells[idx++]!;
         c2.visible = true;
-        const moreText = ` ${tf(state.language, 'pending.more', { n: pendingCount - 4 })}`;
+        const moreText = ` ${fitAsk(tf(state.language, 'pending.more', { n: pendingCount - 4 }), Math.max(4, stripW - 2))}`;
         c2.content = new StyledText([
           barChunk,
           { __isChunk: true as const, text: moreText, fg: parseColor(theme.footerDim), attributes: TextAttributes.DIM },
@@ -1273,15 +1318,22 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   // 运行中 delegate 面板（输入区上方 command 样式面板）：每条 delegate 一行
   // `→ 子代理 · 摘要`（点击展开/收起）；展开态在其下显示明细（💭 思考 / → 工具 /
   // ✓·✗ 结果，最多 10 条 + 省略提示）与 `⏹ 停止`（运行中）/`⏹ 已停止`（已停止）。
-  // 行数预算 = delegateRows（delegatePanelRows——computeRows/footerTop 同步减）。
-  // 点击命中：标题行 y → toggle（run 下标）；停止行 y → stop（render.ts 鼠标 handler）。
+  // 细胞池按需惰性增长（只增不减，不销毁重建），彻底消除 >48 行崩溃。
+  // 命中区经 delegateRowMap 记录相对行，访问 delegateRects 时实时取已布局细胞的 screenY。
   if (tree.delegateBox) {
     tree.delegateBox.visible = state.delegateRuns.length > 0;
     tree.delegateBox.backgroundColor = theme.footerBg; // 主题切换每帧跟随
-    tree.delegateRects.clear();
+    tree.delegateRowMap.clear();
     let idx = 0;
-    // 面板行内容宽 = 视口 - 根 paddingX(2)（bottomBlock stretch 全宽；行文本单行截断）
-    const panelW = Math.max(20, (width ?? 80) - CONTENT_PAD);
+    const getDelegateCell = (i: number): TextRenderable => {
+      while (tree.delegateCells.length <= i) {
+        const c = new TextRenderable(ctx, { content: '', wrapMode: 'none' });
+        tree.delegateBox!.add(c);
+        tree.delegateCells.push(c);
+      }
+      return tree.delegateCells[i]!;
+    };
+    const panelW = heroFooterWidth(width ?? 80, hero && !!tree.footerBox);
     const barChunk = { __isChunk: true as const, text: ACCENT_BAR, fg: parseColor(theme.suggestBorder), bg: parseColor(theme.footerBg), attributes: 0 };
     // 行铺满面板宽：短文本右补空格块自带底（同 queue/todo 口径）
     const dgPad = (used: number) => {
@@ -1290,7 +1342,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     };
     // 顶部呼吸位（本面板为归属时）：1 空行（竖线贯通、面板底色），与对话内容不断档
     if (padCarrier === 'delegate') {
-      const padCell = tree.delegateCells[idx++]!;
+      const padCell = getDelegateCell(idx++);
       padCell.visible = true;
       try {
         padCell.content = new StyledText([barChunk, dgPad(1)]);
@@ -1301,15 +1353,18 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     }
     for (let ri = 0; ri < state.delegateRuns.length; ri++) {
       const run = state.delegateRuns[ri]!;
-      const cell = tree.delegateCells[idx++]!;
+      const titleRow = idx++;
+      const cell = getDelegateCell(titleRow);
       cell.visible = true;
-      // 标题行：`→ 子代理 · 摘要` + 状态（运行中 spinner 由全局 loading 帧驱动？——面板行保持静态文本）
+      if (opts?.withInput) tree.delegateRowMap.set(titleRow, { run: ri, kind: 'toggle' });
       const statusFg = run.stopped ? theme.diffRem : run.stopRequested ? theme.footerDim : theme.accentBlue;
       const mark = run.expanded ? '▾' : '▸';
       try {
-        const titleBody = fitAsk(run.title, Math.max(10, panelW - 24));
+        const statusMax = Math.max(6, Math.floor((panelW - 4) / 2));
+        const titleTail = ` · ${fitAsk(run.status, statusMax)}`;
+        const titleBudget = Math.max(4, panelW - 1 - 3 - visualWidth(titleTail));
+        const titleBody = fitAsk(run.title, titleBudget);
         const titleMid = ` ${mark} ${titleBody}`;
-        const titleTail = ` · ${run.status}`;
         cell.content = new StyledText([
           barChunk,
           { __isChunk: true as const, text: titleMid, fg: parseColor(theme.footerText), attributes: TextAttributes.BOLD },
@@ -1323,14 +1378,14 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       // 展开明细（与 delegatePanelRows 预算严格一致：明细 ≤10 条 + 省略 1 + 停止/状态 1）
       if (run.expanded) {
         const shown = Math.min(10, run.items.length);
+        const itemBudget = Math.max(6, panelW - 4);
         for (let i = run.items.length - shown; i < run.items.length; i++) {
           const it = run.items[i]!;
-          const c2 = tree.delegateCells[idx++]!;
+          const c2 = getDelegateCell(idx++);
           c2.visible = true;
           try {
             if (it.kind === 'think') {
-              // 思考行同样转行内数学（同对话流 thinking 行；fitAsk 截断前先转，宽度按转换后算）
-              const text = fitAsk(`💭 ${inlineMathToText(it.text)}`, Math.max(8, panelW - 6));
+              const text = fitAsk(`💭 ${inlineMathToText(it.text)}`, itemBudget);
               const body = `  ${text}`;
               c2.content = new StyledText([
                 barChunk,
@@ -1338,7 +1393,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
                 dgPad(1 + visualWidth(body)),
               ]);
             } else if (it.kind === 'tool') {
-              const text = fitAsk(`→ ${it.text}`, Math.max(8, panelW - 6));
+              const text = fitAsk(`→ ${it.text}`, itemBudget);
               const body = `  ${text}`;
               c2.content = new StyledText([
                 barChunk,
@@ -1347,7 +1402,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
               ]);
             } else {
               const ok = it.ok !== false;
-              const text = fitAsk(`${ok ? '✓' : '✗'} ${it.text}`, Math.max(8, panelW - 6));
+              const text = fitAsk(`${ok ? '✓' : '✗'} ${it.text}`, itemBudget);
               const body = `  ${text}`;
               c2.content = new StyledText([
                 barChunk,
@@ -1361,12 +1416,12 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
           }
         }
         if (run.items.length > shown || run.dropped > 0) {
-          const c3 = tree.delegateCells[idx++]!;
+          const c3 = getDelegateCell(idx++);
           c3.visible = true;
           const lang = state.language;
           const extra = run.dropped > 0 ? tf(lang, 'delegate.extraTruncated', { n: run.dropped }) : '';
           const hidden = run.items.length - shown;
-          const hiddenBody = `  ${tf(lang, 'delegate.earlierHidden', { n: hidden })}${extra}`;
+          const hiddenBody = `  ${fitAsk(`${tf(lang, 'delegate.earlierHidden', { n: hidden })}${extra}`, itemBudget)}`;
           c3.content = new StyledText([
             barChunk,
             { __isChunk: true as const, text: hiddenBody, fg: parseColor(theme.footerDim), attributes: 0 },
@@ -1374,12 +1429,14 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
           ]);
           paintPanelCell(c3, theme);
         }
-        // 停止/已停止行（role 语义经文本标识——点击命中按行文本「⏹」判定；统一在
-        // delegateRects 登记 stop，鼠标 handler 按 stopRequested 防重复）
-        const c4 = tree.delegateCells[idx++]!;
+        const stopRow = idx++;
+        const c4 = getDelegateCell(stopRow);
         c4.visible = true;
+        if (opts?.withInput && !run.stopped && !run.stopRequested) {
+          tree.delegateRowMap.set(stopRow, { run: ri, kind: 'stop' });
+        }
         const stoppedTxt = run.stopped || run.stopRequested ? t(state.language, 'delegate.stoppedBtn') : t(state.language, 'delegate.stopBtn');
-        const stopBody = `  ${stoppedTxt}`;
+        const stopBody = `  ${fitAsk(stoppedTxt, itemBudget)}`;
         c4.content = new StyledText([
           barChunk,
           { __isChunk: true as const, text: stopBody, fg: parseColor(theme.diffRem), attributes: TextAttributes.BOLD },
@@ -1393,28 +1450,6 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       tree.delegateCells[idx]!.content = '';
       tree.delegateCells[idx]!.visible = false;
     }
-    // 命中区登记：delegateBox 在 bottomBlock 内（ask 下 / todo 上）——整块钉在视口底。
-    // 行序（自下而上）：footer(灰块) ← queue ← todo ← delegate ← ask；queue 首行
-    // y = wrapperTop（与 pendingRects 同式），delegate 首行 = wrapperTop - todoRows
-    // - delegateRows。逐 run 登记：折叠 1 行；展开时明细行不可点、停止行可点
-    //（run 未停止/未请求停止时）。
-    if (state.delegateRuns.length > 0 && opts?.withInput) {
-      const wrapperTop = (height ?? 24) - 7 - pendingRows - todoRows - delegateRows - state.inputLines - heroOffset;
-      // delegate 为呼吸位归属时首行为顶部空行（不可点），各运行行整体下移 1
-      let y = wrapperTop - todoRows - delegateRows + (padCarrier === 'delegate' ? 1 : 0);
-      for (let ri = 0; ri < state.delegateRuns.length; ri++) {
-        const run = state.delegateRuns[ri]!;
-        tree.delegateRects.set(y, { run: ri, kind: 'toggle' });
-        y += 1;
-        if (run.expanded) {
-          const shown = Math.min(10, run.items.length);
-          y += shown;
-          if (run.items.length > shown || run.dropped > 0) y += 1;
-          if (!run.stopped && !run.stopRequested) tree.delegateRects.set(y, { run: ri, kind: 'stop' });
-          y += 1;
-        }
-      }
-    }
   }
   // 任务清单小视图（待发送区上方）：每条一行「✓/▸/· 内容」——完成 dim、进行中
   // accent 加粗、待办 dim；最多 4 条 + 超出「还有 N 项」提示。空清单隐藏。纯显示
@@ -1423,10 +1458,8 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     tree.todoBox.visible = todoCount > 0;
     // 主题切换（/theme）每帧跟随（同 queue 面板底）
     tree.todoBox.backgroundColor = theme.footerBg;
-    // 行铺满输入区宽（同 queue 口径）：短文本右补空格块自带底
-    const todoStripW = hero && !!tree.footerBox
-      ? Math.max(32, Math.round(Math.max(24, (width ?? 80) - CONTENT_PAD) * 0.75))
-      : Math.max(16, (width ?? 80) - CONTENT_PAD);
+    // 行铺满输入区宽（同 queue 口径，窄屏钳制）：短文本右补空格块自带底
+    const todoStripW = heroFooterWidth(width ?? 80, hero && !!tree.footerBox);
     const todoPad = (used: number) => {
       const n = Math.max(0, todoStripW - used);
       return { __isChunk: true as const, text: ' '.repeat(n), bg: parseColor(theme.footerBg), attributes: 0 };
@@ -1450,14 +1483,14 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
         const done = item.status === 'completed';
         const active = item.status === 'in_progress';
         const mark = done ? '✓' : active ? '▸' : '·';
-        const text = item.content.length > 50 ? `${item.content.slice(0, 49)}…` : item.content;
+        const mid = ` ${mark} `;
+        const text = fitAsk(item.content.replace(/\s+/g, ' ').trim(), Math.max(4, todoStripW - 1 - visualWidth(mid)));
         const cell = tree.todoCells[idx++]!;
         cell.visible = true;
         try {
           // 行 = 竖线 ▍ + 1 空格 + 状态标记（同 queue 面板风格，竖线连续贯通）；
           // 完成态对号走绿色加粗（深/亮主题经 diffAdd 映射），进行中走 accent 蓝加粗
           const markFg = done ? theme.diffAdd : active ? theme.accentBlue : theme.footerDim;
-          const mid = ` ${mark} `;
           cell.content = new StyledText([
             barChunk,
             { __isChunk: true as const, text: mid, fg: parseColor(markFg), attributes: TextAttributes.BOLD },
@@ -1472,7 +1505,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       if (todoCount > 4) {
         const c2 = tree.todoCells[idx++]!;
         c2.visible = true;
-        const moreText = ` ${tf(state.language, 'todo.more', { n: todoCount - 4 })}`;
+        const moreText = ` ${fitAsk(tf(state.language, 'todo.more', { n: todoCount - 4 }), Math.max(4, todoStripW - 2))}`;
         c2.content = new StyledText([
           barChunk,
           { __isChunk: true as const, text: moreText, fg: parseColor(theme.footerDim), attributes: TextAttributes.DIM },
@@ -1486,10 +1519,10 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       tree.todoCells[idx]!.visible = false;
     }
   }
-  // 状态栏可见性：hero 模式（未开始对话）隐藏「就绪」状态，让居中 hero 布局干净；
-  // 正常交互模式需 10 行（灰色块 + 灰块外底行 + 状态栏 + 内边距），不足时隐藏状态栏；
+  // 状态栏可见性：hero 模式（未开始对话）隐藏「就绪」状态，但 Ctrl+X 前缀激活时显示快捷键提示；
+  // 正常交互模式需 11 行（灰色块 + 灰块外底行 + 状态栏 + 内边距），不足时隐藏状态栏；
   // 单任务模式仅需 4 行——状态栏 2 + 内边距 2）
-  tree.status.visible = hero ? false : opts?.withInput ? height >= 11 : height >= 4;
+  tree.status.visible = hero ? state.shortcutPrefix : opts?.withInput ? height >= 11 : height >= 4;
   tree.status.content = state.status;
 
   // 联想/提及浮层（输入区同款风格）：扁平无边框 + 输入区同底色 + 左侧深灰竖线 ▍ +
@@ -1580,10 +1613,9 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       }
       const headTitle = t(lang, men ? 'suggest.filesTitle' : 'suggest.commandsTitle');
       // 与输入区同宽同左：正常模式 footer 撑满（视口 - 根 padding 2）；hero 居中模式
-      // footer 为可用宽 0.75 居中（mountTree hero 分支同公式）——下拉像输入区的上延。
-      const availW = Math.max(24, vw - CONTENT_PAD);
+      // footer 为可用宽 0.75 居中（窄屏钳制到可用宽内）——下拉像输入区的上延。
       const heroFooter = hero && !!tree.footerBox;
-      const footerW = heroFooter ? Math.max(32, Math.round(availW * 0.75)) : Math.max(16, vw - CONTENT_PAD);
+      const footerW = heroFooterWidth(vw, heroFooter);
       tree.suggestBox.width = footerW;
       // hero 水平居中与 yoga 同式：内容盒左 1 + round(剩余/2)（floor 半列差 1 → 与输入区错开）
       tree.suggestBox.left = heroFooter ? Math.max(1, 1 + Math.round((vw - 2 - footerW) / 2)) : 1;
@@ -1678,9 +1710,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       // 打开面板不得把输入区拉到底部）；超高时 menuMaxVisible 内部滚动
       const vwMenu = width ?? 80;
       const heroFooter = hero && !!tree.footerBox;
-      const footerW = heroFooter
-        ? Math.max(32, Math.round(Math.max(24, vwMenu - CONTENT_PAD) * 0.75))
-        : Math.max(16, vwMenu - CONTENT_PAD);
+      const footerW = heroFooterWidth(vwMenu, heroFooter);
       const panelW = Math.max(12, footerW - 1); // 卡片宽 = 输入区宽 - 左侧竖线 1 列
       // 通用菜单预留 6 行；模型 sheet 另加标题下/快捷键上留白及输入区间隔，
       // 共预留 9 行，保证窗口上下提示同时出现时仍不遮住输入区。
@@ -1733,11 +1763,17 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       // 与输入区同宽同左、底边贴住灰色块（同菜单浮层；hero 居中模式保持 hero 不拉底）
       const vwPanel = width ?? 80;
       const heroFooter = hero && !!tree.footerBox;
-      const footerW = heroFooter
-        ? Math.max(32, Math.round(Math.max(24, vwPanel - CONTENT_PAD) * 0.75))
-        : Math.max(16, vwPanel - CONTENT_PAD);
+      const footerW = heroFooterWidth(vwPanel, heroFooter);
       const panelW = Math.max(12, footerW - 1); // 卡片宽 = 输入区宽 - 左侧竖线 1 列
       const panelRows = cmdPanelRows(panel, panelW, footerTop, state.language);
+      // 细胞池按需惰性扩容（只增不减，不销毁重建），超高终端不再截断底部行与关闭提示
+      if (tree.cmdPanelContent) {
+        while (tree.cmdPanelCells.length < panelRows.length) {
+          const c = new TextRenderable(ctx, { content: '', wrapMode: 'none' });
+          tree.cmdPanelContent.add(c);
+          tree.cmdPanelCells.push(c);
+        }
+      }
       tree.cmdPanelOverlay.visible = true;
       tree.cmdPanelOverlay.top = Math.max(1, footerTop - panelRows.length);
       tree.cmdPanelOverlay.left = heroFooter ? Math.max(1, 1 + Math.round((vwPanel - 2 - footerW) / 2)) : 1;
@@ -1787,8 +1823,8 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       tree.toastBox.left = Math.max(1, (width ?? 80) - w - 1); // 右缘贴视口右边界
       tree.toastIcon.content = icon;
       tree.toastIcon.visible = icon !== '';
-      // 成功绿（✓ 语义色；不随 modeBuild 青——模式色只属于模型行前缀与 $ 提示符）
-      tree.toastIcon.fg = parseColor(toast.type === 'success' ? theme.diffAdd : theme.cardErrDim);
+      // 成功绿（diffAdd）/ 错误红（diffRem，深浅主题均为高对比红色语义）
+      tree.toastIcon.fg = parseColor(toast.type === 'success' ? theme.diffAdd : theme.diffRem);
       tree.toastCell.visible = true;
       tree.toastCell.content = textW > avail - iconW ? text.slice(0, Math.max(0, fitCount(text, avail - iconW - 1))) + '…' : text;
       tree.toastCell.fg = parseColor(theme.footerDim);
@@ -1815,6 +1851,7 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   tree.tokensRects.clear();
   tree.fileRects.clear();
   tree.approvalRect = null;
+  tree.approvalHintY = null;
   for (let i = 0; i < tree.cells.length; i++) {
     const cell = tree.cells[i];
     if (i >= rows.length) {
@@ -1852,19 +1889,8 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     if (rows[i].approvalId !== undefined) {
       if (tree.approvalRect) tree.approvalRect.bottom = y;
       else tree.approvalRect = { top: y, bottom: y };
+      if (rows[i].approvalHint) tree.approvalHintY = y;
     }
-  }
-  // 待发送消息行的点击区域：底部固定块（ask + delegate + todo + 待发送区 + 灰色块）被 marginTop:auto 钉在视口
-  // 底部，位置是**确定**的（与内容长度/滚动无关）——底部块顶 = 视口 - 根底内边距(1)
-  // - delegate 面板(delegateRows) - 任务清单(todoRows) - 待发送区(pendingRows) - 灰色块(inputLines+4)。
-  // 每条消息一行（无标题行）：消息 i 在 y = wrapperTop + i。
-  if (pendingCount > 0 && opts?.withInput) {
-    tree.pendingRects.clear();
-    // hero 居中模式下底部块随根居中上移 heroOffset，命中区同步换算；
-    // queue 为呼吸位归属时首行为顶部空行（不可点），消息行整体下移 1
-    const wrapperTop = (height ?? 24) - 7 - pendingRows - todoRows - delegateRows - state.inputLines - heroOffset;
-    const msgTop = wrapperTop + (padCarrier === 'queue' ? 1 : 0);
-    for (let i = 0; i < pendingVisibleMsgs; i++) tree.pendingRects.set(msgTop + i, i);
   }
   // ask_user 提问面板（输入区上方）：**扁平面板 + 独立自定义输入**——? 问题（单选/多选，
   // cyan 加粗同命令面板标题）+ 每行 `[x] A) 选项` + 自定义行（面板**自己独立的输入缓冲**
@@ -1877,18 +1903,24 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     if (a && opts?.withInput) {
       tree.askBox.backgroundColor = theme.footerBg; // 主题切换（/theme）每帧跟随（同命令面板底色）
       const lang = state.language;
+      const askW = heroFooterWidth(width ?? 80, hero && !!tree.footerBox);
+      const askInnerW = Math.max(10, askW - 2); // askBox 有 paddingX:1
       const aRows: { text: string; style: { dim?: boolean; bold?: boolean; fg?: string } }[] = [];
       aRows.push({ text: ' ', style: {} }); // 顶部留白 1 行（同命令面板——空文本高度 0，单空格占位）
       const modeTag = a.multiple ? t(lang, 'ask.multiple') : t(lang, 'ask.single');
-      aRows.push({ text: `? ${fitAsk(a.question, Math.max(10, (width ?? 80) - 12))}（${modeTag}）`, style: { fg: 'cyan', bold: true } });
-      const optCols = Math.max(10, (width ?? 80) - 8);
+      const modeSuffix = `（${modeTag}）`;
+      aRows.push({
+        text: `? ${fitAsk(a.question, Math.max(6, askInnerW - 2 - visualWidth(modeSuffix)))}${modeSuffix}`,
+        style: { fg: 'cyan', bold: true },
+      });
+      const optCols = Math.max(10, askInnerW - 6);
       const window = askPanelWindow(state, height ?? 24, todoRows + pendingRows + delegateRows);
       const optionRows = new Map<number, number>();
       if (window.above > 0) aRows.push({ text: tf(lang, 'suggest.hint', { arrow: '↑', n: window.above }), style: { dim: true } });
       for (let i = window.top; i < window.end; i++) {
         const on = a.selected.has(i);
         const cur = a.cursor === i;
-        const label = `${i < 26 ? String.fromCharCode(65 + i) : i + 1}) ${fitAsk(a.options[i]!, optCols - 5)}`;
+        const label = `${i < 26 ? String.fromCharCode(65 + i) : i + 1}) ${fitAsk(a.options[i]!, Math.max(4, optCols - 4))}`;
         optionRows.set(aRows.length, i);
         aRows.push({
           text: `${cur ? '›' : ' '} [${on ? 'x' : ' '}] ${label}`,
@@ -1899,19 +1931,18 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       const curCustom = a.cursor === a.options.length;
       const customOn = a.custom.trim().length > 0;
       // 独立输入行：有内容显示内容、无内容显示占位；光标在高亮行时追加 ▏（输入位置提示）
-      const customText = a.custom ? fitAsk(a.custom, optCols - 7) : t(lang, 'ask.customPlaceholder');
+      const customPrefix = `${curCustom ? '›' : ' '} [${customOn ? 'x' : ' '}] ${t(lang, 'ask.custom')}：`;
+      const customBudget = Math.max(4, askInnerW - visualWidth(customPrefix) - (curCustom ? 1 : 0));
+      const customText = a.custom ? fitAsk(a.custom, customBudget) : fitAsk(t(lang, 'ask.customPlaceholder'), customBudget);
       const customRow = aRows.length;
       aRows.push({
-        text: `${curCustom ? '›' : ' '} [${customOn ? 'x' : ' '}] ${t(lang, 'ask.custom')}：${customText}${curCustom ? '▏' : ''}`,
+        text: `${customPrefix}${customText}${curCustom ? '▏' : ''}`,
         style: curCustom ? { fg: theme.accentBlue, bold: true } : customOn ? { bold: true } : { dim: true },
       });
       aRows.push({ text: `✓ ${t(lang, 'ask.confirm')}（Enter）`, style: { fg: 'green', bold: true } });
       aRows.push({ text: t(lang, 'ask.hint'), style: { dim: true } });
-      // 行铺满输入区宽 + 自带底（同菜单浮层；短文本居左、底色铺满整行）
-      const askW = hero && !!tree.footerBox
-        ? Math.max(32, Math.round(Math.max(24, (width ?? 80) - CONTENT_PAD) * 0.75))
-        : Math.max(16, (width ?? 80) - CONTENT_PAD);
-      for (const r of aRows) r.text = padRowToWidth(r.text, askW);
+      // 每行按视觉宽截断后再右补齐铺满面板宽（CJK/英文长提示均不溢出）
+      for (const r of aRows) r.text = padRowToWidth(fitAsk(r.text, askInnerW), askInnerW);
       for (let i = 0; i < tree.askCells.length; i++) {
         const cell = tree.askCells[i];
         if (i >= aRows.length) {
@@ -1996,29 +2027,49 @@ export function handleTuiMouseEvent(
       return;
     }
   }
-  // —— 拖选复制（字符级精选取中，见 AGENTS.md）——
-  // 状态机：down（左键落在内容行）→ 建立选区起点 tree.sel；drag → 移动焦点行/列；
-  // up → 若发生了真正拖动（selectionMoved）则提取选区文本写系统剪贴板并清空选区，
-  // 否则（纯点击）清空不复制。渲染层 repaintTree 读 tree.sel 给命中行画 selBg 高亮。
-  // 坐标换算：内容行 i 的事件 y = i + 1；行内显示列 c 的事件 x = c + 1（根 paddingX:1）。
-  // 菜单/审批/联想等浮层打开时拖选被下方守卫整体忽略（不穿透，保持原有点击行为）。
+  // 任何模态浮层打开时清掉陈旧选区，避免拖选状态截留模态鼠标事件
+  if (state.menu || state.cmdPanel || state.ask || state.approval) {
+    if (tree.sel) tree.sel = null;
+  }
+  // —— 拖选复制与内容行纯点击（字符级精选取中，见 AGENTS.md）——
+  // 按下内容行先建选区，松开时：发生位移 → 复制选区并弹 toast；纯点击（未拖动）→
+  // 再触发文件链接 / 思考 / token / 工具卡片切换，避免拖选复制中途误折叠思考块/卡片。
   if (tree.sel) {
-    // up：拖动结束 → 有位移则复制，否则只是点击。无论哪种都清除选区
     if (e.type === 'up' && e.button === 0) {
       const sel = tree.sel;
       tree.sel = null;
-      if (selectionMoved(sel) && typeof e.x !== 'undefined' && typeof e.y !== 'undefined') {
+      if (selectionMoved(sel)) {
         const text = selectionText(tree.lastRows, sel);
         if (text) {
           copyTextToClipboard(text);
-          // 复制成功 → 右上角 toast（✓ 已复制；立即显示，paint 在下方统一触发）
           pushToast(state, t(state.language, 'toast.copied'), 'success');
+        }
+      } else {
+        const clickY = typeof e.y === 'number' ? e.y : sel.aRow + 1;
+        const clickX = typeof e.x === 'number' ? e.x : sel.aCol + 1;
+        const links = tree.fileRects.get(clickY);
+        let opened = false;
+        if (links && onOpenFile) {
+          const col = clickX - 1;
+          for (const l of links) {
+            if (col >= l.col && col < l.col + l.width) {
+              onOpenFile(l.path);
+              opened = true;
+              break;
+            }
+          }
+        }
+        if (!opened) {
+          if (!hitTestThinking(state, tree.thinkingRects, clickY)) {
+            if (!hitTestTokens(state, tree.tokensRects, clickY)) {
+              hitTestCard(state, tree.cardRects, clickY);
+            }
+          }
         }
       }
       void paint();
       return;
     }
-    // drag：更新焦点行/列（跟随鼠标拖动，字符级）
     if (e.type === 'drag' && typeof e.x === 'number' && typeof e.y === 'number') {
       tree.sel.fRow = Math.max(0, e.y - 1);
       tree.sel.fCol = Math.max(0, e.x - 1);
@@ -2026,30 +2077,27 @@ export function handleTuiMouseEvent(
       return;
     }
   }
-  // 左键按下且未在浮层上（此时无选区）：若落在内容行，开始拖选
-  if (e.type === 'down' && e.button === 0 && typeof e.x === 'number' && typeof e.y === 'number') {
-    if (
-      !state.menu &&
-      !state.cmdPanel &&
-      !state.ask &&
-      !state.approval &&
-      !(tree.suggestBox?.visible && withinX(tree.suggestBox) && e.y >= tree.suggestBox.screenY && e.y < tree.suggestBox.screenY + tree.suggestBox.height) &&
-      e.y >= 1 &&
-      e.y <= tree.lastRows.length
-    ) {
-      tree.sel = { aRow: e.y - 1, aCol: Math.max(0, e.x - 1), fRow: e.y - 1, fCol: Math.max(0, e.x - 1) };
-    }
-  }
-  // 菜单浮层（/theme /permission /settings language 等）：点击选项行 = 选中并确认
-  // （等同数字键 + Enter，用户反馈「点击也没有可选择的语言选项」——此前菜单鼠标被整体忽略）。
-  // 面板内其它区域点击忽略；都不穿透到下层内容。
-  // 坐标：menuOverlay **无 border**（行 0 即标题行直接渲染在 top）——行 i → y = top + i，
-  // panelIdx = e.y − top（注意与联想浮层不同：suggestBox 有 border，内部行从 top+1 起）。
-  // 之前误套 suggestBox 的 −1 偏移：真实终端按屏幕位置点击命中偏下 1 行
-  // （点「语言」打开的是「状态行」操作页——用户反馈实锤，探针按公式算坐标未暴露）。
-  // 放在 cmdPanel 守卫之前：菜单确认后 pushCmdLine 会打开命令输出面板，若面板还开着
-  // （测试/边界态），重新打开的菜单点击仍应优先命中菜单，而不是被面板守卫整体吞掉。
+  // 菜单浮层（/theme /permission /settings language 等）：点击选项行 = 选中并确认；
+  // 滚轮上下滚动高亮项（跳过分组头）；面板外点击不穿透。
   if (state.menu) {
+    if (e.type === 'scroll' && e.scroll) {
+      const dir = e.scroll.direction;
+      if (dir === 'up' || dir === 'down') {
+        const step = Math.min(6, Math.max(1, Math.round(e.scroll.delta ?? 1)));
+        const opts = state.menu.options;
+        const delta = dir === 'up' ? -1 : 1;
+        let idx = state.menu.selectedIndex;
+        for (let s = 0; s < step; s++) {
+          let next = idx + delta;
+          while (next >= 0 && next < opts.length && opts[next]?.group) next += delta;
+          if (next >= 0 && next < opts.length) idx = next;
+          else break;
+        }
+        state.menu.selectedIndex = idx;
+        void paint();
+      }
+      return;
+    }
     if (e.type === 'down' && e.button === 0 && typeof e.y === 'number' && tree.menuOverlay && withinX(tree.menuOverlay)) {
       const overlayTop = (tree.menuOverlay.top ?? 0) as number;
       const panelIdx = e.y - overlayTop;
@@ -2057,23 +2105,46 @@ export function handleTuiMouseEvent(
       if (optIdx >= 0) {
         state.menu.selectedIndex = optIdx;
         confirmMenu(state);
-        // 确认提示进面板后短暂停留自动收起（与键盘路径一致——键盘由 interactive 菜单
-        // 分支调度；鼠标点选此前漏调度，「切换语言提示始终显示不消失」的根因）
         scheduleCmdPanelAutoClose(state, session, autoCloseDelayMs);
-        // 面板确认意图即时消费（键盘路径同语义；render 够不到 interactive 作用域，
-        // 经 state 回调排空；run 在飞时回调内跳过，循环开头兜底）
         state.drainMenuIntents?.();
         void paint();
       }
     }
     return;
   }
-  // 命令输出面板浮层打开时忽略鼠标（滚动/点击都不穿透到下层内容，避免误点工具卡片）
-  if (state.cmdPanel) return;
-  // 滚轮：滚动意图（见上）
+  // 命令输出面板浮层打开时：支持滚轮滚动面板内容，点击不穿透到下层内容
+  if (state.cmdPanel) {
+    if (e.type === 'scroll' && e.scroll) {
+      const dir = e.scroll.direction;
+      if (dir === 'up' || dir === 'down') {
+        const lines = Math.min(6, Math.max(1, Math.round(e.scroll.delta ?? 1) * 3));
+        state.cmdPanel.scroll = Math.max(0, state.cmdPanel.scroll + (dir === 'up' ? -lines : lines));
+        void paint();
+      }
+    }
+    return;
+  }
+  // 滚轮：ask 面板内滚动 ask 选项；其余位置滚动内容流
   if (e.type === 'scroll' && e.scroll) {
     const dir = e.scroll.direction;
     if (dir !== 'up' && dir !== 'down') return;
+    const overAsk =
+      !!state.ask &&
+      tree.askBox?.visible &&
+      ((e.x === undefined && e.y === undefined) ||
+        (withinX(tree.askBox) &&
+          typeof e.y === 'number' &&
+          e.y >= tree.askBox.screenY &&
+          e.y < tree.askBox.screenY + tree.askBox.height));
+    if (overAsk && state.ask) {
+      const step = Math.min(6, Math.max(1, Math.round(e.scroll.delta ?? 1)));
+      state.ask.cursor =
+        dir === 'up'
+          ? Math.max(0, state.ask.cursor - step)
+          : Math.min(state.ask.options.length, state.ask.cursor + step);
+      void paint();
+      return;
+    }
     const action = dir === 'up' ? 'line-up' : 'line-down';
     const lines = Math.min(6, Math.max(1, Math.round(e.scroll.delta ?? 1) * 3));
     const prev = state.scrollIntent;
@@ -2083,22 +2154,27 @@ export function handleTuiMouseEvent(
     return;
   }
   // 左键点击：
-  // ① 工具调用审批卡片（安全护栏）：点击左侧批准、右侧拒绝（y 命中审批卡区域）；
-  // ② 命令联想浮层：点击某项 → 填入该命令（等同 Tab，可继续编辑后 Enter 执行）；
-  //    浮层区域内的点击不穿透到下层内容（避免误触被遮挡的工具卡片）；
-  // ③ 思考折叠态：点击某条折叠摘要 → 单独展开该条思考（再次点击收起）；
-  // ④ token 统计模块：点击展开/收起汇总明细；
-  // ⑤ 命中工具卡片 → 切换展开/收起。
+  // ① 工具调用审批卡片（安全护栏）：仅在提示行按 [y]/[n] 实际渲染列判定批准/拒绝，点正文不误批；
+  // ② ask_user 提问面板；
+  // ③ 命令联想/@ 提及浮层；
+  // ④ 待发送消息区（withinX 守卫）；
+  // ⑤ 运行中 delegate 面板（withinX 守卫）；
+  // ⑥ 内容行按下建立拖选起点，松开无位移时触发文件链接 / 思考 / token / 工具卡片点击。
   if (e.type === 'down' && e.button === 0 && typeof e.y === 'number') {
-    // 审批卡片优先级最高：命中即按点击列批准/拒绝（左半批准、右半拒绝）
     if (hitTestApproval(state, tree.approvalRect, e.y)) {
-      const allow = typeof e.x === 'number' && e.x < width / 2;
-      state.approvalResolve?.(allow);
+      if (tree.approvalHintY !== null && e.y === tree.approvalHintY && typeof e.x === 'number') {
+        const hint = t(state.language, 'approval.hint');
+        const nIdx = hint.indexOf('[n]');
+        // 根 paddingX(1) + 审批卡左侧边框与留白 '│ '(2) = 内容起始列 3
+        const contentLeft = 3;
+        const splitX = nIdx >= 0 ? contentLeft + visualWidth(hint.slice(0, nIdx)) : Math.floor(width / 2);
+        if (e.x >= contentLeft && e.x < width - 1) {
+          state.approvalResolve?.(e.x < splitX);
+        }
+      }
       void paint();
       return;
     }
-    // ask_user 提问面板：竖向勾选列表——点击选项行 = 勾选/取消（单选互斥）、
-    // 自定义行 = 光标移过去（输入框键入内容）、确认行 = 提交；面板区域优先于内容
     if (state.ask && withinX(tree.askBox)) {
       const rowOpt = tree.askRects.get(e.y);
       if (rowOpt) {
@@ -2114,14 +2190,12 @@ export function handleTuiMouseEvent(
         } else if (rowOpt.kind === 'custom') {
           state.ask.cursor = state.ask.options.length;
         } else if (rowOpt.kind === 'confirm') {
-          submitAsk(state); // 自定义内容在面板独立缓冲里，主输入框无需清理
+          submitAsk(state);
         }
         void paint();
         return;
       }
     }
-    // 命令联想 / @ 提及浮层：点击某项 → 填入（命令填 /cmd ；提及按文件/目录插入）。
-    // 行 → items 下标经 tree.suggestRowMap 映射（-1 = ↑/↓ 提示行，点击忽略）
     const picker = state.cmdSuggest ?? state.mention;
     if (picker && tree.suggestRect && tree.input) {
       const { top, bottom } = tree.suggestRect;
@@ -2131,19 +2205,17 @@ export function handleTuiMouseEvent(
         const sel = itemIdx !== undefined && itemIdx >= 0 ? picker.items[itemIdx] : undefined;
         if (sel) {
           if (state.cmdSuggest) {
-            tree.input.setText(`/${sel} `); // 尾空格让联想自动隐藏（与 Tab 同语义）
+            tree.input.setText(`/${sel} `);
             state.cmdSuggest = null;
           } else if (state.mention) {
-            insertMention(tree.input, state.mention, itemIdx); // 目录保留 / 继续浏览；文件结束提及
+            insertMention(tree.input, state.mention, itemIdx);
           }
         }
         void paint();
         return;
       }
     }
-    // 待发送消息区：点击某条消息 → **直接编辑**（对标 Claude Code queued 点击编辑——
-    // 用户要求；与 Enter 编辑同路径：文本取回输入框、从列表移除，改完重新提交即再入列）
-    if (state.pending.length > 0) {
+    if (state.pending.length > 0 && withinX(tree.queueBox)) {
       const pIdx = tree.pendingRects.get(e.y);
       if (pIdx !== undefined) {
         const text = editPending(state, pIdx);
@@ -2155,43 +2227,33 @@ export function handleTuiMouseEvent(
         return;
       }
     }
-    // 本地文件链接（对话流中行内代码里的真实文件路径，下划线提示）：命中 →
-    // 外部编辑器打开。x 映射：根 paddingX:1 → 行内列 c 的事件 x = 1 + c（与
-    // repaintTree 的 fileRects 登记同坐标系；0-based 终端列）。链接在 answer 行，
-    // 与思考/token/卡片不重叠，放优先级链最前（更具体的命中优先）。
-    const links = tree.fileRects.get(e.y);
-    if (links && onOpenFile && typeof e.x === 'number') {
-      const col = e.x - 1;
-      for (const l of links) {
-        if (col >= l.col && col < l.col + l.width) {
-          onOpenFile(l.path);
-          void paint();
-          return;
+    if (state.delegateRuns.length > 0 && withinX(tree.delegateBox)) {
+      const dAct = tree.delegateRects.get(e.y);
+      if (dAct) {
+        const run = state.delegateRuns[dAct.run];
+        if (run) {
+          if (dAct.kind === 'toggle') {
+            run.expanded = !run.expanded;
+          } else if (!run.stopped && !run.stopRequested) {
+            run.stopRequested = true;
+            run.status = t(state.language, 'delegate.stopping');
+            state.stopSubagent?.(run.seq);
+          }
         }
+        void paint();
+        return;
       }
     }
-    // ④ 思考模块 / token 统计模块：点击切换展开/收起；
-    // ⑤ 命中工具卡片 → 切换展开/收起。
-    // ⑥ 运行中 delegate 面板（输入区上方 command 样式）：标题行 toggle 展开/收起；
-    //    ⏹ 停止行 → 标记 stopRequested（防重复）+ state.stopSubagent(run.seq) 触发停止。
-    const dAct = tree.delegateRects.get(e.y);
-    if (dAct) {
-      const run = state.delegateRuns[dAct.run];
-      if (run) {
-        if (dAct.kind === 'toggle') {
-          run.expanded = !run.expanded;
-        } else if (!run.stopped && !run.stopRequested) {
-          run.stopRequested = true;
-          run.status = t(state.language, 'delegate.stopping');
-          state.stopSubagent?.(run.seq);
-        }
-      }
-      void paint();
-      return;
+    // 落在对话内容行且无模态覆盖：建立拖选起点（纯点击动作延后到 up 时触发）
+    if (
+      !state.ask &&
+      !state.approval &&
+      typeof e.x === 'number' &&
+      e.y >= 1 &&
+      e.y <= tree.lastRows.length
+    ) {
+      tree.sel = { aRow: e.y - 1, aCol: Math.max(0, e.x - 1), fRow: e.y - 1, fCol: Math.max(0, e.x - 1) };
     }
-    if (hitTestThinking(state, tree.thinkingRects, e.y)) void paint();
-    else if (hitTestTokens(state, tree.tokensRects, e.y)) void paint();
-    else if (hitTestCard(state, tree.cardRects, e.y)) void paint();
   }
 }
 
@@ -2311,30 +2373,62 @@ export function submitAsk(state: TuiState): void {
   });
 }
 
-/** 创建 TUI 会话：建树 + 首帧，返回 paint/stop/input/onKeyPress */
-export async function startTui(state: TuiState, opts?: { withInput?: boolean }): Promise<TuiSession> {
-  // exitOnCtrlC 关闭：Ctrl+C 不再直接退出，由下方 onCtrlC 接管——输入框有内容时
-  // 清空输入框（readline 语义），输入框为空/单任务模式才退出进程（destroy 恢复终端）
-  const renderer = await createCliRenderer({ exitOnCtrlC: false });
-  const ctx = renderer as unknown as RenderContext; // CliRenderer 实现了 RenderContext
-  // 跟踪 onKeyPress/主题订阅：stop() 时统一清理，避免订阅泄漏
-  const keyUnsubs = new Set<() => void>();
-  // 工具审批卡片按键（安全护栏）：y/Enter 批准、n/Esc 拒绝。
-  // 必须在能力协商（waitForThemeMode）之前注册——实测 OpenTUI 在协商/paint 完成后
-  // 才注册的 keypress 全局监听收不到按键（事件派发已与监听注册脱节）
-  const onApprovalKey = (key: TuiKey): void => {
-    if (!state.approval) return;
-    if (key.name === 'y' || key.name === 'return' || key.name === 'kpenter' || key.name === 'linefeed') {
-      state.approvalResolve?.(true);
-    } else if (key.name === 'n' || key.name === 'escape' || key.name === 'esc') {
-      // Esc 记录「已被审批消费」：interactive 的 Esc=取消运行分支据此跳过取消
-      // （拒绝审批 ≠ 取消对话；审批 handler 先于 interactive 订阅执行）
-      state.approvalKeyJustConsumed = key.name === 'escape' || key.name === 'esc';
-      state.approvalResolve?.(false);
-    }
-    key.preventDefault(); // 消费按键不进入输入框（运行中输入框已 blur；并行审批串行排队）
+/**
+ * 工具审批卡片按键（安全护栏，导出供测试与 startTui 共用）：
+ * 仅 `y` 批准，`n` / `Enter` / `Esc` 均安全拒绝（fail-safe，与 `[y] 批准 [n] 拒绝（Enter/Esc 同）` 一致）。
+ */
+export function onApprovalKeyPress(key: TuiKey, state: TuiState, paint: () => void): void {
+  if (!state.approval) return;
+  if (key.name === 'y' && !key.ctrl && !key.meta && !key.super) {
+    state.approvalResolve?.(true);
+  } else if (
+    key.name === 'n' ||
+    key.name === 'return' ||
+    key.name === 'kpenter' ||
+    key.name === 'linefeed' ||
+    key.name === 'escape' ||
+    key.name === 'esc'
+  ) {
+    // Esc 记录「已被审批消费」：interactive 的 Esc=取消运行分支据此跳过取消
+    // （拒绝审批 ≠ 取消对话；审批 handler 先于 interactive 订阅执行）
+    state.approvalKeyJustConsumed = key.name === 'escape' || key.name === 'esc';
+    state.approvalResolve?.(false);
+  }
+  key.preventDefault(); // 消费按键不进入输入框（并行审批串行排队）
+  paint();
+}
+
+/** 绑定终端 resize 重绘（清空选区并触发重绘；返回取消订阅函数，供 startTui 与测试共用） */
+export function bindResizeRepaint(
+  renderer: { on(ev: 'resize', cb: () => void): unknown; off(ev: 'resize', cb: () => void): unknown },
+  tree: TuiTree,
+  paint: () => Promise<void>
+): () => void {
+  const onResize = (): void => {
+    tree.sel = null;
     void paint();
   };
+  renderer.on('resize', onResize);
+  return () => {
+    renderer.off('resize', onResize);
+  };
+}
+
+/** 创建 TUI 会话：建树 + 首帧，返回 paint/stop/input/onKeyPress/onExit */
+export async function startTui(state: TuiState, opts?: { withInput?: boolean }): Promise<TuiSession> {
+  // exitOnCtrlC 关闭：Ctrl+C 不再直接退出，由下方 onCtrlC 接管——输入框有内容时
+  // 清空输入框（readline 语义），输入框为空/单任务模式才走清理退出
+  const renderer = await createCliRenderer({ exitOnCtrlC: false });
+  const ctx = renderer as unknown as RenderContext; // CliRenderer 实现了 RenderContext
+  // 跟踪 onKeyPress/主题/resize 订阅：stop() 时统一清理，避免订阅泄漏
+  const keyUnsubs = new Set<() => void>();
+  const exitHandlers = new Set<() => void>();
+  let ctrlCExiting = false;
+  let destroyed = false;
+  // 工具审批卡片按键（安全护栏）：仅 y 批准，n/Enter/Esc 安全拒绝。
+  // 必须在能力协商（waitForThemeMode）之前注册——实测 OpenTUI 在协商/paint 完成后
+  // 才注册的 keypress 全局监听收不到按键（事件派发已与监听注册脱节）
+  const onApprovalKey = (key: TuiKey): void => onApprovalKeyPress(key, state, () => void paint());
   const unsubApproval = () => {
     renderer.keyInput.off('keypress', onApprovalKey);
   };
@@ -2350,9 +2444,9 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   keyUnsubs.add(unsubAsk);
   renderer.keyInput.on('keypress', onAskKey);
   // Ctrl+C：不直接退出进程（原 exitOnCtrlC 语义改由这里接管）——输入框有内容时
-  // 清空输入框（shell readline 习惯，清空后仍可继续输入/发送），输入框为空或
-  // 单任务模式（无输入框）才退出。注册在能力协商前（与审批同因：OpenTUI 协商后
-  // 注册的 keypress 监听收不到按键）。
+  // 清空输入框（shell readline 习惯，清空后仍可继续输入/发送），输入框为空时：
+  // 交互模式通知 onExit 优雅退出（取消运行任务 + exitSession 落盘 + 入口统一 stop）；
+  // 单任务模式或二次 Ctrl+C 兜底直接恢复终端并退出进程，避免僵尸进程挂起。
   const onCtrlC = (key: TuiKey): void => {
     const r = handleCtrlCKey(key, tree.input);
     if (!r) return;
@@ -2361,18 +2455,30 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
       void paint(); // 清空输入框后重绘（自动增高复位、联想/提及同步隐藏）
       return;
     }
-    // 退出：destroy 恢复终端（退出备用屏）并移除监听后进程自然退出（与 exitOnCtrlC 相同）。
-    // 终端恢复后打印会话恢复提示（omni -s <id> 可继续本次会话）——必须在 destroy 之后：
-    // 提示写在主屏，若还停在备用屏会画进看不见的屏幕（用户要求 Ctrl+C 退出时给出恢复命令）。
-    stopped = true; // 先置位：destroy 会使渲染树失效，迟到的 paint 直接 no-op
+    if (exitHandlers.size > 0 && !ctrlCExiting) {
+      ctrlCExiting = true;
+      for (const cb of [...exitHandlers]) {
+        try {
+          cb();
+        } catch (err) {
+          logCrash('exit-on-ctrl-c', err);
+        }
+      }
+      return;
+    }
+    stopped = true; // 单任务模式或二次强制 Ctrl+C：直接恢复终端并退出
     const hint = state.restoreHint;
     process.nextTick(() => {
-      try {
-        (renderer as unknown as { destroy(): void }).destroy();
-      } catch (err) {
-        logCrash('destroy-on-ctrl-c', err);
+      if (!destroyed) {
+        destroyed = true;
+        try {
+          (renderer as unknown as { destroy(): void }).destroy();
+        } catch (err) {
+          logCrash('destroy-on-ctrl-c', err);
+        }
       }
       if (hint) process.stdout.write(`\n${dim(tf(state.language, 'meta.resumeHint', { hint }))}\n`);
+      process.exit(0);
     });
   };
   const unsubCtrlC = () => {
@@ -2471,12 +2577,22 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
     renderer.off('theme_mode', onThemeMode as () => void);
   };
   keyUnsubs.add(unsubTheme);
+  // 终端尺寸变化时清空陈旧选区并触发整帧重绘（重新折行/重算浮层与命中坐标）
+  const unsubResize = bindResizeRepaint(
+    renderer as unknown as Parameters<typeof bindResizeRepaint>[0],
+    tree,
+    paint
+  );
+  keyUnsubs.add(unsubResize);
   return {
     paint,
     stop: async () => {
       stopped = true; // 先置位：晚到的 paint 不再触碰渲染树（见 paint 顶部守卫）
       for (const unsub of keyUnsubs) unsub();
       keyUnsubs.clear();
+      exitHandlers.clear();
+      if (destroyed) return;
+      destroyed = true;
       renderer.stop();
       // 恢复终端（退出备用屏 + 退出 raw mode）：renderer.stop() 只停渲染循环、不写
       // `?1049l`——/exit 正常退出路径若不 destroy，备用屏残留、退出后的提示画进看不见
@@ -2500,6 +2616,12 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
       return () => {
         keyUnsubs.delete(unsub);
         unsub();
+      };
+    },
+    onExit: (cb) => {
+      exitHandlers.add(cb);
+      return () => {
+        exitHandlers.delete(cb);
       };
     },
   };

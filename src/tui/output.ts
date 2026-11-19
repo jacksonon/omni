@@ -12,8 +12,8 @@ import type { ApprovalRequest } from '../safety/index.js';
 import type { AskResult } from '../tools/ask.js';
 import { VERSION } from '../version.js';
 import type { TuiSession } from './render.js';
-import { appendLine, clearLines, DELEGATE_ITEM_MAX, openCmdPanel, pushCmdLine, pushLine, pushToast, SPINNER_FRAMES, type DelegateRun, type TuiState, type ToolStatus, type TuiToastType } from './state.js';
-import { pushHelpText } from './commands.js';
+import { appendLine, clearLines, DELEGATE_ITEM_MAX, openCmdPanel, pushCmdLine, pushLine, pushToast, SPINNER_FRAMES, type DelegateRun, type ToolCard, type TuiState, type ToolStatus, type TuiToastType } from './state.js';
+import { closeMenu, pushHelpText } from './commands.js';
 import { t, tf } from './i18n.js';
 
 export class TuiOutput implements Output {
@@ -412,6 +412,10 @@ export class TuiOutput implements Output {
         const paths = last.card.paths ? [...last.card.paths] : [];
         if (!paths.includes(path)) paths.push(path);
         last.card.paths = paths;
+        if (toolSeq !== undefined) {
+          if (!last.card.seqs) last.card.seqs = last.card.seq !== undefined ? [last.card.seq] : [];
+          if (!last.card.seqs.includes(toolSeq)) last.card.seqs.push(toolSeq);
+        }
         last.card.summary = `→ Read ${paths.length} files`;
         this.state.spinnerIndex = 0;
         this.state.status = ''; // 执行中不显示状态栏文案（下方「执行中」不需要显示——用户要求）
@@ -476,6 +480,7 @@ export class TuiOutput implements Output {
       card: {
         id: ++this.toolSeq,
         seq: toolSeq,
+        seqs: name === 'read_file' && toolSeq !== undefined ? [toolSeq] : undefined,
         name,
         summary: argsPreview,
         status: 'running',
@@ -496,55 +501,71 @@ export class TuiOutput implements Output {
   onToolResult(ok: boolean, chars: number, preview?: string[], detail?: ToolResultDetail, toolSeq?: number): void {
     // delegate 子代理完成：面板行 → 流内结果卡（用配对 seq 精确路由，不依赖到达顺序）
     if (this.finishDelegateRun(toolSeq, ok, chars, preview)) return;
-    // 找到最近一个执行中的卡片，填入结果（默认收起，点击展开看输出）；
-    // 并行多读合并后只剩一张卡片：多次 onToolResult 中首个填结果，其余无执行中卡片自然跳过
-    for (let i = this.state.lines.length - 1; i >= 0; i--) {
-      const l = this.state.lines[i];
-      if (l.kind === 'tool' && l.card?.status === 'running') {
-        l.card.status = ok ? 'ok' : 'err';
-        l.card.output = preview ?? [];
-        l.card.chars = chars;
-        if (l.card.name === 'list_directory' && preview && preview.length && !l.card.summary.includes('(')) {
-          let count = 0;
-          const first = preview[0] ?? '';
-          const m = first.match(/(\d+)\s*个/);
-          if (m) count = parseInt(m[1], 10);
-          else count = preview.filter((line) => line.trim() && !line.startsWith('…')).length;
-          if (count > 0) l.card.summary = `${l.card.summary} (${count} items)`;
+    // 优先按 toolSeq 精确匹配执行中卡片（含并行多读合并卡的 seqs）；若对应 seq 已收尾（如
+    // 合并后的 read_file 第 2..N 个结果到达）则不误伤其它运行中卡片；无 toolSeq 时回退最近一张执行中卡片
+    let targetCard: ToolCard | undefined;
+    let alreadySettled = false;
+    if (toolSeq !== undefined) {
+      for (let i = this.state.lines.length - 1; i >= 0; i--) {
+        const c = this.state.lines[i]?.card;
+        if (this.state.lines[i]?.kind !== 'tool' || !c) continue;
+        if (c.seq === toolSeq || c.seqs?.includes(toolSeq)) {
+          if (c.status === 'running') targetCard = c;
+          else alreadySettled = true;
+          break;
         }
-        if (l.card.name === 'search_code' && preview && preview.length && !l.card.summary.includes('(')) {
-          let matches = 0;
-          const first = preview[0] ?? '';
-          const m = first.match(/(\d+)\s*处/);
-          if (m) matches = parseInt(m[1], 10);
-          else matches = preview.filter((line) => line.trim() && !line.startsWith('…') && !line.includes('匹配结果')).length;
-          l.card.summary = `${l.card.summary} (${matches} match${matches > 1 ? 'es' : ''})`;
-        }
-        if (detail) l.card.diff = detail.diff ?? null;
-        if (detail?.edit !== undefined) l.card.edit = detail.edit;
-        // run_command 实时输出已并入 final output——清空 liveLines 避免重复渲染
-        if (l.card.liveLines) l.card.liveLines = undefined;
-        // 智能默认展开规则（用户拍板）：
-        // · write_file / edit_file → 永远默认展开（写操作的 diff 必须第一时间可见，建立信任）
-        // · run_command 失败 → 强制展开（错误是排错入口）
-        // · read_file / search_code / list_directory → 始终默认收起（信息量大但通常不是当下决策点）
-        // · run_command 成功 → 收起（成功只是确认，符合预期）
-        if (!ok) {
-          // 失败强制展开：所有工具失败都展开，让用户第一时间看到错误
-          l.card.expanded = true;
-        } else if (l.card.name === 'write_file' && l.card.diff) {
-          // write_file 永远展开：新建/修改/全文重写，diff 是用户 review 的核心
-          l.card.expanded = true;
-        } else if (l.card.name === 'edit_file' && l.card.edit) {
-          // edit_file 永远展开：精确替换的 before/after 必须看到
-          l.card.expanded = true;
-        }
-        // run_command 成功、read_file、search_code、list_directory → 保持默认收起
-        break;
       }
     }
-    // 并行工具：还有卡片在跑则保持 spinner；全部结束后停止动画（下一轮 onRound 重新启动）
-    const stillRunning = this.state.lines.some((l) => l.kind === 'tool' && l.card?.status === 'running');
+    if (!targetCard && !alreadySettled) {
+      for (let i = this.state.lines.length - 1; i >= 0; i--) {
+        const l = this.state.lines[i];
+        if (l.kind === 'tool' && l.card?.status === 'running') {
+          targetCard = l.card;
+          break;
+        }
+      }
+    }
+    if (targetCard) {
+      targetCard.status = ok ? 'ok' : 'err';
+      targetCard.output = preview ?? [];
+      targetCard.chars = chars;
+      if (targetCard.name === 'list_directory' && preview && preview.length && !targetCard.summary.includes('(')) {
+        let count = 0;
+        const first = preview[0] ?? '';
+        const m = first.match(/(\d+)\s*个/);
+        if (m) count = parseInt(m[1], 10);
+        else count = preview.filter((line) => line.trim() && !line.startsWith('…')).length;
+        if (count > 0) targetCard.summary = `${targetCard.summary} (${count} items)`;
+      }
+      if (targetCard.name === 'search_code' && preview && preview.length && !targetCard.summary.includes('(')) {
+        let matches = 0;
+        const first = preview[0] ?? '';
+        const m = first.match(/(\d+)\s*处/);
+        if (m) matches = parseInt(m[1], 10);
+        else matches = preview.filter((line) => line.trim() && !line.startsWith('…') && !line.includes('匹配结果')).length;
+        targetCard.summary = `${targetCard.summary} (${matches} match${matches > 1 ? 'es' : ''})`;
+      }
+      if (detail) targetCard.diff = detail.diff ?? null;
+      if (detail?.edit !== undefined) targetCard.edit = detail.edit;
+      // run_command 实时输出已并入 final output——清空 liveLines 避免重复渲染
+      if (targetCard.liveLines) targetCard.liveLines = undefined;
+      // 智能默认展开规则（用户拍板）：
+      // · write_file / edit_file → 永远默认展开（写操作的 diff 必须第一时间可见，建立信任）
+      // · run_command 失败 → 强制展开（错误是排错入口）
+      // · read_file / search_code / list_directory → 始终默认收起（信息量大但通常不是当下决策点）
+      // · run_command 成功 → 收起（成功只是确认，符合预期）
+      if (!ok) {
+        targetCard.expanded = true;
+      } else if (targetCard.name === 'write_file' && targetCard.diff) {
+        targetCard.expanded = true;
+      } else if (targetCard.name === 'edit_file' && targetCard.edit) {
+        targetCard.expanded = true;
+      }
+    }
+    // 并行工具：还有卡片或子代理面板行在跑则保持 spinner；全部结束后停止动画
+    const stillRunning =
+      this.state.delegateRuns.length > 0 ||
+      this.state.lines.some((l) => l.kind === 'tool' && l.card?.status === 'running');
     if (!stillRunning) {
       this.stopSpinner();
       this.state.spinnerIndex = -1;
@@ -559,21 +580,29 @@ export class TuiOutput implements Output {
    * onToolResult 到达时清空 liveLines，由 final preview 接管。
    */
   onCommandOutput(chunk: string, _isError: boolean, toolSeq?: number): void {
-    if (toolSeq == null) return;
-    // 倒序找 seq 对应的卡片（toolSeq 是该次响应的配对序号）
+    // 倒序找 seq 对应的执行中卡片（card.seq 与 loop toolSeq 同命名空间；缺省回退最近运行中 run_command）
+    let targetCard: ToolCard | undefined;
     for (let i = this.state.lines.length - 1; i >= 0; i--) {
       const l = this.state.lines[i];
-      if (l.kind === 'tool' && l.card?.status === 'running' && l.card.id === toolSeq) {
-        if (!l.card.liveLines) l.card.liveLines = [];
-        for (const line of chunk.split('\n')) {
-          if (!line) continue;
-          l.card.liveLines.push(line);
-          if (l.card.liveLines.length > 8) l.card.liveLines.shift();
+      if (l.kind !== 'tool' || l.card?.status !== 'running') continue;
+      if (toolSeq !== undefined) {
+        if (l.card.seq === toolSeq) {
+          targetCard = l.card;
+          break;
         }
-        this.schedulePaint();
-        return;
+      } else if (l.card.name === 'run_command') {
+        targetCard = l.card;
+        break;
       }
     }
+    if (!targetCard) return;
+    if (!targetCard.liveLines) targetCard.liveLines = [];
+    for (const line of chunk.split('\n')) {
+      if (!line) continue;
+      targetCard.liveLines.push(line);
+      if (targetCard.liveLines.length > 8) targetCard.liveLines.shift();
+    }
+    this.schedulePaint();
   }
 
   onMaxSteps(max: number): void {
@@ -800,6 +829,12 @@ export class TuiOutput implements Output {
 
   private showNextApproval(): void {
     if (this.state.approval || this.state.ask || this.approvalQueue.length === 0) return;
+    // 审批优先级高于普通菜单/输出面板/联想浮层：先收起非关键浮层，避免遮挡审批卡
+    if (this.state.menu) closeMenu(this.state);
+    this.state.cmdPanel = null;
+    this.state.shortcutPrefix = false;
+    this.state.cmdSuggest = null;
+    this.state.mention = null;
     const next = this.approvalQueue.shift()!;
     this.activeApproval = next;
     this.state.approval = { tool: next.req.tool, summary: next.req.summary, reason: next.req.reason };
@@ -846,6 +881,12 @@ export class TuiOutput implements Output {
   private showNextAsk(): void {
     if (this.state.ask || this.state.approval || this.askQueue.length === 0) return;
     if (this.approvalQueue.length > 0) { this.showNextApproval(); return; }
+    // 提问优先级高于普通菜单/输出面板/联想浮层：先收起非关键浮层，避免遮挡提问面板
+    if (this.state.menu) closeMenu(this.state);
+    this.state.cmdPanel = null;
+    this.state.shortcutPrefix = false;
+    this.state.cmdSuggest = null;
+    this.state.mention = null;
     const next = this.askQueue.shift()!;
     this.activeAsk = next;
     this.state.ask = {
@@ -881,11 +922,18 @@ export class TuiOutput implements Output {
   }
 
   onTurnEnd(): void {
-    // 取消/异常收尾不会再等待交互结果；释放对应 Promise 和 UI，避免跨轮残留。
+    // 取消/异常收尾不会再等待交互结果；释放对应 Promise、未收尾工具卡与思考块，避免跨轮残留。
     if (this.turnActive) {
       this.turnActive = false;
       for (const entry of [...(this.activeApproval ? [this.activeApproval] : []), ...this.approvalQueue]) entry.resolve(false);
       for (const entry of [...(this.activeAsk ? [this.activeAsk] : []), ...this.askQueue]) entry.resolve(null);
+      for (const l of this.state.lines) {
+        if (l.kind === 'tool' && l.card?.status === 'running') {
+          l.card.status = 'err';
+          if (l.card.liveLines) l.card.liveLines = undefined;
+        }
+      }
+      this.thinking.finish?.();
     }
     // 兜底清理回合视觉（思考中/执行中阶段被取消时，onStreamStart/onToolResult 的清空
     // 不会执行——状态栏会残留「⠋ 思考中」+ spinner 定时器继续跑，用户反馈 ESC 后仍显示）

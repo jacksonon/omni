@@ -194,9 +194,11 @@ export interface TuiCommandContext {
   onLoginMcp?: (name: string) => Promise<string | null>;
   /**
    * /resume 恢复回调（interactive 组装）：替换 messages + sessionPath + 重置 savedCount +
-   * 把历史消息回放进对话流。命令负责加载会话文件，回调负责落地。
+   * 清空旧对话流并回放历史消息。命令负责加载会话文件，回调负责落地。
    */
-  onResume?: (file: string, msgs: ChatCompletionMessageParam[]) => void;
+  onResume?: (file: string, msgs: ChatCompletionMessageParam[]) => Promise<void> | void;
+  /** /rewind chat/both 对话回滚后同步清屏并按截断后的 messages 回放对话流 */
+  onRewindChat?: () => void;
   /**
    * /new 新建会话回调（interactive 组装）：收尾旧会话文件 → 建新会话文件并切换 →
    * 清空对话/统计/撤销栈/hook 状态 → 回到 hero 初始态。返回错误信息或 null（成功）。
@@ -966,6 +968,7 @@ export const TUI_COMMANDS: TuiCommand[] = [
         }
         if (sub === 'refresh') {
           pushCmdLine(ctx.state, { kind: 'meta', text: '正在拉取 models.dev 并重建快照…（无需 API Key）' });
+          await ctx.session?.paint?.().catch(() => {});
           const res = await refreshModelContextSnapshot();
           if (res.ok) {
             pushCmdLine(ctx.state, { kind: 'meta', text: `✓ 快照已更新：${res.info.count} 模型 · 生成于 ${res.info.generatedAt.slice(0, 10)} · 当前会话立即生效` });
@@ -990,9 +993,9 @@ export const TUI_COMMANDS: TuiCommand[] = [
     description: '切换/添加模型（/model 面板 · /model <名称> 切换 · /model add <名称> [--base-url] [--api-key] [--user-agent] 添加并持久化）',
     descriptionEn: 'Switch/add model (/model panel · /model <name> · /model add <name> [...])',
     autoClose: true, // 面板路径空输出自动收起；add/<名称> 切换为动作 → 执行完自动收起
-    run: (ctx) => {
+    run: async (ctx) => {
       // /model fetch [名称]：拉取网关 GET /v1/models 自动补全可用模型（1.0 P1 模型发现）
-      if (/^fetch/.test((ctx.args ?? '').trim())) {
+      if (/^fetch(?:\s|$)/.test((ctx.args ?? '').trim())) {
         const target = ctx.args!.trim().slice('fetch'.length).trim();
         const eps = ctx.runOpts?.models ?? [];
         const ep = target ? eps.find((m) => m.name === target) : eps.find((m) => m.name === ctx.model);
@@ -1001,19 +1004,19 @@ export const TUI_COMMANDS: TuiCommand[] = [
           return;
         }
         pushCmdLine(ctx.state, { kind: 'meta', text: `正在拉取 ${ep.baseURL}/models …` }, '/model');
-        void import('../client.js')
-          .then(({ discoverModels }) => discoverModels(ep))
-          .then((ids) => {
-            const known = new Set(eps.map((m) => m.name).concat(eps.map((m) => m.apiModel ?? '')));
-            const fresh = ids.filter((id) => !known.has(id));
-            pushCmdLine(ctx.state, { kind: 'meta', text: `远端共 ${ids.length} 个模型，未在本地列表的 ${fresh.length} 个：` });
-            for (const id of fresh.slice(0, 30)) pushCmdLine(ctx.state, { kind: 'answer', text: `· ${id}` });
-            if (fresh.length > 30) pushCmdLine(ctx.state, { kind: 'meta', text: `… 还有 ${fresh.length - 30} 个` });
-            pushCmdLine(ctx.state, { kind: 'meta', text: '添加：/model add <名> --base-url <端点>；或直接编辑 config providers/models' });
-          })
-          .catch((err) => {
-            pushCmdLine(ctx.state, { kind: 'warn', text: `模型发现失败：${err instanceof Error ? err.message : err}` });
-          });
+        await ctx.session?.paint?.().catch(() => {});
+        try {
+          const { discoverModels } = await import('../client.js');
+          const ids = await discoverModels(ep);
+          const known = new Set(eps.map((m) => m.name).concat(eps.map((m) => m.apiModel ?? '')));
+          const fresh = ids.filter((id) => !known.has(id));
+          pushCmdLine(ctx.state, { kind: 'meta', text: `远端共 ${ids.length} 个模型，未在本地列表的 ${fresh.length} 个：` });
+          for (const id of fresh.slice(0, 30)) pushCmdLine(ctx.state, { kind: 'answer', text: `· ${id}` });
+          if (fresh.length > 30) pushCmdLine(ctx.state, { kind: 'meta', text: `… 还有 ${fresh.length - 30} 个` });
+          pushCmdLine(ctx.state, { kind: 'meta', text: '添加：/model add <名> --base-url <端点>；或直接编辑 config providers/models' });
+        } catch (err) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `模型发现失败：${err instanceof Error ? err.message : err}` });
+        }
         return;
       }
       // /model：打开切换面板（↑↓/数字 + Enter）
@@ -1268,7 +1271,10 @@ export const TUI_COMMANDS: TuiCommand[] = [
       const { fileResults, dropped } = await executeRewind(ctx.sessionPath, ctx.messages, target, parsed.mode).catch(() => ({ fileResults: ['恢复失败'] as string[], dropped: 0 }));
       pushCmdLine(ctx.state, { kind: 'meta', text: `已回滚到检查点 #${parsed.index}（${rewindModeLabel(parsed.mode)}）：` });
       if (parsed.mode === 'code' || parsed.mode === 'both') for (const r of fileResults) pushCmdLine(ctx.state, { kind: 'meta', text: `· ${r}` });
-      if (parsed.mode === 'chat' || parsed.mode === 'both') pushCmdLine(ctx.state, { kind: 'meta', text: `· 对话截断 ${dropped} 条` });
+      if (parsed.mode === 'chat' || parsed.mode === 'both') {
+        ctx.onRewindChat?.();
+        pushCmdLine(ctx.state, { kind: 'meta', text: `· 对话截断 ${dropped} 条` });
+      }
       ctx.messages.push({ role: 'system', content: `[已执行 /rewind] 已回滚到检查点 #${parsed.index}（${rewindModeLabel(parsed.mode)}；用户消息「${target.userMessage.slice(0, 80)}」提交时的状态）。请勿再基于回滚前的文件内容操作。` });
       scheduleCmdPanelAutoClose(ctx.state, ctx.session);
     },
@@ -1341,8 +1347,8 @@ export const TUI_COMMANDS: TuiCommand[] = [
         pushCmdLine(ctx.state, { kind: 'warn', text: 'fork 失败（新会话不可读）' });
         return;
       }
-      // 切换到新会话（onResume：替换 messages + 会话文件 + 回放历史）
-      ctx.onResume?.(forkFile, loaded.messages);
+      // 切换到新会话（onResume：替换 messages + 会话文件 + 清空并回放历史）
+      await ctx.onResume?.(forkFile, loaded.messages);
       pushCmdLine(ctx.state, {
         kind: 'meta',
         text: `已分叉新会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 原会话保留）`,
@@ -1426,8 +1432,8 @@ export const TUI_COMMANDS: TuiCommand[] = [
         pushCmdLine(ctx.state, { kind: 'warn', text: `会话「${id}」加载失败` });
         return;
       }
-      ctx.onResume?.(hit.path, loaded.messages);
-      // 恢复会话标题（若有）→ 终端窗口标题
+      await ctx.onResume?.(hit.path, loaded.messages);
+      // 恢复会话标题（若有）→ 终端窗口标题（无标题已在 restoreSession 清空）
       if (loaded.meta.title) {
         ctx.state.sessionTitle = loaded.meta.title;
         setTerminalTitle(loaded.meta.title);
@@ -1776,8 +1782,8 @@ export const TUI_COMMANDS: TuiCommand[] = [
           pushCmdLine(ctx.state, { kind: 'warn', text: `会话「${arg}」加载失败` });
           return;
         }
-        ctx.onResume?.(hit.path, loaded.messages);
-        // 恢复会话标题（若有）→ 终端窗口标题
+        await ctx.onResume?.(hit.path, loaded.messages);
+        // 恢复会话标题（若有）→ 终端窗口标题（无标题已在 restoreSession 清空）
         if (loaded.meta.title) {
           ctx.state.sessionTitle = loaded.meta.title;
           setTerminalTitle(loaded.meta.title);
@@ -1916,7 +1922,7 @@ async function runDoctor(ctx: TuiCommandContext): Promise<void> {
     return;
   }
   pushCmdLine(ctx.state, { kind: 'meta', text: '正在诊断环境…' });
-  await ctx.session.paint().catch(() => {});
+  await ctx.session?.paint?.().catch(() => {});
   for (const line of await doctorReport(ctx.cfg)) pushCmdLine(ctx.state, { kind: 'meta', text: line });
 }
 

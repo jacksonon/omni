@@ -14,7 +14,12 @@
  */
 import { wrapChunks } from '../tui/layout.js';
 import {
+  CODE_FG,
+  DIFF_ADD_FG,
+  DIFF_REM_FG,
   FENCE_RE,
+  INLINE_CODE_FG,
+  QUOTE_FG,
   codeLineChunks,
   isTableSepLine,
   parseMarkdownLine,
@@ -24,6 +29,7 @@ import {
   type MdChunk,
 } from '../tui/markdown.js';
 import { visualWidth } from '../tui/width.js';
+import { isMiniDark, supportsTrueColor } from '../cli/mini-theme.js';
 import { useColor } from '../ui.js';
 
 const NAMED_FG: Record<string, number> = {
@@ -37,19 +43,35 @@ const NAMED_FG: Record<string, number> = {
   white: 37,
 };
 
-/** 颜色 → SGR 参数（命名色直接映射，#hex 走 24 位真彩；未知名回退 cyan） */
+/** 浅色终端下把偏亮的前景色压深，保证行内代码/代码块/diff/引用清晰可读。 */
+const LIGHT_HEX_MAP: Record<string, string> = {
+  [INLINE_CODE_FG.toLowerCase()]: '#9a5b00',
+  [CODE_FG.toLowerCase()]: '#334155',
+  [DIFF_ADD_FG.toLowerCase()]: '#15803d',
+  [DIFF_REM_FG.toLowerCase()]: '#b91c1c',
+  [QUOTE_FG.toLowerCase()]: '#475569',
+};
+
+/** RGB 转最近的 xterm 256 色 6×6×6 立方索引（供 Terminal.app 等非真彩终端回退）。 */
+function rgbToAnsi256(r: number, g: number, b: number): number {
+  return 16 + 36 * Math.round((r / 255) * 5) + 6 * Math.round((g / 255) * 5) + Math.round((b / 255) * 5);
+}
+
+/** 颜色 → SGR 参数（命名色直接映射，#hex 依终端能力走 24 位真彩或 256 色；未知名回退 cyan） */
 function colorParam(fg: string, bg: boolean): string {
-  if (fg.startsWith('#')) {
-    const m = /^#([0-9a-fA-F]{6})$/.exec(fg);
+  const mapped = !bg && isMiniDark() === false ? (LIGHT_HEX_MAP[fg.toLowerCase()] ?? fg) : fg;
+  if (mapped.startsWith('#')) {
+    const m = /^#([0-9a-fA-F]{6})$/.exec(mapped);
     if (m) {
       const r = parseInt(m[1]!.slice(0, 2), 16);
       const g = parseInt(m[1]!.slice(2, 4), 16);
       const b = parseInt(m[1]!.slice(4, 6), 16);
+      if (!supportsTrueColor()) return `${bg ? 48 : 38};5;${rgbToAnsi256(r, g, b)}`;
       return `${bg ? 48 : 38};2;${r};${g};${b}`;
     }
     return bg ? '49' : '39';
   }
-  const code = NAMED_FG[fg] ?? NAMED_FG['cyan']!;
+  const code = NAMED_FG[mapped] ?? NAMED_FG['cyan']!;
   return String(bg ? code + 10 : code);
 }
 
@@ -76,12 +98,15 @@ export function chunksToAnsi(chunks: MdChunk[], color: boolean = useColor): stri
     .join('');
 }
 
-/** 取文本尾部不超过 width 列的片段（live 预览单行截断用，与 mini 的 tailToWidth 同规则） */
+/** 取文本尾部不超过 width 列的片段（live 预览单行截断用，按码点遍历避免拆断代理对） */
 function tailStr(text: string, width: number): string {
+  if (width <= 0) return '';
   if (visualWidth(text) <= width) return text;
+  if (width === 1) return '…';
+  const chars = Array.from(text);
   let out = '';
-  for (let i = text.length - 1; i >= 0; i--) {
-    const ch = text[i]!;
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const ch = chars[i]!;
     if (visualWidth(ch + out) > width - 1) break;
     out = ch + out;
   }
