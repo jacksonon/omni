@@ -1,4 +1,4 @@
-import { MiniInputBuffer, type MiniInputKey } from './mini-input.js';
+import { MiniInputBuffer, installMiniKeyNormalizer, type MiniInputKey } from './mini-input.js';
 import { ConsoleOutput } from '../output/console.js';
 /**
  * 交互模式：readline 循环，消息跨轮次保留（上下文连续）。
@@ -53,7 +53,7 @@ import {
   lastUserText,
 } from '../agent/report.js';
 import { sessionWarnings } from '../agent/warnings.js';
-import { loadInputHistory, saveInputHistory } from './history.js';
+import { INPUT_HISTORY_MAX, loadInputHistory, saveInputHistory } from './history.js';
 import { HOOK_EVENTS } from '../hooks/index.js';
 import { findSessionCandidates, listSessions, loadSession, createSession, removeEmptySession, deleteSessionFile, sessionIdFromPath, updateSessionTitle, updateSessionMeta, resolveSessionTarget } from '../agent/session.js';
 import { resolveCdArg } from '../agent/workspace.js';
@@ -104,6 +104,8 @@ export async function runInteractive(
     onRl?: (rl: { pause(): void; resume(): void; write(data: string | null, key?: { ctrl?: boolean; name?: string }): void; line: string; prompt(preserveCursor?: boolean): void }) => void;
   } = {}
 ): Promise<void> {
+  const fallbackPrint = console.log;
+  const suggestPrint = (out as unknown as { print?: (s: string) => void }).print?.bind(out) ?? ((s: string) => fallbackPrint(s));
   const pickMenu = (stdin: NodeJS.ReadStream, items: PickerItem[], options: PickerOptions): Promise<number> => {
     if (out instanceof MiniOutput) return out.pickMenu(stdin, items, options);
     return pickFromList(stdin, items, { ...options, placement: 'screen' });
@@ -185,7 +187,15 @@ export async function runInteractive(
       dirs,
     });
     // 第二词（含 `/` 后有空格）：面板不参与，候选照旧交 readline 原生列表
-    if (!/^\/[a-z-]*$/.test(trimmedHead)) return [hits, word];
+    if (!/^\/[a-z-]*$/.test(trimmedHead)) {
+      if (out instanceof MiniOutput && out.hasComposer()) {
+        const uniqSecond = [...new Set(hits)];
+        if (uniqSecond.length <= 1) return [uniqSecond, word];
+        const pref = commonPrefix(uniqSecond);
+        return pref.length > word.length ? [[pref], word] : [[], line];
+      }
+      return [hits, word];
+    }
     const uniq = [...new Set(hits)];
     if (uniq.length === 0) return [[], word];
     const prefix = commonPrefix(uniq);
@@ -194,26 +204,30 @@ export async function runInteractive(
     suggestRef?.listAll();
     return [[], word];
   };
-  // keypress 发射前置 + /stop 轮内拦截（codex /stop 命令）：
-  // Node readline 把回车 keypress 只发给接口创建前挂载的监听器（后挂的收不到
-  // return/enter，pty 实证），而 keypress 事件需要发射装置先就位——此处提前开启
-  // 发射（幂等标记，后方原调用自动跳过），顺序与实证一致：emit → 监听 → 建接口。
-  // 轮内提交 `/stop` 时吞掉该行（置空→主循环空行分支跳过）并 abort 本轮；
-  // 中断槽为空 = 取消语义，loop 优雅结束本轮（与 Esc 同机制）。
+  // keypress 发射前置 + /stop 轮内拦截 + 括号粘贴/Shift+Enter 前置拦截：
+  // Node readline 把回车 keypress 只发给接口创建前挂载的监听器（后挂的在 readline 提交清空之后才收到），
+  // 因此 /stop、paste-start..paste-end 内的换行、console 模式的 Shift+Enter/Alt+Enter 均在接口创建前拦截。
   let stopHook: {
     isActive: () => boolean;
     line: () => string;
     swallow: () => void;
     abort: () => void;
   } | null = null;
+  let preKeyHook: ((key?: MiniInputKey) => boolean) | null = null;
+  // CSI-u / modifyOtherKeys 规范化（console 与 mini 共用；mini 入口已装时幂等跳过）：
+  // 先于一切 keypress 监听器重组被 Node 拆开的分片并解码，Shift+字母等组合键不再漏字符进输入框。
+  let uninstallKeyNormalizer: () => void = () => {};
   if (input.isTTY) {
+    uninstallKeyNormalizer = installMiniKeyNormalizer(input);
     const pre = input as unknown as { __omniKeypressOn?: boolean };
     if (!pre.__omniKeypressOn) {
       classicReadline.emitKeypressEvents(input);
       pre.__omniKeypressOn = true;
     }
-    input.on('keypress', ((_ch: unknown, key?: { name?: string }) => {
+    input.on('keypress', ((_ch: unknown, key?: MiniInputKey) => {
       try {
+        if (key?.miniBuffered || key?.miniHandled) return;
+        if (preKeyHook?.(key)) return;
         if (!stopHook || !stopHook.isActive()) return;
         if (key?.name !== 'return' && key?.name !== 'enter') return;
         if (!isStopCommand(stopHook.line())) return;
@@ -229,6 +243,7 @@ export async function runInteractive(
     output,
     prompt: opts.prompt ?? cyan('omni> '),
     completer: input.isTTY ? completer : undefined,
+    historySize: INPUT_HISTORY_MAX,
   });
   if (input.isTTY) {
     // 输入历史跨会话（codex composer history 对等）：落盘 oldest→newest，
@@ -253,7 +268,7 @@ export async function runInteractive(
       (rl as unknown as { line: string }).line = tail;
       (rl as unknown as { cursor: number }).cursor = tail.length;
       (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
-      console.log(dim(`  已载入 ${lines.length} 行组稿（回车发送 · \\ 续行 · Ctrl+C 放弃）`));
+      suggestPrint(dim(`  已载入 ${lines.length} 行组稿（回车发送 · \\ 续行 · Ctrl+C 放弃）`));
       rl.prompt(true);
     });
   }
@@ -289,6 +304,7 @@ export async function runInteractive(
     out.setInputActions({
       busy: () => inTurn,
       pending: () => miniBuffer.pending(),
+      continuedLines: () => contBuf.map(stripLineContinuation),
       submit: (text, mode) => {
         if (hasLineContinuation(text)) {
           contBuf.push(text);
@@ -327,7 +343,62 @@ export async function runInteractive(
     },
   };
   let inBracketedPaste = false;
+  let pasteSawReturn = false;
   const pasteBuf: string[] = [];
+  preKeyHook = (key?: MiniInputKey): boolean => {
+    if (!key) return false;
+    if (key.name === 'paste-start') {
+      inBracketedPaste = true;
+      pasteSawReturn = false;
+      pasteBuf.length = 0;
+      return false;
+    }
+    if (key.name === 'paste-end') {
+      inBracketedPaste = false;
+      pasteSawReturn = false;
+      if (pasteBuf.length > 0) {
+        if (out instanceof MiniOutput && out.hasComposer()) out.clearComposer();
+        const cur = rl.line ?? '';
+        contBuf.push(...pasteBuf.map((l) => (hasLineContinuation(l) ? l : `${l}\\`)));
+        (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
+        suggestPrint(dim(`  （已接收粘贴 ${pasteBuf.length + (cur ? 1 : 0)} 行，回车发送 · Ctrl+C 放弃）`));
+        rl.prompt(true);
+        pasteBuf.length = 0;
+      }
+      return false;
+    }
+    if (inBracketedPaste) {
+      if (key.name === 'return' || key.name === 'enter') {
+        if (key.name === 'enter' && pasteSawReturn) {
+          pasteSawReturn = false;
+          Object.assign(key, { name: 'escape', ctrl: false, meta: false, shift: false, miniHandled: true, miniBuffered: true });
+          return true;
+        }
+        pasteSawReturn = key.name === 'return';
+        pasteBuf.push(rl.line ?? '');
+        (rl as unknown as { line: string }).line = '';
+        (rl as unknown as { cursor: number }).cursor = 0;
+        Object.assign(key, { name: 'escape', ctrl: false, meta: false, shift: false, miniHandled: true, miniBuffered: true });
+        return true;
+      }
+      pasteSawReturn = false;
+      return false;
+    }
+    // Shift+Enter / Alt+Enter 行内续行（现代终端多行编辑；console 模式需在 readline 提交前拦截）
+    const isAltEnter = (key.meta && (key.name === 'return' || key.name === 'enter')) || key.sequence === '\x1b\r' || key.sequence === '\x1b\n';
+    const isShiftEnter = (key.shift && (key.name === 'return' || key.name === 'enter')) || key.sequence === '\x1b[13;2u' || key.sequence === '\x1b[27;2;13~';
+    if ((isAltEnter || isShiftEnter) && !inTurn && !(out instanceof MiniOutput && out.hasComposer())) {
+      const cur = rl.line ?? '';
+      contBuf.push(hasLineContinuation(cur) ? cur : `${cur}\\`);
+      (rl as unknown as { line: string }).line = '';
+      (rl as unknown as { cursor: number }).cursor = 0;
+      (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
+      Object.assign(key, { name: 'escape', ctrl: false, meta: false, shift: false, miniHandled: true, miniBuffered: true });
+      rl.prompt();
+      return true;
+    }
+    return false;
+  };
   if (input.isTTY) {
     process.stdout.write(ENABLE_BRACKETED_PASTE);
     const flagged = input as unknown as { __omniKeypressOn?: boolean };
@@ -337,37 +408,7 @@ export async function runInteractive(
     }
     input.on('keypress', (_ch: unknown, key?: MiniInputKey) => {
       try {
-        if (key?.miniHandled) return;
-        if (key?.name === 'paste-start') {
-          inBracketedPaste = true;
-          pasteBuf.length = 0;
-          return;
-        }
-        if (key?.name === 'paste-end') {
-          inBracketedPaste = false;
-          if (pasteBuf.length > 0) {
-            if (out instanceof MiniOutput && out.hasComposer()) out.clearComposer();
-            const cur = rl.line ?? '';
-            contBuf.push(...pasteBuf.map((l) => (hasLineContinuation(l) ? l : `${l}\\`)));
-            (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
-            console.log(dim(`  （已接收粘贴 ${pasteBuf.length + (cur ? 1 : 0)} 行，回车发送 · Ctrl+C 放弃）`));
-            rl.prompt(true);
-            pasteBuf.length = 0;
-          }
-          return;
-        }
-        // Shift+Enter / Alt+Enter 行内续行（现代终端多行编辑）
-        const isAltEnter = (key?.meta && (key?.name === 'return' || key?.name === 'enter')) || key?.sequence === '\x1b\r' || key?.sequence === '\x1b\n';
-        const isShiftEnter = (key?.shift && (key?.name === 'return' || key?.name === 'enter')) || key?.sequence === '\x1b[13;2u' || key?.sequence === '\x1b[27;2;13~';
-        if ((isAltEnter || isShiftEnter) && !inTurn) {
-          const cur = rl.line ?? '';
-          contBuf.push(hasLineContinuation(cur) ? cur : `${cur}\\`);
-          (rl as unknown as { line: string }).line = '';
-          (rl as unknown as { cursor: number }).cursor = 0;
-          (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
-          rl.prompt();
-          return;
-        }
+        if (key?.miniBuffered || key?.miniHandled) return;
         if (!inTurn || !turnAbort || turnAbort.signal.aborted) return;
         // Esc 中断（codex status 行 `esc to interrupt`）；Ctrl+C 同样中断而非退出
         if (key?.name === 'escape' || (key?.ctrl && key?.name === 'c')) {
@@ -382,8 +423,10 @@ export async function runInteractive(
     // （codex clear_for_ctrl_c：清 draft 不退出；退出走 /exit 或 Ctrl+D；空行双击提供退出快捷）。
     // Shell 模式（`!` 开头）提示符同步回正常（下方的 bang 监听器平时维护，SIGINT 后补一次）。
     let lastEmptySigintTime = 0;
+    let exiting = false;
     (rl as unknown as { on(e: string, h: () => void): void }).on('SIGINT', () => {
       try {
+        if (exiting) return;
         if (inTurn) {
           turnAbort?.abort();
         } else {
@@ -391,14 +434,16 @@ export async function runInteractive(
           if (cur === '' && contBuf.length === 0) {
             const now = Date.now();
             if (now - lastEmptySigintTime < 2000) {
-              if (input.isTTY) process.stdout.write(DISABLE_BRACKETED_PASTE);
-              void finishSession().then(() => process.exit(0));
+              exiting = true;
+              if (out instanceof MiniOutput && out.hasComposer()) out.clearComposer();
+              suggestPrint(dim('  正在保存会话并退出…'));
+              rl.close();
               return;
             }
             lastEmptySigintTime = now;
             if (out instanceof MiniOutput && out.hasComposer()) {
               out.clearComposer();
-              process.stdout.write(`${dim('（再次按 Ctrl+C 或按 Ctrl+D 退出）')}\n`);
+              suggestPrint(dim('（再次按 Ctrl+C 或按 Ctrl+D 退出）'));
             } else {
               process.stdout.write(`\n${dim('（再次按 Ctrl+C 或按 Ctrl+D 退出）')}\n`);
             }
@@ -428,8 +473,9 @@ export async function runInteractive(
         /* 接口已关闭，忽略 */
       }
     };
-    input.on('keypress', (_ch: unknown, key?: { name?: string; ctrl?: boolean }) => {
+    input.on('keypress', (_ch: unknown, key?: MiniInputKey) => {
       try {
+        if (key?.miniBuffered || key?.miniHandled) return;
         if (inTurn || !input.isTTY) return;
         const cur = rl.line ?? '';
         if (key?.name === 'escape' && isBangShellCommand(cur) && stripBangPrefix(cur) === '') {
@@ -457,7 +503,7 @@ export async function runInteractive(
         if (want !== bangPrompt && contBuf.length === 0) {
           bangPrompt = want;
           applyPrompt();
-          redrawBangPrompt();
+          if (key?.name !== 'return' && key?.name !== 'enter') redrawBangPrompt();
         }
         // Ctrl+R 历史搜索（codex history-search）：modal 选一条回填到输入行（不提交）；
         // Tab @ 选择同款 pickFromList；空历史直接放行
@@ -473,7 +519,17 @@ export async function runInteractive(
                 });
                 if (idx >= 0) {
                   const v = items[idx]!.value;
-                  setRlText(v, v.length);
+                  const parts = v.replace(/\r\n/g, '\n').split('\n');
+                  if (parts.length > 1) {
+                    contBuf = parts.slice(0, -1).map((l) => (hasLineContinuation(l) ? l : `${l}\\`));
+                    (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
+                    const tail = parts[parts.length - 1]!;
+                    setRlText(tail, tail.length);
+                  } else {
+                    contBuf = [];
+                    applyPrompt();
+                    setRlText(v, v.length);
+                  }
                 }
               } catch {
                 /* 选择器异常：保留原行 */
@@ -488,7 +544,6 @@ export async function runInteractive(
       }
     });
   }
-  const suggestPrint = (out as unknown as { print?: (s: string) => void }).print?.bind(out) ?? ((s: string) => console.log(s));
   const suggestPosition = (): { rows: number; cols: number; endRows: number; endCols: number } => {
     const pos = rl.getCursorPos();
     const editable = rl as unknown as { cursor: number };
@@ -551,8 +606,9 @@ export async function runInteractive(
   // 粘贴突发跟踪（独立监听，不看 inTurn——突发横跨多轮提交；只计数不消费按键）
   const pasteTracker = new PasteBurstTracker();
   if (input.isTTY) {
-    input.on('keypress', (_ch: unknown, key?: { name?: string }) => {
+    input.on('keypress', (_ch: unknown, key?: MiniInputKey) => {
       try {
+        if (key?.miniBuffered || key?.miniHandled) return;
         pasteTracker.key(key?.name);
       } catch {
         /* 计数永不打断输入 */
@@ -563,7 +619,7 @@ export async function runInteractive(
     try {
       // 粘贴多行刚被按行提交过：在空闲提示符处提示一次（轮内不打断流式输出）
       const pasted = pasteTracker.takePending();
-      if (pasted > 0) console.log(dim(`（检测到粘贴 ${pasted} 行被分成多次提交；多行单消息请用 \\ 续行）`));
+      if (pasted > 0) suggestPrint(dim(`（检测到粘贴 ${pasted} 行被分成多次提交；多行单消息请用 \\ 续行）`));
       // mini 轮末停放：输入行已有回填文字，用 prompt(true) 把光标留在末尾
       //（无参 prompt 会把光标重置为 0，退格删不掉；takeParked 消费一次，
       // console 等渲染层没有该方法，可选链回退 false，原行为不变）
@@ -582,7 +638,7 @@ export async function runInteractive(
   if (input.isTTY) {
     input.on('keypress', ((ss: unknown, key?: MiniInputKey) => {
       try {
-        if (key?.miniHandled) return;
+        if (key?.miniBuffered || key?.miniHandled) return;
         if (key?.name === 'tab' && !key?.ctrl && !inTurn) {
           const cur = rl.line ?? '';
           if (!cur.trimStart().startsWith('/')) {
@@ -698,7 +754,7 @@ export async function runInteractive(
   const continueSessionFile = async (file: string, verb: string, label: string): Promise<void> => {
     const loaded = await loadSession(file);
     if (!loaded) {
-      console.log(red(`会话「${label}」加载失败`));
+      suggestPrint(red(`会话「${label}」加载失败`));
       return;
     }
     const prevPath = runOpts.sessionPath;
@@ -711,11 +767,11 @@ export async function runInteractive(
     runOpts.events = await EventRecorder.open(file).catch(() => oldEv);
     // 被替换的是本次交互刚创建的空占位会话（0 条消息）→ 删除，避免残留孤儿会话
     if (prevPath && prevPath !== file) await removeEmptySession(prevPath).catch(() => {});
-    console.log(green(`已${verb}会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 模型 ${loaded.meta.model}${loaded.meta.title ? ` · 标题「${loaded.meta.title}」` : ''}）`));
+    suggestPrint(green(`已${verb}会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 模型 ${loaded.meta.model}${loaded.meta.title ? ` · 标题「${loaded.meta.title}」` : ''}）`));
     reprintHeader();
     if (loaded.meta.title) setTerminalTitle(loaded.meta.title);
   };
-  if (opts.intro !== false) console.log('输入任务开始；/exit 退出，/settings help 查看帮助。');
+  if (opts.intro !== false) suggestPrint('输入任务开始；/exit 退出，/settings help 查看帮助。');
   safePrompt();
   // 会话收尾（/exit 与 EOF/Ctrl+D 共用：偏好落盘 + 事件 flush + 会话定稿 + 空占位清理）；
   // 幂等：EOF 紧跟 /exit 等重复路径只做一次
@@ -796,7 +852,7 @@ export async function runInteractive(
     }
     if (isShortcutsHelpRequest(cmd)) {
       // 单行 `?`：快捷键帮助（codex `?` 覆盖层；问句照常进模型，不建检查点不调 LLM）
-      for (const l of formatShortcutsHelp(out instanceof MiniOutput)) console.log(dim(`  ${l}`));
+      for (const l of formatShortcutsHelp(out instanceof MiniOutput)) suggestPrint(dim(`  ${l}`));
       safePrompt();
       continue;
     }
@@ -810,9 +866,44 @@ export async function runInteractive(
       const remote = runOpts.remote;
       try {
         if (cmd.startsWith('/')) {
-          const lines = await runRemoteCommand(remote, cmd, out, async (title, values, current) => {
+          const head = cmd.split(/\s+/)[0] ?? cmd;
+          const PERM_LABEL: Record<string, string> = {
+            read: '只读',
+            ask: '请求批准',
+            safe: '帮我批准',
+            full: '完全访问',
+          };
+          const lines = await runRemoteCommand(remote, cmd, out, async (title, values, current, cmdHead) => {
             if (!input.isTTY) return null;
-            const selected = await pickMenu(input, values.map(value => ({ label: value, value })), {
+            const remoteModels = (remote.status.models ?? []) as Array<{
+              name: string;
+              displayName?: string;
+              apiModel?: string;
+              provider?: string;
+              baseURL?: string;
+              reasoningEffort?: string;
+              limit?: { context?: number; output?: number };
+            }>;
+            const items: PickerItem[] = values.map((value) => {
+              if (cmdHead === '/model') {
+                const ep = remoteModels.find((m) => m.name === value);
+                if (ep) {
+                  return {
+                    label: `${ep.displayName ?? ep.name}${ep.name === current ? ' (current)' : ''}`,
+                    description: formatModelPickLabel(
+                      { ...ep, intelligence: describeModelIntelligence(ep.name) ?? describeModelIntelligence(ep.apiModel) },
+                      false
+                    ).split(' · ').slice(1).join(' · '),
+                    value,
+                  };
+                }
+              }
+              if (cmdHead === '/permission') {
+                return { label: `${PERM_LABEL[value] ?? value}${value === current ? ' ✓' : ''}`, value };
+              }
+              return { label: `${value}${value === current ? ' ✓' : ''}`, value };
+            });
+            const selected = await pickMenu(input, items, {
               title, selected: Math.max(0, values.indexOf(current ?? '')), hint: 'enter select · esc back · ↑↓ navigate',
             });
             return selected >= 0 ? values[selected]! : null;
@@ -822,14 +913,25 @@ export async function runInteractive(
           currentModel = remote.status.model ?? currentModel;
           permission = runOpts.permission ?? 'safe';
           planMode = runOpts.planMode ?? false;
+          if (input.isTTY && !bangPrompt) applyPrompt();
+          if (out instanceof MiniOutput && ['/new', '/clear', '/model', '/compact', '/resume', '/session', '/cd'].includes(head)) {
+            out.lastPromptTokens = undefined;
+            if (runOpts.cfg && ['/new', '/clear', '/cd'].includes(head)) {
+              out.reprintHeader(runOpts.cfg, runOpts.permission);
+            }
+          }
           messages.splice(0, messages.length, ...remote.messages);
         } else {
+          const shell = isBangShellCommand(cmd);
+          if (shell && !stripBangPrefix(cmd)) {
+            safePrompt();
+            continue;
+          }
           inTurn = true;
           rearmTurnAbort();
           out.onUserMessage(cmd, queuedSubmission?.mode);
           const attachments = await remoteAttachments(cmd, runOpts.initialImages);
           runOpts.initialImages = undefined;
-          const shell = isBangShellCommand(cmd);
           const reason = await remote.run(shell ? stripBangPrefix(cmd) : cmd, { runOpts, attachments, echoed: true, shell });
           messages.splice(0, messages.length, ...remote.messages);
           out.onTurnEnd(reason);
@@ -846,7 +948,7 @@ export async function runInteractive(
     }
     if (isStopCommand(cmd)) {
       // /stop：空闲时没有正在执行的任务（轮内提交走前置拦截 abort，不会落到这里）
-      console.log(dim('（当前没有正在执行的任务）'));
+      suggestPrint(dim('（当前没有正在执行的任务）'));
       safePrompt();
       continue;
     }
@@ -860,7 +962,7 @@ export async function runInteractive(
       }
       const file = await createSession({ project: process.cwd(), model: currentModel }).catch(() => null);
       if (!file) {
-        console.log(dim('（创建会话失败，无法写入会话目录）'));
+        suggestPrint(dim('（创建会话失败，无法写入会话目录）'));
         return false;
       }
       messages.length = 0;
@@ -882,14 +984,14 @@ export async function runInteractive(
         safePrompt();
         continue;
       }
-      console.log(dim('（已清空上下文，开始新一轮对话）'));
+      suggestPrint(dim('（已清空上下文，开始新一轮对话）'));
       reprintHeader();
       safePrompt();
       continue;
     }
     if (cmd === '/pwd') {
       // /pwd：显示当前工作目录（codex 同款；配合 /cd 使用）
-      console.log(process.cwd());
+      suggestPrint(process.cwd());
       safePrompt();
       continue;
     }
@@ -897,10 +999,10 @@ export async function runInteractive(
       // /copy：复制上一条 assistant 回复进系统剪贴板（codex 同款；OSC52 + 平台工具）
       const text = lastAssistantText(messages);
       if (!text) {
-        console.log(dim('（暂无可复制的模型回复）'));
+        suggestPrint(dim('（暂无可复制的模型回复）'));
       } else {
         copyTextToClipboard(text);
-        console.log(green(`已复制上一条回复（${text.length} 字符）到剪贴板`));
+        suggestPrint(green(`已复制上一条回复（${text.length} 字符）到剪贴板`));
       }
       safePrompt();
       continue;
@@ -911,7 +1013,7 @@ export async function runInteractive(
         safePrompt();
         continue;
       }
-      console.log(dim('（已新建会话，回到初始状态）'));
+      suggestPrint(dim('（已新建会话，回到初始状态）'));
       reprintHeader();
       safePrompt();
       continue;
@@ -921,7 +1023,7 @@ export async function runInteractive(
       planMode = !planMode;
       runOpts.planMode = planMode;
       if (input.isTTY && !bangPrompt) applyPrompt();
-      console.log(
+      suggestPrint(
         planMode
           ? dim('已进入计划模式（只读调研，不会修改文件；/plan 退出）')
           : dim('已退出计划模式（可正常修改文件/执行命令）')
@@ -944,15 +1046,15 @@ export async function runInteractive(
       const applyPermissionChoice = (choice: string): void => {
         const next = PERMS[choice];
         if (!next) {
-          console.log(red(`未知权限「${choice}」——可选：只读 / 请求批准 / 帮我批准 / 完全访问`));
+          suggestPrint(red(`未知权限「${choice}」——可选：只读 / 请求批准 / 帮我批准 / 完全访问`));
         } else if (runOpts.trusted === false && next !== 'read') {
           // 未信任目录：强制只读，禁止提升（工作区信任的硬约束，/permission 不能绕过）
-          console.log(red('当前目录未受信任——权限锁定为只读（read），无法提升（首次进入时批准信任即可提升）'));
+          suggestPrint(red('当前目录未受信任——权限锁定为只读（read），无法提升（首次进入时批准信任即可提升）'));
         } else {
           permission = next;
           runOpts.permission = next;
           runOpts.safetyGate?.setTier(next); // 共用闸门（子代理）同步
-          console.log(out instanceof MiniOutput ? dim(`• Permissions changed to ${next}`) : green(`已切换安全权限 → ${PERM_LABEL[next]}`));
+          suggestPrint(out instanceof MiniOutput ? dim(`• Permissions changed to ${next}`) : green(`已切换安全权限 → ${PERM_LABEL[next]}`));
         }
       };
       if (!want) {
@@ -970,7 +1072,7 @@ export async function runInteractive(
           }
           applyPermissionChoice(items[idx].value);
         } else {
-          console.log(dim(`当前安全权限：${PERM_LABEL[permission]}（/permission 只读|请求批准|帮我批准|完全访问 切换）`));
+          suggestPrint(dim(`当前安全权限：${PERM_LABEL[permission]}（/permission 只读|请求批准|帮我批准|完全访问 切换）`));
         }
       } else {
         applyPermissionChoice(want);
@@ -982,7 +1084,7 @@ export async function runInteractive(
       // /undo：撤销最近一次 write_file 修改（/undo all = 全部撤销，回到会话前状态）
       const stack = runOpts.undoStack;
       if (!stack || stack.size === 0) {
-        console.log(dim('没有可撤销的写操作（本次会话尚未修改文件）'));
+        suggestPrint(dim('没有可撤销的写操作（本次会话尚未修改文件）'));
         safePrompt();
         continue;
       }
@@ -992,15 +1094,15 @@ export async function runInteractive(
         const entries = await stack.popAllForUndo();
         const results: string[] = [];
         for (const e of entries) results.push(await applyUndo(e).catch(() => `撤销失败：${e.path}`));
-        console.log(green(`已撤销全部 ${results.length} 个写操作`));
-        for (const r of results) console.log(dim(`· ${r}`));
+        suggestPrint(green(`已撤销全部 ${results.length} 个写操作`));
+        for (const r of results) suggestPrint(dim(`· ${r}`));
         messages.push({ role: 'system', content: `[已执行 /undo all] 本次会话 ${results.length} 个文件修改已全部回滚，请勿再基于旧结果操作。` });
       } else {
         // popForUndo：pop 时捕获「撤销前」状态进 redo 栈（/redo 恢复）
         const entry = await stack.popForUndo();
         if (!entry) continue;
         const msg = await applyUndo(entry).catch(() => `撤销失败：${entry.path}`);
-        console.log(green(stack.size > 0 ? `${msg}（还有 ${stack.size} 个可撤销，/undo all 全部撤销）` : `${msg}（无更多可撤销）`));
+        suggestPrint(green(stack.size > 0 ? `${msg}（还有 ${stack.size} 个可撤销，/undo all 全部撤销）` : `${msg}（无更多可撤销）`));
         messages.push({ role: 'system', content: `[已执行 /undo] ${msg}。该文件的写操作已回滚，请勿再基于旧内容操作。` });
       }
       safePrompt();
@@ -1009,10 +1111,10 @@ export async function runInteractive(
     if (cmd === '/spec' || cmd.startsWith('/spec ')) {
       // /spec <特性>（1.0 P1-7）：生成规格三件套 .omni/specs/<slug>/（tasks 同步 todoList）
       const feature = cmd.slice('/spec'.length).trim();
-      if (!feature) { console.log(dim('用法：/spec <功能特性>')); safePrompt(); continue; }
+      if (!feature) { suggestPrint(dim('用法：/spec <功能特性>')); safePrompt(); continue; }
       const { generateSpec } = await import('../agent/spec.js');
       const r = await generateSpec(currentClient, currentModel, feature, process.cwd(), runOpts.todoList);
-      console.log(r.ok ? green(r.message) : red(r.message));
+      suggestPrint(r.ok ? green(r.message) : red(r.message));
       safePrompt();
       continue;
     }
@@ -1020,7 +1122,7 @@ export async function runInteractive(
       // /preset browser（1.0 P1-6）：一键安装浏览器自动化双雄 MCP（写全局配置）
       const { runPreset } = await import('../agent/preset.js');
       const r = await runPreset(cmd.slice('/preset'.length).trim());
-      for (const l of r.lines) console.log(l);
+      for (const l of r.lines) suggestPrint(l);
       safePrompt();
       continue;
     }
@@ -1039,16 +1141,16 @@ export async function runInteractive(
       const showSkillByName = async (name: string): Promise<void> => {
         const content = await loadSkillContent(name);
         if (!content) {
-          console.log(red(`未找到技能「${name}」（/skill 查看已发现列表）`));
+          suggestPrint(red(`未找到技能「${name}」（/skill 查看已发现列表）`));
         } else {
-          console.log(dim(`技能「${name}」内容：`));
-          console.log(content);
+          suggestPrint(dim(`技能「${name}」内容：`));
+          suggestPrint(content);
         }
       };
       if (!args) {
         const skills = await discoverSkills();
         if (skills.length === 0) {
-          console.log(dim('未发现技能（.opencode/.claude/.agents/skills 下无 SKILL.md）。用 /skill find <关键词> 网络检索，或 /skill add <owner/repo> --skill <名称> 安装。'));
+          suggestPrint(dim('未发现技能（.opencode/.claude/.agents/skills 下无 SKILL.md）。用 /skill find <关键词> 网络检索，或 /skill add <owner/repo> --skill <名称> 安装。'));
         } else if (input.isTTY) {
           // TTY 箭头选择器：label 沿用文本列表 tags 拼法，选中走 show 整套
           const items = skills.map((s) => {
@@ -1067,7 +1169,7 @@ export async function runInteractive(
           }
           await showSkillByName(items[idx].value);
         } else {
-          console.log(dim(`已发现 ${skills.length} 个技能（模型可用 skill 工具按 name 加载；/skill find 网络检索更多）：`));
+          suggestPrint(dim(`已发现 ${skills.length} 个技能（模型可用 skill 工具按 name 加载；/skill find 网络检索更多）：`));
           for (const s of skills) {
             const tags: string[] = [];
             if (s.global) tags.push('全局');
@@ -1075,7 +1177,7 @@ export async function runInteractive(
             if (s.context === 'fork') tags.push('子代理');
             if (s.source) tags.push(s.source);
             const tag = tags.length > 0 ? `（${tags.join(' · ')}）` : '';
-            console.log(dim(`· ${s.name} — ${s.description}${tag}`));
+            suggestPrint(dim(`· ${s.name} — ${s.description}${tag}`));
           }
         }
         safePrompt();
@@ -1084,18 +1186,18 @@ export async function runInteractive(
       const findM = args.match(/^find\s+(.+)$/);
       if (findM) {
         const query = findM[1].trim();
-        console.log(dim(`正在网络检索技能（npx skills find ${query}）…`));
+        suggestPrint(dim(`正在网络检索技能（npx skills find ${query}）…`));
         const { ok, output } = await runSkillsCli(['find', query]);
         if (!ok) {
-          console.log(red(`检索失败：${output.slice(0, 300) || 'npx skills 不可用'}`));
+          suggestPrint(red(`检索失败：${output.slice(0, 300) || 'npx skills 不可用'}`));
         } else {
           const results = parseSkillFindResults(output);
           if (results.length === 0) {
-            console.log(red(`没有匹配「${query}」的技能。`));
+            suggestPrint(red(`没有匹配「${query}」的技能。`));
           } else {
-            console.log(dim(`找到 ${results.length} 个技能（安装：/skill add <owner/repo> --skill <技能名>）：`));
-            for (const r of results.slice(0, 20)) console.log(dim(`· ${r}`));
-            if (results.length > 20) console.log(dim(`… 还有 ${results.length - 20} 个（npx skills find ${query} 查看全部）`));
+            suggestPrint(dim(`找到 ${results.length} 个技能（安装：/skill add <owner/repo> --skill <技能名>）：`));
+            for (const r of results.slice(0, 20)) suggestPrint(dim(`· ${r}`));
+            if (results.length > 20) suggestPrint(dim(`… 还有 ${results.length - 20} 个（npx skills find ${query} 查看全部）`));
           }
         }
         safePrompt();
@@ -1107,27 +1209,27 @@ export async function runInteractive(
         const skillNameI = addTokens.indexOf('--skill');
         const skillName = skillNameI >= 0 ? addTokens[skillNameI + 1] : undefined;
         const isGlobal = addTokens.includes('--global');
-        console.log(dim(`正在安装 ${source}${skillName ? ` 的 ${skillName}` : '（仓库全部技能）'}…（npx skills add，可能需要下载）`));
+        suggestPrint(dim(`正在安装 ${source}${skillName ? ` 的 ${skillName}` : '（仓库全部技能）'}…（npx skills add，可能需要下载）`));
         const cliArgs = ['add', source, ...(skillName ? ['--skill', skillName] : []), '-y'];
         const { ok, output } = await runSkillsCli(cliArgs, 180_000);
         if (!ok) {
-          console.log(red(`安装失败：${output.slice(0, 300) || 'npx skills 不可用'}`));
-          for (const line of output.split('\n').slice(0, 10)) { if (line.trim()) console.log(dim(`· ${line}`)); }
+          suggestPrint(red(`安装失败：${output.slice(0, 300) || 'npx skills 不可用'}`));
+          for (const line of output.split('\n').slice(0, 10)) { if (line.trim()) suggestPrint(dim(`· ${line}`)); }
           safePrompt();
           continue;
         }
         // 安装成功：本会话即时生效——重新 discover + 刷新注入清单
         const oldSkills = await discoverSkills();
         if (isGlobal) {
-          console.log(dim('npx skills 暂不支持 --global 参数，已安装到项目目录。如需全局安装，请用 /skill add 不带 --global 后手动复制到 ~/.config/omni/skills/'));
+          suggestPrint(dim('npx skills 暂不支持 --global 参数，已安装到项目目录。如需全局安装，请用 /skill add 不带 --global 后手动复制到 ~/.config/omni/skills/'));
         }
         const newSkills = await discoverSkills();
         const newNames = newSkills.filter((s) => !oldSkills.find((o) => o.name === s.name)).map((s) => s.name);
         if (messages && Array.isArray(messages)) {
           refreshSkillInjections(messages, newSkills);
         }
-        console.log(green(`安装完成！已安装：${(skillName ? [skillName] : newNames).join('、') || source}（本会话已生效，模型现在可用 skill 工具加载）`));
-        if (newNames.length > 0) console.log(dim(`新技能：${newNames.join('、')}（/skill show <名称> 查看内容）`));
+        suggestPrint(green(`安装完成！已安装：${(skillName ? [skillName] : newNames).join('、') || source}（本会话已生效，模型现在可用 skill 工具加载）`));
+        if (newNames.length > 0) suggestPrint(dim(`新技能：${newNames.join('、')}（/skill show <名称> 查看内容）`));
         safePrompt();
         continue;
       }
@@ -1137,7 +1239,7 @@ export async function runInteractive(
         safePrompt();
         continue;
       }
-      console.log(red('用法：/skill（列出已发现）· /skill find <关键词>（网络检索）· /skill add <owner/repo> [--skill <名称>] [--global]（安装，本会话即时生效）· /skill show <名称>（查看内容）'));
+      suggestPrint(red('用法：/skill（列出已发现）· /skill find <关键词>（网络检索）· /skill add <owner/repo> [--skill <名称>] [--global]（安装，本会话即时生效）· /skill show <名称>（查看内容）'));
       safePrompt();
       continue;
     }
@@ -1148,19 +1250,19 @@ export async function runInteractive(
       const after = messages.length;
       if (out instanceof MiniOutput && after < before) out.lastPromptTokens = undefined;
       if (after >= before) {
-        console.log(dim('上下文还很短或无可压缩内容（/compact 在长对话中才有明显效果）'));
+        suggestPrint(dim('上下文还很短或无可压缩内容（/compact 在长对话中才有明显效果）'));
       } else {
-        console.log(green(`已压缩 ${before - after} 条旧消息为摘要（保留最近 8 条原文）`));
+        suggestPrint(green(`已压缩 ${before - after} 条旧消息为摘要（保留最近 8 条原文）`));
       }
       safePrompt();
       continue;
     }
     if (cmd === '/recap') {
       // /recap：按需总结当前对话（codex Recap 对等；只读打印，不压缩、不改历史）
-      console.log(dim('正在生成会话摘要…'));
+      suggestPrint(dim('正在生成会话摘要…'));
       const summary = await recapConversation(currentClient, currentModel, messages).catch(() => null);
       if (!summary) {
-        console.log(dim('（暂无可总结的对话内容）'));
+        suggestPrint(dim('（暂无可总结的对话内容）'));
       } else {
         // 走正文单元格（`• ` + Markdown 渲染，与 /review 同理）
         out.onAnswer(summary);
@@ -1178,17 +1280,17 @@ export async function runInteractive(
         const def = defs.find((d) => d.name === showName);
         if (!def) {
           const avail = defs.map((d) => d.name).join('、');
-          console.log(red(`未找到子代理定义「${showName}」${avail ? `。可用：${avail}` : '（.agents/subagents/ 下未定义任何子代理）'}`));
+          suggestPrint(red(`未找到子代理定义「${showName}」${avail ? `。可用：${avail}` : '（.agents/subagents/ 下未定义任何子代理）'}`));
         } else {
-          console.log(dim(`子代理定义：${def.name} — ${def.description}`));
-          console.log(dim(`· 模型：${def.model ?? '（继承主代理）'}`));
-          console.log(dim(`· 权限：${def.permission ?? '（继承主代理）'}`));
-          console.log(dim(`· 工具白名单：${def.tools?.length ? def.tools.join('、') : '（全部默认工具）'}`));
-          console.log(dim(`· 技能预载：${def.skills?.length ? def.skills.join('、') : '（无）'}`));
-          console.log(dim(`· 步数上限：${def.maxSteps ?? '（继承主代理）'}`));
-          console.log(dim(`· 定义文件：${def.path}`));
-          console.log(dim('· 角色指令：'));
-          for (const l of def.instructions.split('\n')) console.log(dim(`  ${l}`));
+          suggestPrint(dim(`子代理定义：${def.name} — ${def.description}`));
+          suggestPrint(dim(`· 模型：${def.model ?? '（继承主代理）'}`));
+          suggestPrint(dim(`· 权限：${def.permission ?? '（继承主代理）'}`));
+          suggestPrint(dim(`· 工具白名单：${def.tools?.length ? def.tools.join('、') : '（全部默认工具）'}`));
+          suggestPrint(dim(`· 技能预载：${def.skills?.length ? def.skills.join('、') : '（无）'}`));
+          suggestPrint(dim(`· 步数上限：${def.maxSteps ?? '（继承主代理）'}`));
+          suggestPrint(dim(`· 定义文件：${def.path}`));
+          suggestPrint(dim('· 角色指令：'));
+          for (const l of def.instructions.split('\n')) suggestPrint(dim(`  ${l}`));
         }
         safePrompt();
         continue;
@@ -1196,22 +1298,22 @@ export async function runInteractive(
       const tools = runOpts.tools ?? [];
       const hasDelegate = tools.some((t) => t.name === 'delegate');
       const subTools = tools.filter((t) => t.name !== 'delegate');
-      console.log(dim(`子代理配置（delegate）：${hasDelegate ? '已启用' : '未启用（allowSubagents=false）'}`));
-      console.log(dim(`· 当前模型：${currentModel}`));
-      console.log(dim(`· 模型路由：${runOpts.architectModel || runOpts.editorModel ? `architect=${runOpts.architectModel ?? currentModel}（/plan）· editor=${runOpts.editorModel ?? currentModel}（执行）` : '未配置（全部用当前模型）'}`));
-      console.log(dim(`· 最大循环步数：${runOpts.maxSubagentSteps ?? '（默认 10）'}`));
-      console.log(dim(`· 最大嵌套深度：${runOpts.maxSubagentDepth ?? '（默认 5）'}`));
-      console.log(dim(`· 子代理可用工具（${subTools.length}）：${subTools.map((t) => t.name).join('、')}`));
+      suggestPrint(dim(`子代理配置（delegate）：${hasDelegate ? '已启用' : '未启用（allowSubagents=false）'}`));
+      suggestPrint(dim(`· 当前模型：${currentModel}`));
+      suggestPrint(dim(`· 模型路由：${runOpts.architectModel || runOpts.editorModel ? `architect=${runOpts.architectModel ?? currentModel}（/plan）· editor=${runOpts.editorModel ?? currentModel}（执行）` : '未配置（全部用当前模型）'}`));
+      suggestPrint(dim(`· 最大循环步数：${runOpts.maxSubagentSteps ?? '（默认 10）'}`));
+      suggestPrint(dim(`· 最大嵌套深度：${runOpts.maxSubagentDepth ?? '（默认 5）'}`));
+      suggestPrint(dim(`· 子代理可用工具（${subTools.length}）：${subTools.map((t) => t.name).join('、')}`));
       const defs = runOpts.subagents ?? [];
       if (defs.length > 0) {
-        console.log(dim(`· 已定义子代理（${defs.length}，.agents/subagents/*.md；delegate agent= 或 /orchestrate --agents 选用）：`));
+        suggestPrint(dim(`· 已定义子代理（${defs.length}，.agents/subagents/*.md；delegate agent= 或 /orchestrate --agents 选用）：`));
         for (const d of defs) {
-          console.log(dim(`  · ${d.name} — ${d.description}${d.model ? `（模型 ${d.model}）` : ''}${d.permission ? `（权限 ${d.permission}）` : ''}${d.tools ? `（工具 ${d.tools.join(',')}）` : ''}${d.skills ? `（技能 ${d.skills.join(',')}）` : ''}${d.maxSteps ? `（步数 ${d.maxSteps}）` : ''}`));
+          suggestPrint(dim(`  · ${d.name} — ${d.description}${d.model ? `（模型 ${d.model}）` : ''}${d.permission ? `（权限 ${d.permission}）` : ''}${d.tools ? `（工具 ${d.tools.join(',')}）` : ''}${d.skills ? `（技能 ${d.skills.join(',')}）` : ''}${d.maxSteps ? `（步数 ${d.maxSteps}）` : ''}`));
         }
       } else {
-        console.log(dim('· 已定义子代理：无（.agents/subagents/ 下可放 <name>.md 声明命名子代理）'));
+        suggestPrint(dim('· 已定义子代理：无（.agents/subagents/ 下可放 <name>.md 声明命名子代理）'));
       }
-      console.log(dim('说明：模型可用 delegate 工具把独立子任务委托给子代理（隔离上下文，可嵌套）；子代理共用安全闸门。/orchestrate 并行编排、/goal 目标机制。'));
+      suggestPrint(dim('说明：模型可用 delegate 工具把独立子任务委托给子代理（隔离上下文，可嵌套）；子代理共用安全闸门。/orchestrate 并行编排、/goal 目标机制。'));
       safePrompt();
       continue;
     }
@@ -1219,23 +1321,23 @@ export async function runInteractive(
       // /orchestrate：fan-out 并行 delegate → 汇总 → 对抗审查（第六节 P2 轻量版）。
       // 独立于 messages 历史（编排是一次性输出，不污染对话上下文）。
       if (!runOpts.safetyGate) {
-        console.log(red('/orchestrate 需要安全闸（当前环境异常）'));
+        suggestPrint(red('/orchestrate 需要安全闸（当前环境异常）'));
       } else {
         try {
           const { combined, review } = await runOrchestrate(cmd.slice('/orchestrate'.length).trim(), runOpts.subagents, {
             client: currentClient,
             model: currentModel,
             runOpts,
-            log: (t) => console.log(dim(t)),
+            log: (t) => suggestPrint(dim(t)),
             onSubagentEvent: (ev) => out.onSubagentEvent?.(ev),
           });
-          console.log('');
-          console.log(green('═══ 综合结果 ═══'));
-          console.log(combined);
-          console.log(green('═══ 对抗审查 ═══'));
-          console.log(review);
+          suggestPrint('');
+          suggestPrint(green('═══ 综合结果 ═══'));
+          suggestPrint(combined);
+          suggestPrint(green('═══ 对抗审查 ═══'));
+          suggestPrint(review);
         } catch (err) {
-          console.log(red(String((err as Error)?.message ?? err)));
+          suggestPrint(red(String((err as Error)?.message ?? err)));
         }
       }
       safePrompt();
@@ -1245,7 +1347,7 @@ export async function runInteractive(
     if (goalCmd) {
       // /goal（别名 /loop）：目标机制——自动推导验收标准并循环执行直至达标（--accept 显式标准，--max 上限）
       if (!runOpts.safetyGate) {
-        console.log(red('/goal 需要安全闸（当前环境异常）'));
+        suggestPrint(red('/goal 需要安全闸（当前环境异常）'));
       } else {
         try {
           const raw = (cmd.startsWith('/goal') ? cmd.slice('/goal'.length) : cmd.slice('/loop'.length)).trim();
@@ -1272,14 +1374,14 @@ export async function runInteractive(
             client: currentClient,
             model: currentModel,
             runOpts,
-            log: (t) => console.log(dim(t)),
+            log: (t) => suggestPrint(dim(t)),
             onStream: () => stream,
             onSubagentEvent: (ev) => out.onSubagentEvent?.(ev),
           });
-          console.log('');
-          console.log(result);
+          suggestPrint('');
+          suggestPrint(result);
         } catch (err) {
-          console.log(red(String((err as Error)?.message ?? err)));
+          suggestPrint(red(String((err as Error)?.message ?? err)));
         }
       }
       safePrompt();
@@ -1287,23 +1389,23 @@ export async function runInteractive(
     }
     if (cmd === '/review') {
       // /review：typecheck + git diff → LLM 审查（独立请求，不进历史）
-      console.log(dim('正在收集改动并运行 typecheck…'));
+      suggestPrint(dim('正在收集改动并运行 typecheck…'));
       const checkCmd = detectCheckCommand();
       const check: { command: string | null; output: string } = checkCmd
         ? { command: checkCmd, output: (await captureCommand(checkCmd, 120_000)).output }
         : { command: null, output: '（无脚本）' };
       const diff = await collectDiff();
       if (!diff.ok) {
-        console.log(red(`无法获取 git diff：${diff.output.slice(0, 200)}`));
+        suggestPrint(red(`无法获取 git diff：${diff.output.slice(0, 200)}`));
       } else if (diff.output === '（无改动）') {
-        console.log(red('工作区没有改动可审查（git diff 为空）'));
+        suggestPrint(red('工作区没有改动可审查（git diff 为空）'));
       } else {
-        console.log(dim(`typecheck：${check.output === '（无输出）' ? '通过（无输出）' : check.output.split('\n').slice(0, 3).join(' · ')}`));
+        suggestPrint(dim(`typecheck：${check.output === '（无输出）' ? '通过（无输出）' : check.output.split('\n').slice(0, 3).join(' · ')}`));
         const review = await reviewCode(currentClient, currentModel, diff.output, { command: check.command, output: check.output });
         if (!review) {
-          console.log(red('审查失败（网络 / API 问题），请重试'));
+          suggestPrint(red('审查失败（网络 / API 问题），请重试'));
         } else {
-          console.log(green(`审查结果（${diff.output.length} 字符改动）：`));
+          suggestPrint(green(`审查结果（${diff.output.length} 字符改动）：`));
           // 走正文单元格（`• ` + Markdown 渲染，各渲染端一致；裸 console.log 会丢版式）
           out.onAnswer(review);
           out.onAnswerEnd();
@@ -1317,27 +1419,27 @@ export async function runInteractive(
       const { parseBtwArgs, askBtw, formatBtwNote } = await import('../agent/btw.js');
       const { keep, question } = parseBtwArgs(cmd.slice('/btw'.length));
       if (!question) {
-        console.log(dim('用法：/btw [--keep] <问题> —— 不打断任务的旁问（只读工具查证，答案不进对话历史；--keep 留在上下文）'));
+        suggestPrint(dim('用法：/btw [--keep] <问题> —— 不打断任务的旁问（只读工具查证，答案不进对话历史；--keep 留在上下文）'));
       } else {
-        console.log(dim('旁问中（只读工具）…'));
+        suggestPrint(dim('旁问中（只读工具）…'));
         const r = await askBtw(currentClient, currentModel, messages, question, {
           cwd: process.cwd(),
-          onTool: (name) => console.log(dim(`  · ${name}`)),
+          onTool: (name) => suggestPrint(dim(`  · ${name}`)),
         });
         if (!r.ok) {
-          console.log(red(`旁问失败：${r.error ?? '未知错误'}`));
+          suggestPrint(red(`旁问失败：${r.error ?? '未知错误'}`));
         } else {
           if (r.answer) {
             // 走正文单元格（`• ` + Markdown 渲染，与 /review 同理）
             out.onAnswer(r.answer);
             out.onAnswerEnd();
           } else {
-            console.log('（没有回答）');
+            suggestPrint('（没有回答）');
           }
-          console.log(dim(`—— 旁问结束（${r.toolCalls} 次只读工具调用，未进入对话历史${keep ? '' : '；加 --keep 可留在上下文'}）`));
+          suggestPrint(dim(`—— 旁问结束（${r.toolCalls} 次只读工具调用，未进入对话历史${keep ? '' : '；加 --keep 可留在上下文'}）`));
           if (keep && r.answer) {
             messages.push({ role: 'system', content: formatBtwNote(question, r.answer) });
-            console.log(green('已留在对话上下文（--keep）'));
+            suggestPrint(green('已留在对话上下文（--keep）'));
           }
         }
       }
@@ -1354,38 +1456,38 @@ export async function runInteractive(
       // 三分支赋值 + 持久化（带参直调 / picker 确认后复用同一套）
       const applyVariant = (name: string): void => {
         if (!opts.includes(name) && !namedIds.includes(name)) {
-          console.log(red(`未知思考级别「${name}」——可选：${[...opts, ...namedIds.map((id) => `${id}(命名)`)].join(' / ')}`));
+          suggestPrint(red(`未知思考级别「${name}」——可选：${[...opts, ...namedIds.map((id) => `${id}(命名)`)].join(' / ')}`));
         } else if (namedIds.includes(name) && !opts.includes(name)) {
           runOpts.activeVariant = name;
-          console.log(out instanceof MiniOutput ? dim(`• Variant changed to ${name}`) : green(`已切换命名变体 → ${name}`));
+          suggestPrint(out instanceof MiniOutput ? dim(`• Variant changed to ${name}`) : green(`已切换命名变体 → ${name}`));
           const cfg = runOpts.cfg;
           if (cfg) {
             const res = persistVariantToConfig(name, cfg, currentModel);
-            if (!(out instanceof MiniOutput) || !res.ok) console.log(res.ok ? dim(res.message) : yellow(res.message));
+            if (!(out instanceof MiniOutput) || !res.ok) suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
           }
         } else if (!namedIds.includes(name) && runOpts.activeVariant && !ep?.variants?.[runOpts.activeVariant]?.reasoningEffort) {
           // 字符串级别 + 当前叠加层无自带 effort → 切级别同时清除命名叠加（避免语义打架）
           runOpts.reasoningEffort = name;
           runOpts.activeVariant = undefined;
-          console.log(out instanceof MiniOutput ? dim(`• Reasoning effort changed to ${name}`) : green(`已切换思考级别 → ${name}（已退出命名变体）`));
+          suggestPrint(out instanceof MiniOutput ? dim(`• Reasoning effort changed to ${name}`) : green(`已切换思考级别 → ${name}（已退出命名变体）`));
           const cfg = runOpts.cfg;
           if (cfg) {
             const res = persistReasoningEffortToConfig(name, cfg, currentModel);
-            if (!(out instanceof MiniOutput) || !res.ok) console.log(res.ok ? dim(res.message) : yellow(res.message));
+            if (!(out instanceof MiniOutput) || !res.ok) suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
           }
         } else {
           runOpts.reasoningEffort = name;
-          console.log(out instanceof MiniOutput ? dim(`• Reasoning effort changed to ${name}`) : green(`已切换思考级别 → ${name}`));
+          suggestPrint(out instanceof MiniOutput ? dim(`• Reasoning effort changed to ${name}`) : green(`已切换思考级别 → ${name}`));
           const cfg = runOpts.cfg;
           if (cfg) {
             const res = persistReasoningEffortToConfig(name, cfg, currentModel);
-            if (!(out instanceof MiniOutput) || !res.ok) console.log(res.ok ? dim(res.message) : yellow(res.message));
+            if (!(out instanceof MiniOutput) || !res.ok) suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
           }
         }
       };
       if (!want) {
         if (opts.length === 0 && namedIds.length === 0) {
-          console.log(dim('当前模型没有可切换的思考级别。'));
+          suggestPrint(dim('当前模型没有可切换的思考级别。'));
           safePrompt();
           continue;
         }
@@ -1418,7 +1520,7 @@ export async function runInteractive(
           const cur = runOpts.activeVariant
             ? `命名变体 ${runOpts.activeVariant}`
             : (runOpts.reasoningEffort ?? '（未设置，用模型默认）');
-          console.log(dim(`当前：${cur}（级别：${opts.join('|')}${namedIds.length ? ` · 命名：${namedIds.join('|')}` : ''}）`));
+          suggestPrint(dim(`当前：${cur}（级别：${opts.join('|')}${namedIds.length ? ` · 命名：${namedIds.join('|')}` : ''}）`));
         }
       } else {
         applyVariant(want);
@@ -1434,7 +1536,7 @@ export async function runInteractive(
       const subArg = sub.slice(subCmd.length).trim();
       if (subCmd === 'help' || subCmd === '') {
         if (subCmd === '') {
-          console.log(dim('/settings 子设置：help 帮助 · models [refresh] 模型能力快照 · language 界面语言（TUI 面板） · theme 主题（TUI 面板） · tokens 当次 token 统计（TUI） · doctor 环境诊断（TUI） · statusline 见下'));
+          suggestPrint(dim('/settings 子设置：help 帮助 · models [refresh] 模型能力快照 · language 界面语言（TUI 面板） · theme 主题（TUI 面板） · tokens 当次 token 统计（TUI） · doctor 环境诊断（TUI） · statusline 见下'));
         } else {
           printHelp(runOpts.cfg?.language ?? 'zh', 'interactive');
         }
@@ -1444,27 +1546,27 @@ export async function runInteractive(
       if (subCmd === 'models') {
         if (!subArg) {
           const info = snapshotInfo();
-          console.log(dim(`模型能力快照：${info.source === 'user' ? '用户更新' : '内置快照'} · ${info.count} 模型 · 生成于 ${info.generatedAt.slice(0, 10)}（${info.ageDays} 天前）`));
-          console.log(dim('/settings models refresh 在线更新（models.dev → 用户配置目录，当前会话立即生效；默认不自动更新）'));
+          suggestPrint(dim(`模型能力快照：${info.source === 'user' ? '用户更新' : '内置快照'} · ${info.count} 模型 · 生成于 ${info.generatedAt.slice(0, 10)}（${info.ageDays} 天前）`));
+          suggestPrint(dim('/settings models refresh 在线更新（models.dev → 用户配置目录，当前会话立即生效；默认不自动更新）'));
         } else if (subArg === 'refresh') {
-          console.log(dim('正在拉取 models.dev 并重建快照…（无需 API Key）'));
+          suggestPrint(dim('正在拉取 models.dev 并重建快照…（无需 API Key）'));
           const res = await refreshModelContextSnapshot();
           if (res.ok) {
-            console.log(green(`✅ 快照已更新：${res.info.count} 模型 · 生成于 ${res.info.generatedAt.slice(0, 10)} · 当前会话立即生效`));
-            console.log(dim(`已写入 ${res.file}（下次启动自动覆盖内置；删除该文件恢复内置快照）`));
+            suggestPrint(green(`✅ 快照已更新：${res.info.count} 模型 · 生成于 ${res.info.generatedAt.slice(0, 10)} · 当前会话立即生效`));
+            suggestPrint(dim(`已写入 ${res.file}（下次启动自动覆盖内置；删除该文件恢复内置快照）`));
           } else {
-            console.log(red(`✗ 快照更新失败：${res.error}（保留旧快照，可稍后重试）`));
+            suggestPrint(red(`✗ 快照更新失败：${res.error}（保留旧快照，可稍后重试）`));
           }
         } else {
-          console.log(red(`未知子命令「${subArg}」——可用：/settings models（状态）· /settings models refresh（在线更新）`));
+          suggestPrint(red(`未知子命令「${subArg}」——可用：/settings models（状态）· /settings models refresh（在线更新）`));
         }
         safePrompt();
         continue;
       }
       // TUI 专属设置（底部状态行 statusline 的可视化配置面板只在 TUI 有——
       // CLI 模式无该界面）。配置文件 statusline 字段对所有模式生效（TUI 渲染时读取）。
-      console.log(dim('/settings 是 TUI（全屏）模式命令：/settings statusline 用面板配置底部状态行（空格勾选 · ←/→ 排序 · Enter 保存生效）· /settings language 切换界面语言 · /settings theme 切换主题 · /settings tokens 显示/隐藏当次 token 统计 · /settings doctor 环境诊断。'));
-      console.log(dim('CLI 模式可直接编辑配置文件 statusline 字段（段：speed/cache/tokens/context；对齐：statuslineAlign = left/center/right，空数组 = 不显示），TUI 渲染时读取。'));
+      suggestPrint(dim('/settings 是 TUI（全屏）模式命令：/settings statusline 用面板配置底部状态行（空格勾选 · ←/→ 排序 · Enter 保存生效）· /settings language 切换界面语言 · /settings theme 切换主题 · /settings tokens 显示/隐藏当次 token 统计 · /settings doctor 环境诊断。'));
+      suggestPrint(dim('CLI 模式可直接编辑配置文件 statusline 字段（段：speed/cache/tokens/context；对齐：statuslineAlign = left/center/right，空数组 = 不显示），TUI 渲染时读取。'));
       safePrompt();
       continue;
     }
@@ -1476,7 +1578,7 @@ export async function runInteractive(
       const switchToModel = (name: string): void => {
         const ep = models.find((m) => m.name === name);
         if (!ep) {
-          console.log(red(`未知模型「${name}」——可用：${models.map((m) => m.name).join(' / ')}（/model add <名称> [--base-url] [--api-key] 添加，config models 可配不同端点）`));
+          suggestPrint(red(`未知模型「${name}」——可用：${models.map((m) => m.name).join(' / ')}（/model add <名称> [--base-url] [--api-key] 添加，config models 可配不同端点）`));
           return;
         }
         const changed = name !== currentModel;
@@ -1484,15 +1586,15 @@ export async function runInteractive(
         const cfg = runOpts.cfg;
         if (out instanceof MiniOutput) {
           const effort = runOpts.reasoningEffort ?? ep.reasoningEffort ?? cfg?.reasoningEffort;
-          console.log(dim(`• Model ${changed ? 'changed' : 'set'} to ${name}${effort ? ` ${effort}` : ''}`));
+          suggestPrint(dim(`• Model ${changed ? 'changed' : 'set'} to ${name}${effort ? ` ${effort}` : ''}`));
         } else {
-          console.log(changed
+          suggestPrint(changed
             ? green(`已切换模型 → ${name}${ep.baseURL ? `（${ep.baseURL}）` : ''}${ep.reasoningEffort ? `（思考级别 ${ep.reasoningEffort}）` : ''}`)
             : dim(`已是当前模型 ${name}`));
         }
         if (changed && cfg) {
           const res = persistModelDefaultToConfig(name, cfg);
-          if (!(out instanceof MiniOutput) || !res.ok) console.log(res.ok ? dim(res.message) : yellow(res.message));
+          if (!(out instanceof MiniOutput) || !res.ok) suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
         }
       };
       if (!want) {
@@ -1511,7 +1613,7 @@ export async function runInteractive(
           }
           switchToModel(items[idx].value);
         } else {
-          console.log(dim(`当前模型：${currentModel}（可用：${models.length > 0 ? models.map((m) => m.name).join(' / ') : currentModel}；/model <名称> 切换 · /model add <名称> [--base-url] [--api-key] 添加 · /model fetch 拉取网关模型列表 · config models/providers 可配多端点）`));
+          suggestPrint(dim(`当前模型：${currentModel}（可用：${models.length > 0 ? models.map((m) => m.name).join(' / ') : currentModel}；/model <名称> 切换 · /model add <名称> [--base-url] [--api-key] 添加 · /model fetch 拉取网关模型列表 · config models/providers 可配多端点）`));
         }
       } else if (want === 'fetch' || want.startsWith('fetch ')) {
         // /model fetch [名称]（1.0 P1）：GET {baseURL}/models 自动补全——OpenAI 兼容协议
@@ -1519,18 +1621,18 @@ export async function runInteractive(
         const target = want.slice('fetch'.length).trim();
         const ep = target ? models.find((m) => m.name === target) : models.find((m) => m.name === currentModel);
         if (!ep?.baseURL) {
-          console.log(red(`/model fetch${target ? ` ${target}` : ''}：未找到带 baseURL 的端点`));
+          suggestPrint(red(`/model fetch${target ? ` ${target}` : ''}：未找到带 baseURL 的端点`));
         } else {
           try {
             const ids = await discoverModels(ep);
             const known = new Set(models.flatMap((m) => [m.name, m.apiModel ?? '']));
             const fresh = ids.filter((id) => !known.has(id));
-            console.log(green(`远端共 ${ids.length} 个模型，未在本地列表的 ${fresh.length} 个：`));
-            for (const id of fresh.slice(0, 30)) console.log(`  · ${id}`);
-            if (fresh.length > 30) console.log(dim(`  … 还有 ${fresh.length - 30} 个`));
-            console.log(dim('添加：/model add <名> --base-url <端点> --api-key <key>；或编辑 config providers/models'));
+            suggestPrint(green(`远端共 ${ids.length} 个模型，未在本地列表的 ${fresh.length} 个：`));
+            for (const id of fresh.slice(0, 30)) suggestPrint(`  · ${id}`);
+            if (fresh.length > 30) suggestPrint(dim(`  … 还有 ${fresh.length - 30} 个`));
+            suggestPrint(dim('添加：/model add <名> --base-url <端点> --api-key <key>；或编辑 config providers/models'));
           } catch (err) {
-            console.log(red(`模型发现失败：${err instanceof Error ? err.message : err}`));
+            suggestPrint(red(`模型发现失败：${err instanceof Error ? err.message : err}`));
           }
         }
       } else if (want.startsWith('add')) {
@@ -1538,7 +1640,7 @@ export async function runInteractive(
         // 解析 → 运行时注册（缺省字段回退顶层配置）→ 切换 → 持久化到配置文件
         const parsed = parseModelAddArgs(want.slice(3));
         if (!parsed.ok) {
-          console.log(red(parsed.error));
+          suggestPrint(red(parsed.error));
           safePrompt();
           continue;
         }
@@ -1563,7 +1665,7 @@ export async function runInteractive(
         if (existing) Object.assign(existing, endpoint);
         else runOpts.models = [...models, endpoint];
         switchModel(parsed.name); // 重建 client + 更新 modelRuntime（子代理同步）
-        console.log(green(`已添加并切换模型 → ${parsed.name}${endpoint.baseURL ? `（${endpoint.baseURL}）` : ''}`));
+        suggestPrint(green(`已添加并切换模型 → ${parsed.name}${endpoint.baseURL ? `（${endpoint.baseURL}）` : ''}`));
         // 持久化：只写用户**显式给出**的字段（缺省字段运行时回退顶层即可，
         // 不要烘焙进配置文件——否则顶层改 UA 后模型条目还留着旧值）；
         // 纯 JSON 配置文件自动追加；JSONC 提示手动添加（不破坏注释）
@@ -1573,7 +1675,7 @@ export async function runInteractive(
             { baseURL: parsed.baseURL, apiKey: parsed.apiKey, userAgent: parsed.userAgent },
             cfg
           );
-          console.log(res.ok ? dim(res.message) : yellow(res.message));
+          suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
         }
       } else {
         switchToModel(want);
@@ -1608,7 +1710,7 @@ export async function runInteractive(
         messages,
         summarizeAt: runOpts.cfg?.summarizeAt ?? 40,
         compressRatio: runOpts.cfg?.contextCompressRatio,
-      })) console.log(dim(line));
+      })) suggestPrint(dim(line));
       safePrompt();
       continue;
     }
@@ -1618,7 +1720,7 @@ export async function runInteractive(
       for (const line of usageReport(messages, currentModel, {
         endpointPrice: curEp?.price,
         apiModel: curEp?.apiModel,
-      })) console.log(dim(line));
+      })) suggestPrint(dim(line));
       safePrompt();
       continue;
     }
@@ -1627,10 +1729,10 @@ export async function runInteractive(
       // MCP 建连失败/未信任降级/代理失败等只打印一次，滚走后在此回看
       const kept = sessionWarnings();
       if (kept.length === 0) {
-        console.log(dim('（本会话暂无警告：MCP/信任/网络降级会保留在这里）'));
+        suggestPrint(dim('（本会话暂无警告：MCP/信任/网络降级会保留在这里）'));
       } else {
-        console.log(dim(`会话警告（${kept.length} 条）：`));
-        for (const w of kept) console.log(dim(`· [${w.source}] ${w.message}`));
+        suggestPrint(dim(`会话警告（${kept.length} 条）：`));
+        for (const w of kept) suggestPrint(dim(`· [${w.source}] ${w.message}`));
       }
       safePrompt();
       continue;
@@ -1642,30 +1744,30 @@ export async function runInteractive(
       const parsed = parseContextSetArg(cmd.slice('/context'.length));
       const curEp = (runOpts.models ?? []).find((m) => m.name === currentModel);
       if (parsed.kind === 'error') {
-        console.log(red(parsed.message));
+        suggestPrint(red(parsed.message));
       } else if (parsed.kind === 'clear') {
         if (runOpts.cfg) delete runOpts.cfg.contextLimit;
         if (runOpts.context) runOpts.context.contextLimit = curEp?.limit?.context;
-        console.log(dim('已清除手动覆盖（跟随模型自动识别）'));
+        suggestPrint(dim('已清除手动覆盖（跟随模型自动识别）'));
         if (runOpts.cfg) {
           const res = persistContextLimitToConfig(null, runOpts.cfg);
-          console.log(res.ok ? dim(res.message) : yellow(res.message));
+          suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
         }
       } else if (parsed.kind === 'set') {
         if (runOpts.cfg) runOpts.cfg.contextLimit = parsed.tokens;
         if (runOpts.context) runOpts.context.contextLimit = parsed.tokens;
-        console.log(green(`已覆盖上下文窗口 → ${parsed.k}K（${formatTokenCount(parsed.tokens)} tokens；压缩预算与用量分母即时生效）`));
+        suggestPrint(green(`已覆盖上下文窗口 → ${parsed.k}K（${formatTokenCount(parsed.tokens)} tokens；压缩预算与用量分母即时生效）`));
         if (runOpts.cfg) {
           const res = persistContextLimitToConfig(parsed.tokens, runOpts.cfg);
-          console.log(res.ok ? dim(res.message) : yellow(res.message));
+          suggestPrint(res.ok ? dim(res.message) : yellow(res.message));
         }
       } else {
         const info = describeModelContextWindow(
           resolveContextLimit(runOpts.cfg?.contextLimit, curEp?.limit?.context), currentModel, curEp?.apiModel
         );
         const src = runOpts.cfg?.contextLimit ? '手动覆盖（/context 默认 清除）' : info.label;
-        console.log(dim(`上下文窗口：${formatTokenCount(info.value)} tokens（${src}）`));
-        console.log(dim(`可选档位：${CONTEXT_K_TIERS.join(' / ')}（K）· 默认（跟随模型自动）——用法：/context <档位>|默认`));
+        suggestPrint(dim(`上下文窗口：${formatTokenCount(info.value)} tokens（${src}）`));
+        suggestPrint(dim(`可选档位：${CONTEXT_K_TIERS.join(' / ')}（K）· 默认（跟随模型自动）——用法：/context <档位>|默认`));
       }
       safePrompt();
       continue;
@@ -1673,7 +1775,7 @@ export async function runInteractive(
     if (cmd === '/export') {
       // /export：会话导出为 Markdown（.omni/ 目录）
       const file = exportSession(messages, process.cwd());
-      console.log(file ? green(`已导出会话 → ${file}（${messages.length} 条消息）`) : red('导出失败（无法写入 .omni/ 目录）'));
+      suggestPrint(file ? green(`已导出会话 → ${file}（${messages.length} 条消息）`) : red('导出失败（无法写入 .omni/ 目录）'));
       safePrompt();
       continue;
     }
@@ -1686,15 +1788,15 @@ export async function runInteractive(
       const sub = arg.split(/\s+/)[0] ?? '';
       // 未信任目录：MCP/hooks/技能/子代理整体跳过（attachRuntime 的信任闸门）
       if (runOpts.trusted === false) {
-        console.log(yellow('当前目录未受信任：MCP 服务器已跳过（hooks/技能/子代理定义同样不加载）——信任该目录后恢复'));
+        suggestPrint(yellow('当前目录未受信任：MCP 服务器已跳过（hooks/技能/子代理定义同样不加载）——信任该目录后恢复'));
       }
       if (sub === 'reconnect') {
-        console.log(dim('正在重连 MCP 服务器…'));
+        suggestPrint(dim('正在重连 MCP 服务器…'));
         closeMcpClients();
         const newHandles = await discoverMcpServers(runOpts.mcpServers, runOpts.mcpHandlers);
         runOpts.mcpHandles = newHandles;
         runOpts.tools = [...(runOpts.baseTools ?? []), ...buildMcpTools(newHandles)];
-        console.log(green(`已重连（工具链已更新，当前 ${runOpts.tools.length} 个工具）`));
+        suggestPrint(green(`已重连（工具链已更新，当前 ${runOpts.tools.length} 个工具）`));
         safePrompt();
         continue;
       }
@@ -1703,15 +1805,15 @@ export async function runInteractive(
         // 连接状态（已连接 N 工具 / 启动失败 / 未信任跳过）+ 认证态 + 资源/提示词。
         // 无参；带参按上游口径报用法。
         if (arg.split(/\s+/).filter(Boolean).length > 1) {
-          console.log(red('用法：/mcp [verbose]'));
+          suggestPrint(red('用法：/mcp [verbose]'));
           safePrompt(); continue;
         }
         if (names.length === 0) {
-          console.log(red('未配置 MCP 服务器（配置文件 mcpServers 字段；/mcp add 添加）'));
+          suggestPrint(red('未配置 MCP 服务器（配置文件 mcpServers 字段；/mcp add 添加）'));
           safePrompt(); continue;
         }
         const { loadMcpToken } = await import('../tools/mcp-oauth.js');
-        console.log(dim(`MCP 服务器（${names.length} 个）：`));
+        suggestPrint(dim(`MCP 服务器（${names.length} 个）：`));
         for (const n of names) {
           const cfg = servers[n]!;
           const h = handles.find((x) => x.name === n);
@@ -1741,33 +1843,33 @@ export async function runInteractive(
             if (h.prompts.length > 0) bits.push(`提示词 ${h.prompts.length} 个`);
             if (h.instructions) bits.push('instructions ✓');
           }
-          console.log(dim(`· ${n} — ${status} · ${transport}`));
-          for (const b of bits) console.log(dim(`    · ${b}`));
+          suggestPrint(dim(`· ${n} — ${status} · ${transport}`));
+          for (const b of bits) suggestPrint(dim(`    · ${b}`));
         }
         safePrompt(); continue;
       }
       if (sub === 'resources') {
-        if (names.length === 0) { console.log(red('未配置 MCP 服务器')); safePrompt(); continue; }
+        if (names.length === 0) { suggestPrint(red('未配置 MCP 服务器')); safePrompt(); continue; }
         const target = arg.split(/\s+/)[1] ?? '';
         const hs = handles.filter((h) => !target || h.name === target);
-        if (hs.length === 0) { console.log(red(target ? `服务器「${target}」未连接` : '服务器均未连接')); safePrompt(); continue; }
+        if (hs.length === 0) { suggestPrint(red(target ? `服务器「${target}」未连接` : '服务器均未连接')); safePrompt(); continue; }
         for (const h of hs) {
-          if (h.resources.length === 0) { console.log(dim(`${h.name}：无资源`)); continue; }
-          console.log(dim(`${h.name} 资源（${h.resources.length}）：`));
-          for (const r of h.resources) console.log(dim(`  ${r.uri}  ${r.name}${r.description ? ` — ${r.description}` : ''}`));
+          if (h.resources.length === 0) { suggestPrint(dim(`${h.name}：无资源`)); continue; }
+          suggestPrint(dim(`${h.name} 资源（${h.resources.length}）：`));
+          for (const r of h.resources) suggestPrint(dim(`  ${r.uri}  ${r.name}${r.description ? ` — ${r.description}` : ''}`));
         }
         safePrompt(); continue;
       }
       if (sub === 'prompts') {
-        if (names.length === 0) { console.log(red('未配置 MCP 服务器')); safePrompt(); continue; }
+        if (names.length === 0) { suggestPrint(red('未配置 MCP 服务器')); safePrompt(); continue; }
         const target = arg.split(/\s+/)[1] ?? '';
         const hs = handles.filter((h) => !target || h.name === target);
         for (const h of hs) {
-          if (h.prompts.length === 0) { console.log(dim(`${h.name}：无提示词模板`)); continue; }
-          console.log(dim(`${h.name} 提示词模板（${h.prompts.length}）：`));
+          if (h.prompts.length === 0) { suggestPrint(dim(`${h.name}：无提示词模板`)); continue; }
+          suggestPrint(dim(`${h.name} 提示词模板（${h.prompts.length}）：`));
           for (const p of h.prompts) {
             const argsDesc = p.arguments && p.arguments.length > 0 ? `（参数：${p.arguments.map((a) => `${a.name}${a.required ? '*' : ''}`).join(', ')})` : '';
-            console.log(dim(`  ${p.name}${argsDesc}${p.description ? ` — ${p.description}` : ''}`));
+            suggestPrint(dim(`  ${p.name}${argsDesc}${p.description ? ` — ${p.description}` : ''}`));
           }
         }
         safePrompt(); continue;
@@ -1779,19 +1881,19 @@ export async function runInteractive(
         safePrompt(); continue;
       }
       if (names.length === 0) {
-        console.log(red('未配置 MCP 服务器（配置文件 mcpServers 字段；/mcp add 添加）'));
+        suggestPrint(red('未配置 MCP 服务器（配置文件 mcpServers 字段；/mcp add 添加）'));
       } else {
         const mcpToolNames = (runOpts.tools ?? []).filter((t) =>
           names.some((n) => t.name.startsWith(n.replace(/[^a-z0-9_]/gi, '_').toLowerCase() + '_'))
         );
-        console.log(dim(`已配置 ${names.length} 个 MCP 服务器：${names.join('、')}`));
-        console.log(dim(mcpToolNames.length > 0 ? `已发现工具（${mcpToolNames.length}）：${mcpToolNames.map((t) => t.name).join('、')}` : '（尚未发现工具——服务器连接失败或未提供工具）'));
+        suggestPrint(dim(`已配置 ${names.length} 个 MCP 服务器：${names.join('、')}`));
+        suggestPrint(dim(mcpToolNames.length > 0 ? `已发现工具（${mcpToolNames.length}）：${mcpToolNames.map((t) => t.name).join('、')}` : '（尚未发现工具——服务器连接失败或未提供工具）'));
         for (const h of handles) {
           const bits: string[] = [];
           if (h.resources.length > 0) bits.push(`资源 ${h.resources.length} 个`);
           if (h.prompts.length > 0) bits.push(`提示词 ${h.prompts.length} 个`);
           if (h.instructions) bits.push('instructions ✓');
-          if (bits.length > 0) console.log(dim(`  ${h.name}：${bits.join(' · ')}`));
+          if (bits.length > 0) suggestPrint(dim(`  ${h.name}：${bits.join(' · ')}`));
         }
       }
       safePrompt();
@@ -1802,20 +1904,20 @@ export async function runInteractive(
       const arg = cmd.slice('/diff'.length).trim();
       const stat = /(?:^|\s)--stat(?=\s|$)/.test(arg);
       const full = /(?:^|\s)--full(?=\s|$)/.test(arg);
-      console.log(dim('正在收集 git diff…'));
+      suggestPrint(dim('正在收集 git diff…'));
       const d = await collectDiff({ stat, full, includeUntracked: true });
       if (!d.ok) {
-        console.log(red(`无法获取 git diff：${d.output.slice(0, 200)}`));
+        suggestPrint(red(`无法获取 git diff：${d.output.slice(0, 200)}`));
       } else if (d.output === '（无改动）') {
-        console.log(dim('工作区没有未提交的改动'));
+        suggestPrint(dim('工作区没有未提交的改动'));
       } else if (stat) {
-        console.log(d.output); // 统计摘要全量输出（本身就短）
+        suggestPrint(d.output); // 统计摘要全量输出（本身就短）
       } else {
         const lines = d.output.split('\n');
         const shown = full ? lines : lines.slice(0, 60);
-        console.log(dim(full ? `git diff（${lines.length} 行）：` : `git diff（${lines.length} 行，前 60 行）：`));
-        for (const l of shown) console.log(l);
-        if (!full && lines.length > 60) console.log(dim(`… 还有 ${lines.length - 60} 行（/diff --full 查看全部）`));
+        suggestPrint(dim(full ? `git diff（${lines.length} 行）：` : `git diff（${lines.length} 行，前 60 行）：`));
+        for (const l of shown) suggestPrint(l);
+        if (!full && lines.length > 60) suggestPrint(dim(`… 还有 ${lines.length - 60} 行（/diff --full 查看全部）`));
       }
       safePrompt();
       continue;
@@ -1827,13 +1929,13 @@ export async function runInteractive(
       const cps = await loadCheckpoints(runOpts.sessionPath);
       if (!arg) {
         if (cps.length === 0) {
-          console.log(dim('暂无检查点——对话轮次会自动打点（每轮用户消息提交时快照工作区修改文件）'));
+          suggestPrint(dim('暂无检查点——对话轮次会自动打点（每轮用户消息提交时快照工作区修改文件）'));
         } else {
-          console.log(dim(`会话检查点（${cps.length} 个，/rewind <序号> 预览，/rewind <序号> --code|--chat|--both [--yes] 执行）：`));
+          suggestPrint(dim(`会话检查点（${cps.length} 个，/rewind <序号> 预览，/rewind <序号> --code|--chat|--both [--yes] 执行）：`));
           for (const c of cps) {
             const st = await checkpointDiffStats(c).catch(() => ({ add: 0, rem: 0, files: [] as string[] }));
             const delta = st.add === 0 && st.rem === 0 ? '· 与当前一致' : `· Δ +${st.add} −${st.rem} 行`;
-            console.log(dim(`· ${checkpointSummaryLine(c)} ${delta}${typeof c.msgCount === 'number' ? '' : '（旧检查点，仅 --code）'}`));
+            suggestPrint(dim(`· ${checkpointSummaryLine(c)} ${delta}${typeof c.msgCount === 'number' ? '' : '（旧检查点，仅 --code）'}`));
           }
         }
         safePrompt();
@@ -1841,47 +1943,47 @@ export async function runInteractive(
       }
       const parsed = parseRewindArgs(arg);
       if (!parsed.ok) {
-        console.log(red(parsed.error?.startsWith('未知参数') ? parsed.error : `/rewind <序号>：序号须为已有检查点（${cps.map((c) => c.index).join('、') || '无'}）`));
+        suggestPrint(red(parsed.error?.startsWith('未知参数') ? parsed.error : `/rewind <序号>：序号须为已有检查点（${cps.map((c) => c.index).join('、') || '无'}）`));
         safePrompt();
         continue;
       }
       if (!cps.some((c) => c.index === parsed.index)) {
-        console.log(red(`/rewind <序号>：序号须为已有检查点（${cps.map((c) => c.index).join('、') || '无'}）`));
+        suggestPrint(red(`/rewind <序号>：序号须为已有检查点（${cps.map((c) => c.index).join('、') || '无'}）`));
         safePrompt();
         continue;
       }
       const target = await loadCheckpoint(runOpts.sessionPath, parsed.index);
       if (!target) continue;
       if ((parsed.mode === 'chat' || parsed.mode === 'both') && typeof target.msgCount !== 'number') {
-        console.log(red(`检查点 #${parsed.index} 无对话快照（旧版打点），仅支持 --code 回滚文件`));
+        suggestPrint(red(`检查点 #${parsed.index} 无对话快照（旧版打点），仅支持 --code 回滚文件`));
         safePrompt();
         continue;
       }
       // 预览（恢复前 diff 面板）：文件 Δ + 对话截断数
       const diff = await checkpointDiffStats(target).catch(() => ({ add: 0, rem: 0, files: [] as string[] }));
       const curPersist = persistableMessages(messages).length;
-      for (const l of buildRewindPreview(target, diff, curPersist, parsed.mode)) console.log(dim(l));
+      for (const l of buildRewindPreview(target, diff, curPersist, parsed.mode)) suggestPrint(dim(l));
       if (!parsed.yes) {
         // 非 --yes：readline 确认（管道/非 TTY 自动取消，防误触）
         if (!process.stdin.isTTY) {
-          console.log(dim(`非交互环境已取消（加 --yes 执行：/rewind ${parsed.index} --${parsed.mode} --yes）`));
+          suggestPrint(dim(`非交互环境已取消（加 --yes 执行：/rewind ${parsed.index} --${parsed.mode} --yes）`));
           safePrompt();
           continue;
         }
         const confirmed = await confirmAction(`确认回滚到 #${parsed.index}（${rewindModeLabel(parsed.mode)}）？`);
         if (!confirmed) {
-          if (!(out instanceof MiniOutput)) console.log(dim('已取消'));
+          if (!(out instanceof MiniOutput)) suggestPrint(dim('已取消'));
           safePrompt();
           continue;
         }
       }
       const { fileResults, dropped } = await executeRewind(runOpts.sessionPath, messages, target, parsed.mode);
       if (parsed.mode === 'code' || parsed.mode === 'both') {
-        console.log(green(`已回滚到检查点 #${parsed.index}（${fileResults.length} 个文件处理）：`));
-        for (const r of fileResults) console.log(dim(`· ${r}`));
+        suggestPrint(green(`已回滚到检查点 #${parsed.index}（${fileResults.length} 个文件处理）：`));
+        for (const r of fileResults) suggestPrint(dim(`· ${r}`));
       }
       if (parsed.mode === 'chat' || parsed.mode === 'both') {
-        console.log(green(`对话已截断到检查点 #${parsed.index}（丢弃 ${dropped} 条）`));
+        suggestPrint(green(`对话已截断到检查点 #${parsed.index}（丢弃 ${dropped} 条）`));
         savedCount = persistableMessages(messages).length;
       }
       messages.push({ role: 'system', content: `[已执行 /rewind] 已回滚到检查点 #${parsed.index}（${rewindModeLabel(parsed.mode)}；用户消息「${target.userMessage.slice(0, 80)}」提交时的状态）。请勿再基于回滚前的文件内容操作。` });
@@ -1892,11 +1994,11 @@ export async function runInteractive(
       // /rename <标题>：改会话标题（终端窗口标题 + 会话 meta 落盘）
       const title = cmd.slice('/rename'.length).trim();
       if (!title) {
-        console.log(dim('用法：/rename <标题>（当前：会话标题未设置）'));
+        suggestPrint(dim('用法：/rename <标题>（当前：会话标题未设置）'));
       } else {
         setTerminalTitle(title);
         if (runOpts.sessionPath) await updateSessionTitle(runOpts.sessionPath, title);
-        console.log(green(`会话标题已改为「${title}」（终端窗口标题）`));
+        suggestPrint(green(`会话标题已改为「${title}」（终端窗口标题）`));
       }
       safePrompt();
       continue;
@@ -1904,7 +2006,7 @@ export async function runInteractive(
     if (cmd === '/memory-apply' || cmd.startsWith('/memory-apply ')) {
       // /memory-apply：应用待提交的项目记忆片段（.omni/memory-pending.md → 项目根 AGENTS.md）
       const res = await applyProjectMemoryPending(process.cwd());
-      console.log(res.ok ? green(res.message) : red(res.message));
+      suggestPrint(res.ok ? green(res.message) : red(res.message));
       safePrompt();
       continue;
     }
@@ -1914,14 +2016,14 @@ export async function runInteractive(
       const persistable = persistableMessages(messages);
       if (!arg) {
         if (persistable.length === 0) {
-          console.log(red('当前会话还没有可 fork 的消息（先聊几轮再 /fork）'));
+          suggestPrint(red('当前会话还没有可 fork 的消息（先聊几轮再 /fork）'));
         } else {
-          console.log(dim(`当前会话 ${persistable.length} 条可保留消息。/fork <N> 保留前 N 条（1..${persistable.length}）：`));
+          suggestPrint(dim(`当前会话 ${persistable.length} 条可保留消息。/fork <N> 保留前 N 条（1..${persistable.length}）：`));
           for (let i = 0; i < persistable.length; i++) {
             const m = persistable[i];
             const who = m.role === 'user' ? '用户' : m.role === 'assistant' ? '助手' : m.role;
             const txt = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '').slice(0, 60);
-            console.log(dim(`  ${i + 1}. [${who}] ${txt.slice(0, 60)}`));
+            suggestPrint(dim(`  ${i + 1}. [${who}] ${txt.slice(0, 60)}`));
           }
         }
         safePrompt();
@@ -1929,24 +2031,24 @@ export async function runInteractive(
       }
       const n = Number(arg);
       if (!Number.isInteger(n) || n < 1 || n > persistable.length) {
-        console.log(red(`/fork <N>：N 须为 1..${persistable.length} 的整数（当前 ${persistable.length} 条可保留消息）`));
+        suggestPrint(red(`/fork <N>：N 须为 1..${persistable.length} 的整数（当前 ${persistable.length} 条可保留消息）`));
         safePrompt();
         continue;
       }
       if (!runOpts.sessionPath) {
-        console.log(red('当前会话未落盘（无法 fork——先产生至少一轮对话）'));
+        suggestPrint(red('当前会话未落盘（无法 fork——先产生至少一轮对话）'));
         safePrompt();
         continue;
       }
       const forkFile = await forkSession(runOpts.sessionPath, n, process.cwd(), currentModel);
       if (!forkFile) {
-        console.log(red('fork 失败（读会话或写文件出错）'));
+        suggestPrint(red('fork 失败（读会话或写文件出错）'));
         safePrompt();
         continue;
       }
       const loaded = await loadSession(forkFile);
       if (!loaded) {
-        console.log(red('fork 失败（新会话不可读）'));
+        suggestPrint(red('fork 失败（新会话不可读）'));
         safePrompt();
         continue;
       }
@@ -1958,7 +2060,7 @@ export async function runInteractive(
       const oldEvents = runOpts.events;
       runOpts.events = await EventRecorder.open(forkFile).catch(() => oldEvents);
       if (prevResumePath && prevResumePath !== forkFile) await removeEmptySession(prevResumePath).catch(() => {});
-      console.log(green(`已分叉新会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 原会话保留）`));
+      suggestPrint(green(`已分叉新会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 原会话保留）`));
       reprintHeader();
       if (loaded.meta.title) setTerminalTitle(loaded.meta.title);
       safePrompt();
@@ -1969,7 +2071,7 @@ export async function runInteractive(
       const arg = cmd.slice('/send'.length).trim();
       const m = arg.match(/^(\S+)\s+([\s\S]+)$/);
       if (!m) {
-        console.log(red('用法：/send <会话id> <消息>（目标会话在后台跑一轮，结果回传当前会话）'));
+        suggestPrint(red('用法：/send <会话id> <消息>（目标会话在后台跑一轮，结果回传当前会话）'));
         safePrompt();
         continue;
       }
@@ -1978,31 +2080,31 @@ export async function runInteractive(
       const currentResumeId = runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : '';
       const cands = (await findSessionCandidates(targetId)).filter((c) => c.id !== currentResumeId);
       if (cands.length === 0) {
-        console.log(red(`会话「${targetId}」不存在（/session all 查看）`));
+        suggestPrint(red(`会话「${targetId}」不存在（/session all 查看）`));
         safePrompt();
         continue;
       }
       if (cands.length > 1) {
-        console.log(red(`「${targetId}」匹配 ${cands.length} 个会话，请用完整 id：`));
-        for (const c of cands.slice(0, 9)) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
+        suggestPrint(red(`「${targetId}」匹配 ${cands.length} 个会话，请用完整 id：`));
+        for (const c of cands.slice(0, 9)) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
         safePrompt();
         continue;
       }
       const target = cands[0];
-      console.log(dim(`正在向会话 ${target.id} 发送消息并等待结果…`));
+      suggestPrint(dim(`正在向会话 ${target.id} 发送消息并等待结果…`));
       const result = await sendSessionMessage(
         target.id, text, currentClient, currentModel, runOpts, out, messages
       );
       if (result === null) {
-        console.log(red(`发送失败（会话 ${target.id} 不存在或运行出错）`));
+        suggestPrint(red(`发送失败（会话 ${target.id} 不存在或运行出错）`));
         safePrompt();
         continue;
       }
       messages.push({ role: 'system', content: `[跨会话响应：会话 ${target.id}]\n${result.slice(0, 2000)}` });
-      console.log(green(`✓ 会话 ${target.id} 已回复（结果已注入当前上下文）：`));
+      suggestPrint(green(`✓ 会话 ${target.id} 已回复（结果已注入当前上下文）：`));
       const lines = result.split('\n');
-      for (const l of lines.slice(0, 10)) console.log(dim(`  ${l.slice(0, 90)}`));
-      if (lines.length > 10) console.log(dim(`  … 共 ${lines.length} 行`));
+      for (const l of lines.slice(0, 10)) suggestPrint(dim(`  ${l.slice(0, 90)}`));
+      if (lines.length > 10) suggestPrint(dim(`  … 共 ${lines.length} 行`));
       safePrompt();
       continue;
     }
@@ -2012,13 +2114,13 @@ export async function runInteractive(
       if (!id) {
         const list = await listSessions();
         if (list.length === 0) {
-          console.log(dim('没有已保存的会话（交互模式退出时自动落盘；/resume <id> 恢复）'));
+          suggestPrint(dim('没有已保存的会话（交互模式退出时自动落盘；/resume <id> 恢复）'));
         } else if (input.isTTY) {
           // TTY 箭头选择器（数据源是全部会话列表；选中走单候选继续整套）
           const currentId = runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : '';
           const filtered = list.filter((s) => s.id !== currentId);
           if (filtered.length === 0) {
-            console.log(dim('没有已保存的会话（交互模式退出时自动落盘；/resume <id> 恢复）'));
+            suggestPrint(dim('没有已保存的会话（交互模式退出时自动落盘；/resume <id> 恢复）'));
           } else {
             const items = filtered.map((s) => ({
               label: `${s.pinned ? '★ ' : ''}${s.title || '（无标题）'}（${s.messages} 条）`,
@@ -2033,9 +2135,9 @@ export async function runInteractive(
             await continueSessionFile(picked.path, '恢复', picked.id);
           }
         } else {
-          console.log(dim(`已保存 ${list.length} 个会话（/resume <id> 恢复）：`));
-          for (const s of list.slice(0, 15)) console.log(dim(`· ${s.id} — ${s.title || '（无标题）'}（${s.messages} 条消息）`));
-          if (list.length > 15) console.log(dim(`… 还有 ${list.length - 15} 个`));
+          suggestPrint(dim(`已保存 ${list.length} 个会话（/resume <id> 恢复）：`));
+          for (const s of list.slice(0, 15)) suggestPrint(dim(`· ${s.id} — ${s.title || '（无标题）'}（${s.messages} 条消息）`));
+          if (list.length > 15) suggestPrint(dim(`… 还有 ${list.length - 15} 个`));
         }
         safePrompt();
         continue;
@@ -2045,13 +2147,13 @@ export async function runInteractive(
       const currentResumeId = runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : '';
       const cands = (await findSessionCandidates(id)).filter((c) => c.id !== currentResumeId);
       if (cands.length === 0) {
-        console.log(red(`会话「${id}」不存在（/resume 查看列表）`));
+        suggestPrint(red(`会话「${id}」不存在（/resume 查看列表）`));
         safePrompt();
         continue;
       }
       if (cands.length > 1) {
-        console.log(red(`「${id}」匹配 ${cands.length} 个会话，请用完整 id 恢复：`));
-        for (const c of cands.slice(0, 9)) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}（${c.messages} 条消息）`));
+        suggestPrint(red(`「${id}」匹配 ${cands.length} 个会话，请用完整 id 恢复：`));
+        for (const c of cands.slice(0, 9)) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}（${c.messages} 条消息）`));
         safePrompt();
         continue;
       }
@@ -2065,15 +2167,15 @@ export async function runInteractive(
       const arg = cmd.slice('/cd'.length).trim();
       const resolved = resolveCdArg(arg, process.cwd());
       if (resolved.kind === 'error') {
-        console.log(red(resolved.error));
+        suggestPrint(red(resolved.error));
       } else if (resolved.kind === 'show') {
-        console.log(dim(`当前工作目录：${resolved.dir}`));
+        suggestPrint(dim(`当前工作目录：${resolved.dir}`));
       } else {
         try {
           process.chdir(resolved.dir);
-          console.log(green(`工作目录已切换：${resolved.dir}`));
+          suggestPrint(green(`工作目录已切换：${resolved.dir}`));
         } catch (err) {
-          console.log(red(`切换失败：${err instanceof Error ? err.message : String(err)}`));
+          suggestPrint(red(`切换失败：${err instanceof Error ? err.message : String(err)}`));
         }
       }
       safePrompt();
@@ -2083,13 +2185,13 @@ export async function runInteractive(
       // /pin [会话id]：置顶/取消置顶（无参 = 当前会话）
       const target = await resolveSessionTarget(cmd.slice('/pin'.length).trim(), runOpts.sessionPath);
       if (!target.ok) {
-        console.log(red(target.error));
-        for (const c of target.candidates ?? []) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
+        suggestPrint(red(target.error));
+        for (const c of target.candidates ?? []) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
       } else {
         const loaded = await loadSession(target.file);
         const next = !(loaded?.meta.pinned ?? false);
         await updateSessionMeta(target.file, { pinned: next });
-        console.log(green(`${next ? '已置顶' : '已取消置顶'}会话 ${loaded?.meta.id ?? target.file}`));
+        suggestPrint(green(`${next ? '已置顶' : '已取消置顶'}会话 ${loaded?.meta.id ?? target.file}`));
       }
       safePrompt();
       continue;
@@ -2098,12 +2200,12 @@ export async function runInteractive(
       // /archive [会话id]：归档（默认从会话列表隐藏；/session archived 查看）
       const target = await resolveSessionTarget(cmd.slice('/archive'.length).trim(), runOpts.sessionPath);
       if (!target.ok) {
-        console.log(red(target.error));
-        for (const c of target.candidates ?? []) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
+        suggestPrint(red(target.error));
+        for (const c of target.candidates ?? []) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
       } else {
         const loaded = await loadSession(target.file);
         await updateSessionMeta(target.file, { archived: true });
-        console.log(green(`已归档会话 ${loaded?.meta.id ?? target.file}（/unarchive 取消归档）`));
+        suggestPrint(green(`已归档会话 ${loaded?.meta.id ?? target.file}（/unarchive 取消归档）`));
       }
       safePrompt();
       continue;
@@ -2112,12 +2214,12 @@ export async function runInteractive(
       // /unarchive [会话id]：取消归档
       const target = await resolveSessionTarget(cmd.slice('/unarchive'.length).trim(), runOpts.sessionPath);
       if (!target.ok) {
-        console.log(red(target.error));
-        for (const c of target.candidates ?? []) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
+        suggestPrint(red(target.error));
+        for (const c of target.candidates ?? []) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
       } else {
         const loaded = await loadSession(target.file);
         await updateSessionMeta(target.file, { archived: false });
-        console.log(green(`已取消归档会话 ${loaded?.meta.id ?? target.file}`));
+        suggestPrint(green(`已取消归档会话 ${loaded?.meta.id ?? target.file}`));
       }
       safePrompt();
       continue;
@@ -2127,20 +2229,20 @@ export async function runInteractive(
       // 当前会话拒绝删除——先 /new 或切换后再删；非 TTY 一律拒绝）
       const target = await resolveSessionTarget(cmd.slice('/delete'.length).trim(), runOpts.sessionPath);
       if (!target.ok) {
-        console.log(red(target.error));
-        for (const c of target.candidates ?? []) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
+        suggestPrint(red(target.error));
+        for (const c of target.candidates ?? []) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}`));
       } else if (runOpts.sessionPath && path.resolve(target.file) === path.resolve(runOpts.sessionPath)) {
-        console.log(red('不能删除当前会话（先 /new 或切换会话后再删）'));
+        suggestPrint(red('不能删除当前会话（先 /new 或切换会话后再删）'));
       } else if (!input.isTTY) {
-        console.log(red('非交互模式拒绝删除会话（防误触）'));
+        suggestPrint(red('非交互模式拒绝删除会话（防误触）'));
       } else {
         const loaded = await loadSession(target.file);
         const confirmed = await confirmAction(`永久删除会话 ${loaded?.meta.id ?? target.file}？不可恢复。`);
         if (!confirmed) {
-          if (!(out instanceof MiniOutput)) console.log(dim('已取消'));
+          if (!(out instanceof MiniOutput)) suggestPrint(dim('已取消'));
         } else {
           const r = await deleteSessionFile(target.file);
-          console.log(r.ok ? green(`已删除会话 ${r.id}`) : red(r.error));
+          suggestPrint(r.ok ? green(`已删除会话 ${r.id}`) : red(r.error));
         }
       }
       safePrompt();
@@ -2153,8 +2255,8 @@ export async function runInteractive(
       const next = arg === 'on' ? true : arg === 'off' ? false : !(cfg?.autoReview === true);
       if (cfg) cfg.autoReview = next;
       const res = persistGlobalBoolToConfig('autoReview', next, '自动审批开关');
-      console.log(dim(res.message));
-      console.log(dim(`AI 自动审批：${next ? '已开启（审阅不改变权限/沙箱边界）' : '已关闭（恢复人工审批）'}`));
+      suggestPrint(dim(res.message));
+      suggestPrint(dim(`AI 自动审批：${next ? '已开启（审阅不改变权限/沙箱边界）' : '已关闭（恢复人工审批）'}`));
       safePrompt();
       continue;
     }
@@ -2165,10 +2267,10 @@ export async function runInteractive(
       const next = arg === 'on' ? true : arg === 'off' ? false : !(cfg?.vimMode === true);
       if (cfg) cfg.vimMode = next;
       const res = persistGlobalBoolToConfig('vimMode', next, 'Vim 键位开关');
-      console.log(dim(res.message));
-      console.log(dim(`Vim 键位：${next ? '已开启（TUI 输入框 Esc 进 normal / i 回 insert）' : '已关闭'}`));
+      suggestPrint(dim(res.message));
+      suggestPrint(dim(`Vim 键位：${next ? '已开启（TUI 输入框 Esc 进 normal / i 回 insert）' : '已关闭'}`));
       if (out instanceof MiniOutput && next) {
-        console.log(dim('注：Vim Normal/Insert 键位在全屏 TUI 模式（omni）生效；mini 模式遵循标准终端/Emacs 键位（支持 Esc 取回上一条、Ctrl+G 外部编辑器组稿）'));
+        suggestPrint(dim('注：Vim Normal/Insert 键位在全屏 TUI 模式（omni）生效；mini 模式遵循标准终端/Emacs 键位（支持 Esc 取回上一条、Ctrl+G 外部编辑器组稿）'));
       }
       safePrompt();
       continue;
@@ -2177,14 +2279,14 @@ export async function runInteractive(
       // Team 任务看板（2026-09 DYN）：共享任务列表 + 未投递消息
       const board = runOpts.team;
       if (!board || board.tasks.length === 0) {
-        console.log(dim('任务看板为空（多代理协作时由主代理建任务；/orchestrate <任务> 走动态工作流）'));
+        suggestPrint(dim('任务看板为空（多代理协作时由主代理建任务；/orchestrate <任务> 走动态工作流）'));
       } else {
         const done = board.tasks.filter((x) => x.status === 'completed').length;
-        console.log(dim(`任务看板（${done}/${board.tasks.length} 完成）：`));
-        for (const line of board.summaryLines()) console.log(dim(`· ${line}`));
+        suggestPrint(dim(`任务看板（${done}/${board.tasks.length} 完成）：`));
+        for (const line of board.summaryLines()) suggestPrint(dim(`· ${line}`));
       }
       const pending = board?.pendingCount('main') ?? 0;
-      if (pending > 0) console.log(dim(`未投递消息：${pending} 条（主循环下一步注入）`));
+      if (pending > 0) suggestPrint(dim(`未投递消息：${pending} 条（主循环下一步注入）`));
       safePrompt();
       continue;
     }
@@ -2199,10 +2301,10 @@ export async function runInteractive(
         const list = (await listSessions(undefined, { includeArchived: true }))
           .filter((s) => s.archived && s.id !== currentId);
         if (list.length === 0) {
-          console.log(dim('没有已归档的会话（/archive 归档）'));
+          suggestPrint(dim('没有已归档的会话（/archive 归档）'));
         } else {
-          console.log(dim(`已归档 ${list.length} 个会话（/unarchive <id> 取消归档）：`));
-          for (const s of list.slice(0, 15)) console.log(dim(`· ${s.id} — ${s.title || '（无标题）'}（${s.messages} 条消息）`));
+          suggestPrint(dim(`已归档 ${list.length} 个会话（/unarchive <id> 取消归档）：`));
+          for (const s of list.slice(0, 15)) suggestPrint(dim(`· ${s.id} — ${s.title || '（无标题）'}（${s.messages} 条消息）`));
         }
         safePrompt();
         continue;
@@ -2213,7 +2315,7 @@ export async function runInteractive(
         const currentId = runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : '';
         const list = (await listSessions(isAll ? undefined : process.cwd(), { includeArchived: false })).filter((s) => s.id !== currentId);
         if (list.length === 0) {
-          console.log(dim(isAll ? '没有已保存的会话（交互模式退出时自动落盘；/session 查看当前目录）' : '当前目录没有历史会话（交互模式退出时自动落盘；/session all 查看全部）'));
+          suggestPrint(dim(isAll ? '没有已保存的会话（交互模式退出时自动落盘；/session 查看当前目录）' : '当前目录没有历史会话（交互模式退出时自动落盘；/session all 查看全部）'));
         } else if (!isAll && !arg && input.isTTY) {
           // /session 无参 TTY 箭头选择器（保持“当前目录”过滤列表；选中走单候选继续整套）
           const items = list.map((s) => ({
@@ -2228,9 +2330,9 @@ export async function runInteractive(
           const picked = list[idx];
           await continueSessionFile(picked.path, '继续', picked.id);
         } else {
-          console.log(dim(isAll ? `已保存 ${list.length} 个会话（/session <id> 继续）：` : `当前目录 ${list.length} 个历史会话（/session <id> 继续 · /session all 查看全部）：`));
-          for (const s of list.slice(0, 15)) console.log(dim(`· ${s.pinned ? '★ ' : ''}${s.id} — ${s.title || '（无标题）'}（${s.messages} 条消息）`));
-          if (list.length > 15) console.log(dim(`… 还有 ${list.length - 15} 个`));
+          suggestPrint(dim(isAll ? `已保存 ${list.length} 个会话（/session <id> 继续）：` : `当前目录 ${list.length} 个历史会话（/session <id> 继续 · /session all 查看全部）：`));
+          for (const s of list.slice(0, 15)) suggestPrint(dim(`· ${s.pinned ? '★ ' : ''}${s.id} — ${s.title || '（无标题）'}（${s.messages} 条消息）`));
+          if (list.length > 15) suggestPrint(dim(`… 还有 ${list.length - 15} 个`));
         }
         safePrompt();
         continue;
@@ -2240,13 +2342,13 @@ export async function runInteractive(
       const currentSessionId = runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : '';
       const cands = (await findSessionCandidates(arg)).filter((c) => c.id !== currentSessionId);
       if (cands.length === 0) {
-        console.log(red(`会话「${arg}」不存在（/session 查看当前目录的历史会话）`));
+        suggestPrint(red(`会话「${arg}」不存在（/session 查看当前目录的历史会话）`));
         safePrompt();
         continue;
       }
       if (cands.length > 1) {
-        console.log(red(`「${arg}」匹配 ${cands.length} 个会话，请用完整 id 继续：`));
-        for (const c of cands.slice(0, 9)) console.log(dim(`· ${c.id} — ${c.title || '（无标题）'}（${c.messages} 条消息）`));
+        suggestPrint(red(`「${arg}」匹配 ${cands.length} 个会话，请用完整 id 继续：`));
+        for (const c of cands.slice(0, 9)) suggestPrint(dim(`· ${c.id} — ${c.title || '（无标题）'}（${c.messages} 条消息）`));
         safePrompt();
         continue;
       }
@@ -2259,7 +2361,7 @@ export async function runInteractive(
       // /redo：重做上次撤销（all = 全部重做）
       const stack = runOpts.undoStack;
       if (!stack || stack.redoSize === 0) {
-        console.log(dim('没有可重做的操作（/undo 撤销后才有；新写入会清空 redo 历史）'));
+        suggestPrint(dim('没有可重做的操作（/undo 撤销后才有；新写入会清空 redo 历史）'));
         safePrompt();
         continue;
       }
@@ -2268,14 +2370,14 @@ export async function runInteractive(
         const entries = stack.redoAll();
         const results: string[] = [];
         for (const e of entries) results.push(await applyUndo(e).catch(() => `重做失败：${e.path}`));
-        console.log(green(`已重做全部 ${results.length} 个操作`));
-        for (const r of results) console.log(dim(`· ${r}`));
+        suggestPrint(green(`已重做全部 ${results.length} 个操作`));
+        for (const r of results) suggestPrint(dim(`· ${r}`));
         messages.push({ role: 'system', content: `[已执行 /redo all] 已恢复 ${results.length} 个被撤销的写操作。` });
       } else {
         const entry = stack.redo();
         if (!entry) continue;
         const msg = await applyUndo(entry).catch(() => `重做失败：${entry.path}`);
-        console.log(green(stack.redoSize > 0 ? `${msg}（还有 ${stack.redoSize} 个可重做，/redo all 全部重做）` : `${msg}（无更多可重做）`));
+        suggestPrint(green(stack.redoSize > 0 ? `${msg}（还有 ${stack.redoSize} 个可重做，/redo all 全部重做）` : `${msg}（无更多可重做）`));
         messages.push({ role: 'system', content: `[已执行 /redo] ${msg}。` });
       }
       safePrompt();
@@ -2284,10 +2386,10 @@ export async function runInteractive(
     if (cmd === '/doctor') {
       // /doctor：环境诊断（Node/Bun/API 连通性/配置健康检查）
       if (!runOpts.cfg) {
-        console.log(red('配置信息不可用'));
+        suggestPrint(red('配置信息不可用'));
       } else {
-        console.log(dim('正在诊断环境…'));
-        for (const line of await doctorReport(runOpts.cfg)) console.log(dim(line));
+        suggestPrint(dim('正在诊断环境…'));
+        for (const line of await doctorReport(runOpts.cfg)) suggestPrint(dim(line));
       }
       safePrompt();
       continue;
@@ -2306,7 +2408,7 @@ export async function runInteractive(
       const clip = (s: string, n: number) => (s.length > n ? s.slice(0, n) + '…' : s);
       if (!arg) {
         if (records.length === 0) {
-          console.log(dim('（本次会话还没有子代理记录）— delegate / /orchestrate 之后这里会列出可钻取/追问的子代理'));
+          suggestPrint(dim('（本次会话还没有子代理记录）— delegate / /orchestrate 之后这里会列出可钻取/追问的子代理'));
         } else if (input.isTTY) {
           const items = records.map((r) => ({
             label: formatSubagentLine(r),
@@ -2318,23 +2420,23 @@ export async function runInteractive(
           });
           if (idx >= 0) {
             const hit = records[idx]!;
-            console.log(dim(`子代理 ${hit.id} · ${hit.name}${hit.model ? ` · ${hit.model}` : ''}${hit.effort ? ` · ${hit.effort}` : ''} · ${subagentStatusLabel(hit.status)} · ${hit.steps}/${hit.maxSteps} 步`));
-            if (hit.task) console.log(dim(`任务：${clip(hit.task, 300)}`));
-            if (hit.dropped > 0) console.log(dim(`… 更早 ${hit.dropped} 条明细已省略`));
+            suggestPrint(dim(`子代理 ${hit.id} · ${hit.name}${hit.model ? ` · ${hit.model}` : ''}${hit.effort ? ` · ${hit.effort}` : ''} · ${subagentStatusLabel(hit.status)} · ${hit.steps}/${hit.maxSteps} 步`));
+            if (hit.task) suggestPrint(dim(`任务：${clip(hit.task, 300)}`));
+            if (hit.dropped > 0) suggestPrint(dim(`… 更早 ${hit.dropped} 条明细已省略`));
             for (const it of hit.items) {
               const mark = it.kind === 'think' ? '💭' : it.kind === 'tool' ? (it.ok === false ? '✗' : '→') : '≡';
-              console.log(dim(`${mark} ${it.name ? `${it.name}: ` : ''}${clip(it.text, 400)}`));
+              suggestPrint(dim(`${mark} ${it.name ? `${it.name}: ` : ''}${clip(it.text, 400)}`));
             }
-            if (hit.result) console.log(dim(`结果：${clip(hit.result, 1500)}`));
+            if (hit.result) suggestPrint(dim(`结果：${clip(hit.result, 1500)}`));
           } else {
             const running = records.filter((r) => r.status === 'running').length;
-            console.log(dim(`子代理任务中心（${records.length} 个${running ? ` · ${running} 运行中` : ''}；/tasks show <id> 查看 · /tasks resume <id> <追问> · /tasks stop <id>）：`));
-            for (const r of records) console.log(dim(formatSubagentLine(r)));
+            suggestPrint(dim(`子代理任务中心（${records.length} 个${running ? ` · ${running} 运行中` : ''}；/tasks show <id> 查看 · /tasks resume <id> <追问> · /tasks stop <id>）：`));
+            for (const r of records) suggestPrint(dim(formatSubagentLine(r)));
           }
         } else {
           const running = records.filter((r) => r.status === 'running').length;
-          console.log(dim(`子代理任务中心（${records.length} 个${running ? ` · ${running} 运行中` : ''}；/tasks show <id> 查看 · /tasks resume <id> <追问> · /tasks stop <id>）：`));
-          for (const r of records) console.log(dim(formatSubagentLine(r)));
+          suggestPrint(dim(`子代理任务中心（${records.length} 个${running ? ` · ${running} 运行中` : ''}；/tasks show <id> 查看 · /tasks resume <id> <追问> · /tasks stop <id>）：`));
+          for (const r of records) suggestPrint(dim(formatSubagentLine(r)));
         }
         safePrompt();
         continue;
@@ -2342,18 +2444,18 @@ export async function runInteractive(
       if (sub === 'show' || sub === 'detail') {
         const hit = idArg ? resolve(idArg) : undefined;
         if (!hit || Array.isArray(hit)) {
-          console.log(red(idArg ? `未找到子代理「${idArg}」${Array.isArray(hit) ? '（前缀匹配多个，请用完整 id）' : ''}` : '用法：/tasks show <id>'));
+          suggestPrint(red(idArg ? `未找到子代理「${idArg}」${Array.isArray(hit) ? '（前缀匹配多个，请用完整 id）' : ''}` : '用法：/tasks show <id>'));
           safePrompt();
           continue;
         }
-        console.log(dim(`子代理 ${hit.id} · ${hit.name}${hit.model ? ` · ${hit.model}` : ''}${hit.effort ? ` · ${hit.effort}` : ''} · ${subagentStatusLabel(hit.status)} · ${hit.steps}/${hit.maxSteps} 步`));
-        if (hit.task) console.log(dim(`任务：${clip(hit.task, 300)}`));
-        if (hit.dropped > 0) console.log(dim(`… 更早 ${hit.dropped} 条明细已省略`));
+        suggestPrint(dim(`子代理 ${hit.id} · ${hit.name}${hit.model ? ` · ${hit.model}` : ''}${hit.effort ? ` · ${hit.effort}` : ''} · ${subagentStatusLabel(hit.status)} · ${hit.steps}/${hit.maxSteps} 步`));
+        if (hit.task) suggestPrint(dim(`任务：${clip(hit.task, 300)}`));
+        if (hit.dropped > 0) suggestPrint(dim(`… 更早 ${hit.dropped} 条明细已省略`));
         for (const it of hit.items) {
           const mark = it.kind === 'think' ? '💭' : it.kind === 'tool' ? (it.ok === false ? '✗' : '→') : '≡';
-          console.log(dim(`${mark} ${it.name ? `${it.name}: ` : ''}${clip(it.text, 400)}`));
+          suggestPrint(dim(`${mark} ${it.name ? `${it.name}: ` : ''}${clip(it.text, 400)}`));
         }
-        if (hit.result) console.log(dim(`结果：${clip(hit.result, 1500)}`));
+        if (hit.result) suggestPrint(dim(`结果：${clip(hit.result, 1500)}`));
         safePrompt();
         continue;
       }
@@ -2361,13 +2463,13 @@ export async function runInteractive(
         const followUp = rest.join(' ').trim();
         const hit = idArg ? resolve(idArg) : undefined;
         if (!hit || Array.isArray(hit) || !followUp) {
-          console.log(red('用法：/tasks resume <id> <追问内容>（对已完成的子代理带原上下文继续）'));
+          suggestPrint(red('用法：/tasks resume <id> <追问内容>（对已完成的子代理带原上下文继续）'));
           safePrompt();
           continue;
         }
-        console.log(dim(`续跑子代理 ${hit.id}（${hit.name}）…`));
+        suggestPrint(dim(`续跑子代理 ${hit.id}（${hit.name}）…`));
         const answer = await registry!.resume(hit.id, followUp);
-        console.log(answer == null ? red('该子代理不支持续跑（记录缺少运行上下文）') : green(`子代理追问结果：\n${answer}`));
+        suggestPrint(answer == null ? red('该子代理不支持续跑（记录缺少运行上下文）') : green(`子代理追问结果：\n${answer}`));
         safePrompt();
         continue;
       }
@@ -2378,16 +2480,16 @@ export async function runInteractive(
           target = records.find((r) => r.seq === seq && r.status === 'running');
         }
         if (!target || Array.isArray(target)) {
-          console.log(red('用法：/tasks stop <id|seq>（id 见 /tasks 列表）'));
+          suggestPrint(red('用法：/tasks stop <id|seq>（id 见 /tasks 列表）'));
           safePrompt();
           continue;
         }
         const ok = registry?.stop(target.id) ?? false;
-        console.log(dim(ok ? `已请求停止子代理 ${target.id}` : `子代理 ${target.id} 不在运行中`));
+        suggestPrint(dim(ok ? `已请求停止子代理 ${target.id}` : `子代理 ${target.id} 不在运行中`));
         safePrompt();
         continue;
       }
-      console.log(red(`未知子命令「${sub}」——/tasks [show <id> | resume <id> <追问> | stop <id|seq>]`));
+      suggestPrint(red(`未知子命令「${sub}」——/tasks [show <id> | resume <id> <追问> | stop <id|seq>]`));
       safePrompt();
       continue;
     }
@@ -2405,17 +2507,17 @@ export async function runInteractive(
       const defs = runOpts.hooks?.list?.() ?? {};
       const events = HOOK_EVENTS.filter((e) => (defs[e] ?? []).length > 0);
       if (events.length === 0) {
-        console.log(dim('未配置 hooks（配置文件 hooks 字段按事件配 command，见 omni.example.jsonc；改后重启会话生效）'));
+        suggestPrint(dim('未配置 hooks（配置文件 hooks 字段按事件配 command，见 omni.example.jsonc；改后重启会话生效）'));
       } else {
-        console.log(dim(`hooks（${events.length} 个事件有配置，改配置文件后重启会话生效）：`));
+        suggestPrint(dim(`hooks（${events.length} 个事件有配置，改配置文件后重启会话生效）：`));
         for (const e of events) {
           const list = defs[e] ?? [];
-          console.log(dim(`· ${e}（${list.length}）：`));
+          suggestPrint(dim(`· ${e}（${list.length}）：`));
           for (const d of list.slice(0, 8)) {
             const what = d.command ?? d.url ?? '（空定义）';
-            console.log(dim(`  · ${d.matcher ? `[${d.matcher}] ` : ''}${what}${d.timeoutMs ? `（${d.timeoutMs}ms）` : ''}`));
+            suggestPrint(dim(`  · ${d.matcher ? `[${d.matcher}] ` : ''}${what}${d.timeoutMs ? `（${d.timeoutMs}ms）` : ''}`));
           }
-          if (list.length > 8) console.log(dim(`  · …还有 ${list.length - 8} 条`));
+          if (list.length > 8) suggestPrint(dim(`  · …还有 ${list.length - 8} 条`));
         }
       }
       safePrompt();
@@ -2423,7 +2525,7 @@ export async function runInteractive(
     }
     if (cmd === '/rollout') {
       // /rollout：打印当前会话文件路径（codex rollout 对等；调试/外挂分析用）
-      console.log(
+      suggestPrint(
         runOpts.sessionPath
           ? dim(`当前会话文件：${runOpts.sessionPath}`)
           : dim('当前无会话文件（ephemeral 或尚未落盘）')
@@ -2436,10 +2538,10 @@ export async function runInteractive(
       // 数据源 = 事件记录器内存全量事件；console 端文本账本，TUI 端右侧面板。
       const events = runOpts.events?.events ?? [];
       if (events.length === 0) {
-        console.log(dim('暂无轨迹——开始对话后这里会记录每一轮请求/工具/消息'));
+        suggestPrint(dim('暂无轨迹——开始对话后这里会记录每一轮请求/工具/消息'));
       } else {
-        console.log(dim(`轨迹账本（${events.length} 条事件 · 当前会话，含恢复的历史）：`));
-        for (const line of buildTraceTextLines(events, { full: true })) console.log(dim(line));
+        suggestPrint(dim(`轨迹账本（${events.length} 条事件 · 当前会话，含恢复的历史）：`));
+        for (const line of buildTraceTextLines(events, { full: true })) suggestPrint(dim(line));
       }
       safePrompt();
       continue;
@@ -2449,13 +2551,13 @@ export async function runInteractive(
       // /init --global：生成 ~/.config/omni/AGENTS.md（跨项目用户偏好）
       const isGlobal = /(?:^|\s)--global(?=\s|$)/.test(cmd);
       if (isGlobal) {
-        console.log(dim('正在扫描用户环境并生成全局记忆 AGENTS.md…'));
+        suggestPrint(dim('正在扫描用户环境并生成全局记忆 AGENTS.md…'));
         const content = await generateGlobalAgentsFile(currentClient, currentModel);
         if (!content) {
-          console.log(red('全局记忆生成失败（网络 / API 问题），请重试'));
+          suggestPrint(red('全局记忆生成失败（网络 / API 问题），请重试'));
         } else {
           const res = await writeGlobalAgentsFile(content);
-          console.log(
+          suggestPrint(
             res.ok
               ? green(`已生成全局记忆 ${res.path}（所有项目会话自动加载）`)
               : red(`已存在 ${res.path}，/init --global 不覆盖（如需重新生成请先删除或重命名）`)
@@ -2466,13 +2568,13 @@ export async function runInteractive(
         const root = subDirArg
           ? path.resolve(process.cwd(), subDirArg)
           : findProjectRoot(process.cwd());
-        console.log(dim(`正在扫描并生成 AGENTS.md（目标：${root}）…`));
+        suggestPrint(dim(`正在扫描并生成 AGENTS.md（目标：${root}）…`));
         const content = await generateAgentsFile(currentClient, currentModel, root);
         if (!content) {
-          console.log(red('AGENTS.md 生成失败（网络 / API 问题），请重试'));
+          suggestPrint(red('AGENTS.md 生成失败（网络 / API 问题），请重试'));
         } else {
           const res = await writeAgentsFile(root, content);
-          console.log(
+          suggestPrint(
             res.ok
               ? green(`已生成 ${res.path}（下次会话自动加载为项目记忆${subDirArg ? '；子目录层级优先于外层' : ''}）`)
               : red(`已存在 ${res.path}，/init 不覆盖（如需重新生成请先删除或重命名）`)
@@ -2497,7 +2599,7 @@ export async function runInteractive(
       // 附模糊推荐（与联想面板同算法；无命中才提示 Tab 列表）
       const head = cmd.split(/\s/)[0] ?? cmd;
       const guesses = fuzzySlashMatch(head.startsWith('/') ? head.slice(1) : head).slice(0, 3);
-      console.log(
+      suggestPrint(
         red(
           guesses.length > 0
             ? `未知命令「${head}」（是不是想输入：${guesses.join(' / ')}？）`
@@ -2517,7 +2619,7 @@ export async function runInteractive(
         continue;
       } // 裸 `!`：仅提示符态，不执行
       if (permission === 'read' || runOpts.trusted === false) {
-        console.log(red('当前为只读权限——`!` shell 命令被拒绝（/permission 提升后可用）'));
+        suggestPrint(red('当前为只读权限——`!` shell 命令被拒绝（/permission 提升后可用）'));
         safePrompt();
         continue;
       }
@@ -2527,18 +2629,35 @@ export async function runInteractive(
       const bangCallId = `bang-${Date.now().toString(36)}`;
       runOpts.events?.user(cmd);
       runOpts.events?.toolCall(bangTurn, bangCallId, 'run_command', JSON.stringify({ command: shellCmd }));
+      inTurn = true;
+      rearmTurnAbort();
+      const activeAbort = runOpts.abortSignal;
       out.onTurnStart?.();
       out.onToolStep(0, 1, 'run_command', `$ ${shellCmd}`, dispArgs);
       let shellResult: string;
       try {
-        shellResult = await runCommandTool.execute({ command: shellCmd }, {
+        const execPromise = runCommandTool.execute({ command: shellCmd }, {
           cwd: process.cwd(),
+          abortSignal: activeAbort,
           onCommandOutput: (line, isErr) => out.onCommandOutput?.(line, isErr),
-        });
+        } as Parameters<typeof runCommandTool.execute>[1] & { abortSignal?: AbortSignal });
+        shellResult = activeAbort
+          ? await Promise.race([
+              execPromise,
+              new Promise<string>((resolve) => {
+                if (activeAbort.aborted) { resolve('执行失败\n已中断'); return; }
+                activeAbort.addEventListener('abort', () => resolve('执行失败\n已中断'), { once: true });
+              }),
+            ])
+          : await execPromise;
       } catch (err) {
         shellResult = `执行失败\n${(err as Error)?.message ?? String(err)}`;
+      } finally {
+        inTurn = false;
+        miniBuffer?.deferInterrupts();
       }
-      const shellOk = !/^(错误|执行失败|已拦截)/.test(shellResult);
+      const shellAborted = activeAbort?.aborted === true;
+      const shellOk = !shellAborted && !/^(错误|执行失败|已拦截)/.test(shellResult);
       let shellLines = 0;
       for (const l of shellResult.split('\n')) {
         if (l.trim() !== '' && !isExitCodeZeroLine(l)) shellLines++;
@@ -2546,8 +2665,8 @@ export async function runInteractive(
       out.onToolOutput?.(shellResult);
       out.onToolResult(shellOk, shellResult.length, previewOutput(shellResult), undefined, undefined, shellLines);
       runOpts.events?.toolResult(bangCallId, shellOk, shellResult.length);
-      runOpts.events?.turnEnd('completed');
-      out.onTurnEnd();
+      runOpts.events?.turnEnd(shellAborted ? 'aborted' : 'completed');
+      out.onTurnEnd(shellAborted ? 'aborted' : 'completed');
       safePrompt();
       continue;
     }
@@ -2577,7 +2696,7 @@ export async function runInteractive(
         }
       }
       if (images.length > 0) {
-        console.log(dim(`（已附加 ${images.length} 张图片：${images.map((i) => i.path).join('、')}）`));
+        suggestPrint(dim(`（已附加 ${images.length} 张图片：${images.map((i) => i.path).join('、')}）`));
       }
       messages.push(userMessageWithImages(userText, images));
       out.onUserMessage(cmd, queuedSubmission?.mode); // 回显用户原文（改写不替换 UI 回显，hook 输出已回显）
@@ -2592,7 +2711,7 @@ export async function runInteractive(
       const evCount = runOpts.events?.events.length ?? 0;
       await prepareContext(currentClient, currentModel, messages, runOpts.context ?? {}, runOpts.events);
       const autoCompacted = compactedSince(runOpts.events?.events ?? [], evCount);
-      if (autoCompacted > 0) console.log(dim(`（上下文已自动压缩：${autoCompacted} 条旧消息收拢为摘要）`));
+      if (autoCompacted > 0) suggestPrint(dim(`（上下文已自动压缩：${autoCompacted} 条旧消息收拢为摘要）`));
       runOpts.planMode = planMode; // 每轮同步计划模式（/plan 切换即时生效）
       runOpts.permission = permission; // 每轮同步权限档位（/permission 切换即时生效）
       runOpts.safetyGate?.setTier(permission); // 共用闸门（子代理）同步，与 TUI 路径一致
@@ -2601,7 +2720,7 @@ export async function runInteractive(
       await runAgent(currentClient, currentModel, messages, runOpts, out);
     } catch (err) {
       const message = red(`运行出错：${(err as Error)?.message ?? String(err)}（可修正配置后重发）`);
-      if (out instanceof MiniOutput) out.print(message); else console.log(message);
+      suggestPrint(message);
     } finally {
       inTurn = false;
       miniBuffer?.deferInterrupts();
@@ -2610,13 +2729,14 @@ export async function runInteractive(
     // 自动 git commit（config autoCommit，Aider 原子提交）：有改动则提交（消息 = 本轮用户消息）
     if (runOpts.cfg?.autoCommit) {
       const committed = await autoGitCommit(cmd).catch(() => null);
-      if (committed) console.log(dim(`✓ ${committed}`));
+      if (committed) suggestPrint(dim(`✓ ${committed}`));
     }
     const turnReason = runOpts.abortSignal?.aborted ? 'aborted' : 'completed';
     out.onTurnEnd(turnReason);
     safePrompt();
   }
   if (input.isTTY) process.stdout.write(DISABLE_BRACKETED_PASTE);
+  uninstallKeyNormalizer();
   await finishSession(); // EOF（Ctrl+D）同样收尾（与 /exit 同一流程，幂等）
   suggest?.dispose();
   mentionPanel?.dispose();

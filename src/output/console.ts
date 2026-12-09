@@ -44,6 +44,7 @@ interface ActiveTool {
 export class ConsoleOutput implements Output {
   readonly thinking: ThinkingDisplay;
   private spinner: Spinner | null = null;
+  private inTurn = false;
   /** 流式回答行缓冲（未等到 \n 的尾段暂存，防数学 span 被 chunk 切开）+ 围栏内状态 */
   private answerBuf = '';
   private answerInFence = false;
@@ -56,7 +57,12 @@ export class ConsoleOutput implements Output {
     printBanner(cfg, toolNames);
   }
 
+  onTurnStart(): void {
+    this.inTurn = true;
+  }
+
   onRound(step: number, maxSteps: number): void {
+    this.inTurn = true;
     this.spinner?.stop();
     this.spinner = createSpinner(`思考中…（第 ${step + 1} 轮）`);
   }
@@ -245,8 +251,10 @@ export class ConsoleOutput implements Output {
     if (tool?.name === 'read_file') {
       if (!ok) {
         console.log(`  ${red('✗')} ${dim(errPreview[0] ?? `${tool.preview} 失败`)}`);
-        this.outSeq++;
+      } else {
+        console.log(`  ${dim(tool.preview)}`);
       }
+      this.outSeq++;
       return;
     }
 
@@ -400,6 +408,7 @@ export class ConsoleOutput implements Output {
   }
 
   onTurnEnd(): void {
+    this.inTurn = false;
     this.spinner?.stop();
     this.spinner = null;
     this.activeTools.clear();
@@ -486,11 +495,13 @@ export class ConsoleOutput implements Output {
       return await rl.question(prompt, { signal });
     } finally {
       rl.close();
-      if (!this.primaryInput?.closed) {
+      if (this.primaryInput && !this.primaryInput.closed) {
         if (input.isTTY) input.setRawMode(raw);
         for (const listener of saved) input.on('keypress', listener);
         input.resume();
-        this.primaryInput?.prompt(true);
+        if (!this.inTurn && this.activeTools.size === 0 && this.fallbackTools.length === 0) {
+          this.primaryInput.prompt(true);
+        }
       }
     }
   }
@@ -565,7 +576,7 @@ export class ConsoleOutput implements Output {
     const t = ans.trim();
     if (!t) return null; // 空输入 = 取消
     // 纯数字/逗号 = 选项序号（多选逗号分隔）；其它 = 自定义输入
-    if (/^[\d,\s]+$/.test(t)) {
+    if (/^[\d,，\s]+$/.test(t)) {
       const idxs = [...new Set(t.split(/[,，\s]+/).map((s) => parseInt(s, 10)).filter((n) => n >= 1 && n <= options.length))];
       if (idxs.length === 0) return { choice: t, custom: true, choices: [t] };
       const picked = idxs.map((i) => options[i - 1]!);

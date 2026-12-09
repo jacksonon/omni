@@ -25,8 +25,10 @@ import { crashLogPath, logCrash, logLifecycle } from './tui/crashlog.js';
 import { runTuiInteractive } from './tui/interactive.js';
 import { startTui, type TuiSession } from './tui/render.js';
 import { TuiOutput } from './tui/output.js';
+import { tf } from './tui/i18n.js';
 import { createTuiState } from './tui/state.js';
 import { syncRemoteTuiState } from './tui/remote-state.js';
+import { closeMcpClients } from './tools/mcp.js';
 import { dim, isBun, isTTY, red } from './ui.js';
 import { VERSION } from './version.js';
 import { prepareServerTerminal, remoteAttachments } from './server/terminal.js';
@@ -44,7 +46,7 @@ process.on('uncaughtException', (err) => {
     console.error(red('\n⚠️ 发生崩溃，详情已写入 ') + crashLogPath());
     process.exit(1);
   });
-  setTimeout(() => process.exit(1), 500);
+  setTimeout(() => process.exit(1), 500).unref?.();
 });
 process.on('unhandledRejection', (reason) => {
   logCrash('unhandledRejection', reason);
@@ -143,6 +145,14 @@ async function run(): Promise<void> {
 
   try {
     if (singleTask) {
+      const abortCtrl = new AbortController();
+      runOpts.abortSignal = abortCtrl.signal;
+      const unsubExit = session.onExit?.(() => {
+        state.approvalResolve?.(false);
+        state.askResolve?.(null);
+        abortCtrl.abort();
+        output.cancelVisuals();
+      });
       output.onUserMessage(singleTask);
       messages.push({ role: 'user', content: singleTask });
       if (!connected) await prepareContext(client, cfg.model, messages, runOpts.context ?? {}, runOpts.events);
@@ -153,6 +163,7 @@ async function run(): Promise<void> {
           state.restoreHint = `omni -s ${connected.remote.id}`;
         } else await runAgent(client, cfg.model, messages, runOpts, output);
       } finally {
+        unsubExit?.();
         output.stopLoading(); // 会话结束：loading 消失
       }
       output.onTurnEnd();
@@ -160,6 +171,8 @@ async function run(): Promise<void> {
       await runTuiInteractive(client, cfg.model, messages, runOpts, output, session, state);
     }
   } finally {
+    activeSession = null;
+    closeMcpClients();
     await connected?.remote.close();
     // 先刷掉 30ms 节流窗口内未渲染的最后一帧（如“任务完成”），再退出全屏恢复终端
     try {
@@ -171,7 +184,7 @@ async function run(): Promise<void> {
     // 退出后（终端已恢复，见 stop() 内 destroy）打印会话恢复提示：
     // /exit 与 Ctrl+C（render.ts onCtrlC）退出时都给用户 omni -s <id> 恢复命令
     if (state.restoreHint) {
-      process.stdout.write(`\n${dim(`恢复此会话：${state.restoreHint}`)}\n`);
+      process.stdout.write(`\n${dim(tf(state.language, 'meta.resumeHint', { hint: state.restoreHint }))}\n`);
     }
   }
 }

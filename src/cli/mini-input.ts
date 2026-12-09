@@ -54,8 +54,14 @@ export function isMiniSteerKey(key?: MiniInputKey): boolean {
   return (key?.name === 'return' || key?.name === 'enter') && !!(key.ctrl || key.super);
 }
 
-/** 先于所有快捷键监听器规范化，保证 CSI-u 下 Ctrl+C/Ctrl+T 等仍然工作，并吞掉迟到的 OSC 11 应答。 */
+const NORMALIZER_INSTALLED = Symbol.for('omni.miniKeyNormalizerInstalled');
+
+/** 先于所有快捷键监听器规范化，保证 CSI-u 下 Ctrl+C/Ctrl+T 等仍然工作，并吞掉迟到的 OSC 11 应答。
+ * 幂等：mini 入口与 runInteractive（console 共用）都可能安装，同一 input 只装一次，先装者负责卸载。 */
 export function installMiniKeyNormalizer(input: NodeJS.EventEmitter): () => void {
+  const marked = input as unknown as Record<symbol, unknown>;
+  if (marked[NORMALIZER_INSTALLED]) return () => {};
+  marked[NORMALIZER_INSTALLED] = true;
   let pending = '';
   let pendingAt = 0;
   let osc11 = '';
@@ -99,7 +105,11 @@ export function installMiniKeyNormalizer(input: NodeJS.EventEmitter): () => void
     if (pending && now - pendingAt < 200) sequence = pending + sequence;
     pending = '';
     const decoded = miniExtendedKey(sequence);
-    if (!decoded && /^\x1b\[(?:27;\d+;\d*|\d+(?::\d+){0,2};\d+:[123]?)$/.test(sequence)) {
+    // 未完成的分片继续缓冲：Node 把 Kitty 序列按 `:`/数字逐个事件拆开发出
+    // （如 `\x1b[97:` + `6` + `5` + `;` + `2` + `u`），modifyOtherKeys 亦然
+    // （`\x1b[27;5;` + `9` + `7` + `~`）。只认带 `;` 的前缀会漏掉码点冒号开头
+    // 的分片，让后半段按键原样泄进输入框——故匹配「CSI-u / modifyOtherKeys 的任意未完成前缀」。
+    if (!decoded && /^\x1b\[\d+(?::\d*){0,2}(?:;\d*(?::\d*)?){0,2}$/.test(sequence)) {
       pending = sequence;
       pendingAt = now;
       swallow(key);
@@ -111,7 +121,10 @@ export function installMiniKeyNormalizer(input: NodeJS.EventEmitter): () => void
   };
   Object.assign(normalize, { miniKeyNormalizer: true });
   input.prependListener('keypress', normalize);
-  return () => input.off('keypress', normalize);
+  return () => {
+    delete marked[NORMALIZER_INSTALLED];
+    input.off('keypress', normalize);
+  };
 }
 
 /** steer 按提交顺序消费，普通 queue 只在当前回合结束后消费。 */

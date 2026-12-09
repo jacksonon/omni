@@ -774,7 +774,9 @@ export function toolCardLines(card: ToolCardView, contentWidth: number): ToolCar
 /** 按显示宽度截断（省略号结尾；**未超宽时原样返回不加省略号**——旧实现无条件拼 `…`，
  *  新调用点 cardContentLine 无条件调用时短文本也被追加省略号（用户实测面板行全带 `…`）） */
 export function truncateToWidth(text: string, width: number): string {
-  if (width < 2) return text.slice(0, Math.max(1, width));
+  if (width <= 0) return '';
+  if (visualWidth(text) <= width) return text;
+  if (width === 1) return '…';
   let cols = 0;
   let i = 0;
   for (; i < text.length; i++) {

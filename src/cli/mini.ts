@@ -38,9 +38,10 @@ function installExternalEditor(getOut: () => unknown): () => void {
     if (!key?.ctrl || key.name !== 'g') return;
     const out = getOut();
     if (!(out instanceof MiniOutput)) return;
+    Object.assign(key, { miniHandled: true, miniBuffered: true });
     const st = out.openExternalEditor();
     if (st === 'no-editor') {
-      process.stdout.write(`\n${dim('未配置外部编辑器：export VISUAL 或 EDITOR（如: export EDITOR="code --wait"），再按 Ctrl+G 组稿')}\n`);
+      out.print(dim('未配置外部编辑器：export VISUAL 或 EDITOR（如: export EDITOR="code --wait"），再按 Ctrl+G 组稿'));
       out.repaintInput();
     }
   };
@@ -162,6 +163,7 @@ export async function runMiniOneShot(
   out: Output,
   prompt: string
 ): Promise<void> {
+  await detectMiniTheme();
   out.onUserMessage(prompt);
   await runAgent(client, model, messages, runOpts, out);
   out.onTurnEnd();

@@ -497,7 +497,9 @@ export function installMiniComposer(input: object, getStatus: () => MiniComposer
       text = '\r';
     }
     const menu = currentMenu();
-    if (menu && !key?.super && !key?.meta) {
+    // Node 对孤 ESC 延迟约 500ms 后发出 name=escape 且 meta=true（当作 Alt 前缀），
+    // 若被 !meta 守卫挡住，Esc 关不掉面板、只会原样重绘——escape 单独放行。
+    if (menu && !key?.super && (!key?.meta || key?.name === 'escape')) {
       const isUp = (!key?.ctrl && key?.name === 'up') || (key?.ctrl && key.name === 'p');
       const isDown = (!key?.ctrl && key?.name === 'down') || (key?.ctrl && key.name === 'n');
       if (isUp || isDown) {

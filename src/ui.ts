@@ -1,4 +1,5 @@
 import { execFileSync } from 'node:child_process';
+import { truncateToWidth } from './output/format.js';
 
 /**
  * 终端 UI 工具：ANSI 颜色、TTY 检测、spinner、运行时检测。
@@ -25,7 +26,7 @@ export const isTTY: boolean = process.stdout.isTTY === true;
  */
 export function useColorFor(env: { FORCE_COLOR?: string; NO_COLOR?: string }, stdoutIsTTY: boolean): boolean {
   if (env.FORCE_COLOR === '1') return true; // 强制开启（优先级最高）
-  if (env.NO_COLOR === '1') return false; // 强制关闭
+  if (Boolean(env.NO_COLOR)) return false; // 强制关闭（no-color.org：任意非空值均禁用颜色）
   return stdoutIsTTY;
 }
 
@@ -129,7 +130,7 @@ export interface Spinner {
 
 /** 简单 spinner：仅 TTY 下显示，写入 stderr（不污染 stdout 的输出流） */
 export function createSpinner(text: string): Spinner {
-  if (!isTTY) {
+  if (!isTTY || !process.stderr.isTTY) {
     return {
       stop: () => {},
       setText: () => {},
@@ -138,7 +139,10 @@ export function createSpinner(text: string): Spinner {
   const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
   let i = 0;
   let stopped = false;
-  const render = () => process.stderr.write(`\r${cyan(frames[i++ % frames.length])} ${dim(text)}\x1b[K`);
+  const render = () => {
+    const maxW = Math.max(10, (process.stderr.columns || 80) - 4);
+    process.stderr.write(`\r${cyan(frames[i++ % frames.length])} ${dim(truncateToWidth(text, maxW))}\x1b[K`);
+  };
   render();
   const id = setInterval(render, 80);
   return {

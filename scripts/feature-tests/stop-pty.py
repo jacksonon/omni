@@ -14,6 +14,7 @@ import os
 import pty
 import select
 import sys
+import threading
 import time
 import json
 
@@ -35,13 +36,17 @@ def main() -> int:
         os.chdir(ROOT)
         os.execvpe('npx', ['npx', 'tsx', 'src/index.ts', 'mini'], env)
 
-    out = b''
+    out = bytearray()
+    lock = threading.Lock()
+    stopped = threading.Event()
 
     def drain(timeout: float) -> None:
-        nonlocal out
         t0 = time.time()
         while time.time() - t0 < timeout:
-            r, _, _ = select.select([fd], [], [], 0.2)
+            try:
+                r, _, _ = select.select([fd], [], [], 0.2)
+            except (OSError, ValueError):
+                break
             if not r:
                 continue
             try:
@@ -50,15 +55,28 @@ def main() -> int:
                 break
             if not chunk:
                 break
-            out += chunk
+            with lock:
+                out.extend(chunk)
+
+    def reader() -> None:
+        # 后台持续读：长时间 sleep 不读 PTY 会让被测进程的 TTY 写阻塞在
+        # 输出队列上（macOS 队列远小于 64KB），事件循环停摆、后续输入全被
+        # 压在 stdin 缓冲里——时序断言会假失败。真实终端恒读，本线程对齐之。
+        while not stopped.is_set():
+            drain(0.2)
+
+    threading.Thread(target=reader, daemon=True).start()
 
     def wait_for(marker: bytes, timeout: float) -> bool:
         t0 = time.time()
         while time.time() - t0 < timeout:
-            drain(0.2)
-            if marker in out:
+            with lock:
+                has = marker in out
+            if has:
                 return True
-        return marker in out
+            time.sleep(0.05)
+        with lock:
+            return marker in out
 
     def send(text: str) -> None:
         os.write(fd, text.encode() + b'\n')
@@ -84,6 +102,8 @@ def main() -> int:
     time.sleep(1.0)
     send('/exit')
     drain(3)
+    stopped.set()
+    time.sleep(0.3)
     try:
         os.close(fd)
     except OSError:

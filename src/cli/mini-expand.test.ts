@@ -56,3 +56,39 @@ test('openMiniExpansion：带 \\x1b[K 结尾的灰底页脚行不再追加 \\x1b
   assert.ok(!all.includes('› draft\x1b[K\x1b[0m\x1b[K'), '禁止在 \\x1b[K 后再次用默认背景 \\x1b[K 覆盖');
   assert.ok(all.includes('plain row\x1b[0m\x1b[K'), '未自清行的普通文本仍补 \\x1b[0m\\x1b[K');
 });
+
+test('openMiniExpansion：Ctrl+C 与 q 直接收起视图且不转发给原监听器；miniExpandedRows 跨换行保留 dim 样式', () => {
+  const rows = miniExpandedRows('\x1b[2mline1\nline2\x1b[0m', 40, '  └ ', '    ');
+  assert.equal(rows.length, 2);
+  assert.ok(rows[0]!.includes('\x1b[2mline1'), '首行带 dim');
+  assert.ok(rows[1]!.includes('\x1b[2mline2'), '续行延续跨换行 dim 样式');
+
+  const origWrite = process.stdout.write;
+  (process.stdout as { write: unknown }).write = (() => true) as typeof process.stdout.write;
+  let forwarded = 0;
+  const savedListener = () => {
+    forwarded += 1;
+  };
+  process.stdin.on('keypress', savedListener);
+  try {
+    for (const key of [
+      { name: 'c', ctrl: true },
+      { name: 'q', ctrl: false },
+    ]) {
+      let closed = false;
+      openMiniExpansion({
+        rows: () => ['row-1'],
+        footer: () => ['footer'],
+        onClose: () => {
+          closed = true;
+        },
+      });
+      process.stdin.emit('keypress', key.name, key);
+      assert.equal(closed, true, `${key.name} 应收起展开视图`);
+      assert.equal(forwarded, 0, `${key.name} 不应转发给原 keypress 监听器`);
+    }
+  } finally {
+    process.stdin.off('keypress', savedListener);
+    process.stdout.write = origWrite;
+  }
+});

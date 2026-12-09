@@ -39,6 +39,7 @@ function findProviderForModel(endpoints: ModelEndpoint[], model: string): string
   return endpoints.find((endpoint) => endpoint.name === model)?.provider;
 }
 import { insertMention } from './mention.js';
+import { charIndexToDisplayOffset, displayOffsetToCharIndex } from './layout.js';
 import { applyVimNormal, type VimRuntime } from './vim.js';
 import { enqueuePending, handlePendingKey, selectLastPending } from './pending.js';
 import { t, tf } from './i18n.js';
@@ -90,15 +91,27 @@ async function runCommand(ctx: TuiCommandContext, command: string): Promise<'exi
  * 直接执行，运行中打断当前回合并插到待发送列表最前优先执行）。submit 回调消费后
  * 重置为 queue。注意 macOS 上 Cmd 常被终端应用拦截，能到达终端的就是可用的修饰键。
  */
-function waitForSubmit(input: TextareaRenderable, state: TuiState): Promise<{ text: string; mode: 'queue' | 'steer' }> {
+function waitForSubmit(
+  input: TextareaRenderable,
+  state: TuiState,
+  onWaitCancel?: (cancel: (() => void) | null) => void,
+): Promise<{ text: string; mode: 'queue' | 'steer' }> {
   return new Promise((resolve) => {
-    const handler = () => {
+    const finish = (text: string, mode: 'queue' | 'steer') => {
       input.onSubmit = undefined; // 一次性：本次提交消费后移除，避免重复触发
+      onWaitCancel?.(null);
+      resolve({ text, mode });
+    };
+    const handler = () => {
       const mode = state.submitMode;
       state.submitMode = 'queue'; // 消费后重置（联想 Enter 等路径不经过这里，但每次 Enter 都会重写）
-      resolve({ text: input.plainText, mode });
+      finish(input.plainText, mode);
     };
     input.onSubmit = handler;
+    onWaitCancel?.(() => {
+      state.submitMode = 'queue';
+      finish('/exit', 'queue');
+    });
   });
 }
 
@@ -191,29 +204,15 @@ export async function runTuiInteractive(
     await runOpts.events?.flush().catch(() => {});
   };
 
-  // 恢复会话：替换 messages + 会话文件 + 重置落盘计数 + 把历史回放进对话流
-  // （/resume、/session <id>、/session 面板共用同一逻辑）；轨迹记录器同步重开
-  // 到新会话文件（读回其历史事件续 seq/turn，中断轨迹无缝衔接）
-  const restoreSession = async (file: string, msgs: ChatCompletionMessageParam[]): Promise<void> => {
-    const prevPath = runOpts.sessionPath;
-    messages.length = 0;
-    messages.push(...msgs);
-    runOpts.sessionPath = file;
-    savedCount = persistableMessages(messages).length; // 已落盘历史不重复追加
-    // 会话级累计按历史重建：先清零再回放（usage/durMs/genMs/firstTokenMs 经 onUsage/onLlmLap 累加，
-    // 每轮 turn-footer 含首 token 均值）；不清零会把新旧两份叠加。
-    // 旧历史无 firstTokenMs → 该轮不显示首 token 段。
+  // 按消息历史重建对话流视图与会话级累计（restoreSession 与 /rewind chat|both 共用）
+  const rebuildChatFromMessages = (msgs: ChatCompletionMessageParam[]): void => {
     state.stats = { turns: 0, steps: 0, llmMs: 0, toolsMs: 0, firstTokenSum: 0, firstTokenCount: 0, genMs: 0, cached: 0 };
     state.tokens = { prompt: 0, completion: 0, total: 0 };
     state.lastPromptTokens = 0;
     state.liveTokens = 0;
     state.liveGenMs = 0;
-    // 快照旧记录器（恢复失败时保留原内存事件，不打断会话恢复流程）
-    const oldEvents = runOpts.events;
-    runOpts.events = await EventRecorder.open(file).catch(() => oldEvents);
     state.scrollTop = null;
-    // 被替换的是本次交互刚创建的空占位会话（0 条消息）→ 删除，避免残留孤儿会话
-    if (prevPath && prevPath !== file) void removeEmptySession(prevPath);
+    out.clearScrollback();
     let hasUser = false;
     for (const m of msgs) {
       if (m.role === 'user' && typeof m.content === 'string' && m.content) {
@@ -251,8 +250,31 @@ export async function runTuiInteractive(
     if (hasUser) out.onTurnEnd();
   };
 
+  // 恢复会话：替换 messages + 会话文件 + 重置落盘计数 + 清空并把历史回放进对话流
+  // （/resume、/session <id>、/session 面板共用同一逻辑）；轨迹记录器同步重开
+  // 到新会话文件（读回其历史事件续 seq/turn，中断轨迹无缝衔接）
+  const restoreSession = async (file: string, msgs: ChatCompletionMessageParam[]): Promise<void> => {
+    const prevPath = runOpts.sessionPath;
+    messages.length = 0;
+    messages.push(...msgs);
+    runOpts.sessionPath = file;
+    savedCount = persistableMessages(messages).length; // 已落盘历史不重复追加
+    state.todoList = [];
+    if (runOpts.todoList) runOpts.todoList.length = 0;
+    state.pending = [];
+    state.pendingSelected = -1;
+    state.sessionTitle = null;
+    state.restoreHint = file ? `omni -s ${sessionIdFromPath(file)}` : null;
+    // 快照旧记录器（恢复失败时保留原内存事件，不打断会话恢复流程）
+    const oldEvents = runOpts.events;
+    runOpts.events = await EventRecorder.open(file).catch(() => oldEvents);
+    // 被替换的是本次交互刚创建的空占位会话（0 条消息）→ 删除，避免残留孤儿会话
+    if (prevPath && prevPath !== file) void removeEmptySession(prevPath);
+    rebuildChatFromMessages(msgs);
+  };
+
   /**
-   * 菜单确认意图即时消费（/session /rewind /mcp /skill /context 面板 Enter/数字/点击确认后）：
+   * 菜单确认意图即时消费（/session /rewind /mcp /skill /context /settings 面板 Enter/数字/点击确认后）：
    * confirmMenu 是纯 state 操作，只记录意图——以前只在每轮循环开头消费，
    * 确认后必须再提交一次任意输入才生效（用户反馈「首次 /session 选择不加载，
    * 第二次才加载」）。现在确认后立即排空：keypress/mouse 确认路径直接调，
@@ -260,6 +282,70 @@ export async function runTuiInteractive(
    * 幂等：消费先同步清空意图字段，重复调用 no-op。
    */
   const drainMenuIntents = async (): Promise<void> => {
+    // /settings 语言保存意图：界面已即时生效（state.language 更新），这里持久化到配置并同步远程
+    if (state.languageSave) {
+      const lang = state.languageSave;
+      state.languageSave = null;
+      const cfg = runOpts.cfg;
+      if (cfg) {
+        const res = persistLanguageToConfig(lang, cfg);
+        if (!res.ok) {
+          pushCmdLine(state, { kind: 'warn', text: res.message }, '/settings language');
+        }
+      }
+      if (runOpts.remote) {
+        runOpts.remote.status.language = lang;
+        await runOpts.remote.client.request('/api/settings', { language: lang }).catch(() => {});
+      }
+      await session.paint();
+    }
+    // /model 默认模型保存意图：持久化顶层 model 字段
+    if (state.modelSave) {
+      const m = state.modelSave;
+      state.modelSave = null;
+      const cfg = runOpts.cfg;
+      if (cfg) {
+        const res = persistModelDefaultToConfig(m, cfg);
+        if (!res.ok) {
+          pushCmdLine(state, { kind: 'warn', text: res.message }, '/model');
+        }
+        await session.paint();
+      }
+    }
+    // /variants 思考级别与命名 variant 保存意图：即时同步 runOpts 并持久化
+    if (state.variantsSave) {
+      const raw = state.variantsSave;
+      state.variantsSave = null;
+      const cfg = runOpts.cfg;
+      const targetModel = state.model || model;
+      if (raw.startsWith('variant:')) {
+        const id = raw.slice('variant:'.length);
+        runOpts.activeVariant = id;
+        state.activeVariant = id;
+        if (cfg) {
+          const res = persistVariantToConfig(id, cfg, targetModel);
+          if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/variants');
+          await session.paint();
+        }
+      } else {
+        const v = raw;
+        runOpts.activeVariant = undefined; // 普通级别：清除命名叠加
+        state.activeVariant = null;
+        if (cfg) {
+          const res = persistReasoningEffortToConfig(v, cfg, targetModel);
+          if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/variants');
+          await session.paint();
+        }
+      }
+    }
+    // /settings 菜单确认「环境诊断」的意图：即时执行并输出诊断报告到命令面板
+    if (state.doctorPending) {
+      state.doctorPending = false;
+      if (shortcutCtx) {
+        await runCommand(shortcutCtx, '/settings doctor');
+        await session.paint();
+      }
+    }
     // /session 面板确认：恢复所选会话（异步加载；处理完清空意图）
     if (state.sessionPick) {
       const pick = state.sessionPick;
@@ -302,7 +388,6 @@ export async function runTuiInteractive(
         pushCmdLine(state, { kind: 'warn', text: `检查点 #${n} 无对话快照（旧版打点），仅支持仅代码模式` }, '/rewind');
       } else {
         const diff = await checkpointDiffStats(target).catch(() => ({ add: 0, rem: 0, files: [] as string[] }));
-        const { persistableMessages } = await import('../agent/session.js');
         for (const l of buildRewindPreview(target, diff, persistableMessages(messages).length, mode)) {
           pushCmdLine(state, { kind: 'meta', text: l }, '/rewind');
         }
@@ -312,6 +397,8 @@ export async function runTuiInteractive(
           for (const r of fileResults) pushCmdLine(state, { kind: 'meta', text: `· ${r}` }, '/rewind');
         }
         if (mode === 'chat' || mode === 'both') {
+          savedCount = persistableMessages(messages).length;
+          rebuildChatFromMessages(messages);
           pushCmdLine(state, { kind: 'meta', text: `对话已截断到检查点 #${n}（丢弃 ${dropped} 条）` }, '/rewind');
         }
         messages.push({ role: 'system', content: `[已执行 /rewind] 已回滚到检查点 #${n}（${rewindModeLabel(mode)}；用户消息「${target.userMessage.slice(0, 80)}」提交时的状态）。请勿再基于回滚前的文件内容操作。` });
@@ -423,25 +510,27 @@ export async function runTuiInteractive(
       void session.paint().catch(() => {});
     }
   }, 30);
+  bannerAnimTimer.unref?.();
+  // 全局监听先于输入框执行：输入框的 buffer 此时还未更新（按键刚按下）。
+  // 联想列表需要按「更新后的文本」过滤，所以这里额外延迟一帧重绘（setTimeout 0），
+  // 让输入框先插入字符、repaintTree 再读到最新文本。合并 pending：连发按键只挂一个定时器。
+  const paintNow = (): void => void session.paint().catch(() => {});
+  let deferredPending = false;
+  const paintDeferred = (): void => {
+    if (deferredPending) return;
+    deferredPending = true;
+    const timer = setTimeout(() => {
+      deferredPending = false;
+      void session.paint().catch(() => {});
+    }, 0);
+    timer.unref?.();
+  };
   const unsubKey = session.onKeyPress((key) => {
     if (key.defaultPrevented) {
       state.approvalKeyJustConsumed = false;
       state.askKeyJustConsumed = false;
       return;
     }
-    // 全局监听先于输入框执行：输入框的 buffer 此时还未更新（按键刚按下）。
-    // 联想列表需要按「更新后的文本」过滤，所以这里额外延迟一帧重绘（setTimeout 0），
-    // 让输入框先插入字符、repaintTree 再读到最新文本。合并 pending：连发按键只挂一个定时器。
-    const paintNow = (): void => void session.paint().catch(() => {});
-    let deferredPending = false;
-    const paintDeferred = (): void => {
-      if (deferredPending) return;
-      deferredPending = true;
-      setTimeout(() => {
-        deferredPending = false;
-        void session.paint().catch(() => {});
-      }, 0);
-    };
     // Ctrl+X 前缀快捷键（opencode 风格，见 shortcuts.ts）：前缀激活时下一个按键
     // 触发绑定动作（t 主题 / p 权限 / m 模型 / v 级别 / s 设置 / l 计划 / h 思考 /
     // u 撤销 / r 重做 / c 清空 / ? 帮助）——执行与手输斜杠命令等价的 runCommand；
@@ -479,7 +568,7 @@ export async function runTuiInteractive(
     }
     // Ctrl+X 进入前缀（无模态浮层时；ask 提问面板由 onAskKey 先消费按键，避免冲突）：
     // 状态栏显示绑定键提示，再按一次绑定键触发 / 再按 Esc/其它键取消。
-    if (key.ctrl && key.name === 'x' && !state.menu && !state.ask) {
+    if (key.ctrl && key.name === 'x' && !state.menu && !state.ask && !state.cmdPanel) {
       state.shortcutPrefix = true;
       state.status = t(state.language, 'shortcut.hint');
       key.preventDefault();
@@ -496,24 +585,33 @@ export async function runTuiInteractive(
       if (!state.menu && state.cmdPanel && state.cmdPanel.lines.length > 0) {
         scheduleCmdPanelAutoClose(state, session);
       }
-      // 面板确认意图即时消费（确认关菜单的同时加载/回滚/重建，不等下一次提交；
+      // 面板确认意图即时消费（确认关菜单的同时加载/回滚/重建/持久化，不等下一次提交；
       // run 在飞时跳过，意图留到本轮结束——drainMenuIntents 幂等，循环开头会兜底）
-      if (!state.menu && !state.loading &&
-        (state.sessionPick || state.rewindPick != null || state.mcpPick || state.skillPick || state.tasksPick || state.contextLimitSave != null)) {
+      if (
+        !state.menu &&
+        !state.loading &&
+        (state.sessionPick ||
+          state.rewindPick != null ||
+          state.mcpPick ||
+          state.skillPick ||
+          state.tasksPick ||
+          state.contextLimitSave != null ||
+          state.doctorPending ||
+          state.languageSave != null ||
+          state.modelSave != null ||
+          state.variantsSave != null)
+      ) {
         void drainMenuIntents().then(() => session.paint().catch(() => {}));
       }
       paintNow();
       return;
     }
-    // 命令输出面板（所有 / 命令的独立窗口）：Esc 关闭、↑/↓/PgUp/PgDn 滚动；
-    // **任意其它按键（含 Enter）关闭面板并放行给输入框**——继续输入/继续发送即收起，
-    // 无需专门按 Esc；Enter 放行后空输入提交 → 循环继续（/session 选完等场景少按一次）。
+    // 命令输出面板（所有 / 命令的独立窗口）：Esc/Enter 关闭（消费按键不误提输入框草稿）、
+    // ↑/↓/PgUp/PgDn 滚动；其余按键关闭面板并放行给输入框（如 / 或 @ 立即触发联想/提及）。
     if (state.cmdPanel) {
-      if (key.name === 'escape' || key.name === 'esc') {
+      if (key.name === 'escape' || key.name === 'esc' || key.name === 'return' || key.name === 'kpenter' || key.name === 'linefeed') {
         state.cmdPanel = null;
         key.preventDefault();
-      } else if (key.name === 'return' || key.name === 'kpenter' || key.name === 'linefeed') {
-        state.cmdPanel = null; // 不 preventDefault：Enter 继续走输入框提交（空输入 → 循环继续）
       } else if (key.name === 'up') {
         state.cmdPanel.scroll -= 1;
         key.preventDefault();
@@ -528,6 +626,7 @@ export async function runTuiInteractive(
         key.preventDefault();
       } else {
         state.cmdPanel = null; // 其它按键：关闭面板并放行（继续输入即收起，按键进入输入框）
+        paintDeferred(); // 放行按键（如 / 或 @）在输入框生效后再刷一帧以弹出联想/提及
       }
       // 滚动位置由 cmdPanelRows 在渲染时 clamp 到合法区间（回写 panel.scroll）
       paintNow();
@@ -654,10 +753,12 @@ export async function runTuiInteractive(
     if (state.vimMode && !state.menu && !state.cmdPanel && !state.ask && !state.mention && !state.cmdSuggest) {
       const escKey = key.name === 'escape' || key.name === 'esc';
       if (escKey && !state.vimInsert) {
-        state.vimPending = '';
-        key.preventDefault();
-        paintNow();
-        return;
+        if (state.vimPending !== '' || !state.running) {
+          state.vimPending = '';
+          key.preventDefault();
+          paintNow();
+          return;
+        }
       }
       if (escKey && state.vimInsert && !state.running) {
         state.vimInsert = false;
@@ -669,22 +770,37 @@ export async function runTuiInteractive(
         const rawName = key.name ?? '';
         const kn = rawName.length === 1 && key.shift ? rawName.toUpperCase() : rawName;
         const rt: VimRuntime = { pending: state.vimPending, register: state.vimRegister };
-        const edit = applyVimNormal(input.plainText, input.cursorOffset, kn, rt);
+        const text = input.plainText;
+        const rawCursor = typeof input.cursorOffset === 'number' ? input.cursorOffset : 0;
+        const charCursor = displayOffsetToCharIndex(text, rawCursor);
+        const edit = applyVimNormal(text, charCursor, kn, rt);
         if (edit) {
           key.preventDefault();
           state.vimPending = edit.pending;
           state.vimRegister = edit.register;
-          if (edit.text !== input.plainText) input.replaceText(edit.text);
+          if (edit.text !== text) input.replaceText(edit.text);
+          const displayCursor = charIndexToDisplayOffset(edit.text, edit.cursor);
           try {
-            input.cursorOffset = edit.cursor;
+            input.cursorOffset = displayCursor;
           } catch {
-            input.cursorOffset = Math.max(0, Math.min(edit.cursor, input.plainText.length));
+            input.cursorOffset = Math.max(0, Math.min(displayCursor, charIndexToDisplayOffset(edit.text, edit.text.length)));
           }
           if (edit.insert) {
             state.vimInsert = true;
             state.vimPending = '';
           }
           paintDeferred();
+          return;
+        }
+        const seq = key.sequence ?? '';
+        if (
+          rawName.length === 1 ||
+          rawName === 'space' ||
+          (seq.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(seq))
+        ) {
+          state.vimPending = '';
+          key.preventDefault();
+          paintNow();
           return;
         }
       }
@@ -712,6 +828,23 @@ export async function runTuiInteractive(
     // 再延迟一帧刷新联想列表（输入框 buffer 在按键后才更新，见上）
     paintNow();
     paintDeferred();
+  });
+
+  let cancelWaitSubmit: (() => void) | null = null;
+  // 运行中输入 /exit 或空输入 Ctrl+C：标记后当前回合结束或空闲立即统一清理退出
+  let exitRequested = false;
+  const unsubExit = session.onExit?.(() => {
+    exitRequested = true;
+    interruptText = null;
+    state.pending.length = 0;
+    state.pendingSelected = -1;
+    state.approvalResolve?.(false);
+    state.askResolve?.(null);
+    state.menu?.resolve?.(null);
+    state.menu = null;
+    state.cancelRun?.();
+    out.cancelVisuals();
+    cancelWaitSubmit?.();
   });
 
   try {
@@ -790,10 +923,9 @@ export async function runTuiInteractive(
     // syncModel——键盘 Enter/数字与鼠标点选两条确认路径共用（见 state.applyModelSwitch）
     state.applyModelSwitch = syncModel;
     let turn = 0; // 真实对话轮次（斜杠命令/空输入不计）
-    // 运行中输入 /exit：runCommand 返回 'exit' 后标记，当前回合结束即统一清理退出
-    let exitRequested = false;
-    // 会话结束清理（/exit 与运行中 /exit 共用）：autoMemory 偏好提取 + 会话 finalize + 空占位删除
+    // 会话结束清理（/exit、运行中 /exit 与空输入 Ctrl+C 共用）：先排空残留意图 + autoMemory 偏好提取 + 会话 finalize + 空占位删除
     const exitSession = async (): Promise<void> => {
+      await drainMenuIntents().catch(() => {});
       if (runOpts.context?.autoMemory !== false && messages.some((m) => m.role === 'user')) {
         await maybeWriteGlobalMemory(currentClient, currentModel, messages, {
           cwd: process.cwd(), sessionPath: runOpts.sessionPath,
@@ -810,72 +942,13 @@ export async function runTuiInteractive(
       }
     };
     for (;;) {
-      // /settings 语言保存意图：界面已即时生效（state.language 更新，全部界面 chrome
-      // 按新语言重绘）——这里把配置**持久化**到配置文件（下次会话同样生效）；
-      // 成功静默，失败才弹警告面板
-      if (state.languageSave) {
-        const lang = state.languageSave;
-        state.languageSave = null;
-        const cfg = runOpts.cfg;
-        if (cfg) {
-          const res = persistLanguageToConfig(lang, cfg);
-          if (!res.ok) {
-            pushCmdLine(state, { kind: 'warn', text: res.message }, '/settings language');
-          }
-        }
-        if (runOpts.remote) {
-          runOpts.remote.status.language = lang;
-          await runOpts.remote.client.request('/api/settings', { language: lang }).catch(() => {});
-        }
-        await session.paint();
-      }
-      // /model 默认模型保存意图：切换已即时生效（interactive syncModel 重建 client +
-      // 更新 modelRuntime）——这里把配置**持久化**（顶层 model 字段，下次启动默认使用）；
-      // 成功静默，失败才弹警告面板
-      if (state.modelSave) {
-        const m = state.modelSave;
-        state.modelSave = null;
-        const cfg = runOpts.cfg;
-        if (cfg) {
-          const res = persistModelDefaultToConfig(m, cfg);
-          if (!res.ok) {
-            pushCmdLine(state, { kind: 'warn', text: res.message }, '/model');
-          }
-          await session.paint();
-        }
-      }
-      // /variants 思考级别保存意图：切换已即时生效（interactive 每轮同步进
-      // runOpts.reasoningEffort）——这里把配置**持久化**。per-model：当前模型在配置
-      // 文件 models 表有专属条目时写 models.<模型>.reasoningEffort（仅该模型生效），
-      // 否则写顶层全局默认（persistReasoningEffortToConfig 内部按 modelName 分流）；
-      // 成功静默，失败才弹警告面板
-      if (state.variantsSave) {
-        const raw = state.variantsSave;
-        state.variantsSave = null;
-        const cfg = runOpts.cfg;
-        // 命名 variant（1.0 P0-3）：值形如 `variant:<id>`——写 models."<模型>".variant
-        if (raw.startsWith('variant:')) {
-          const id = raw.slice('variant:'.length);
-          runOpts.activeVariant = id;
-          if (cfg) {
-            const res = persistVariantToConfig(id, cfg, currentModel);
-            if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/variants');
-            await session.paint();
-          }
-        } else {
-          const v = raw;
-          runOpts.activeVariant = undefined; // 普通级别：清除命名叠加
-          state.activeVariant = null;
-          if (cfg) {
-            const res = persistReasoningEffortToConfig(v, cfg, currentModel);
-            if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/variants');
-            await session.paint();
-          }
-        }
-      }
-      // 面板确认意图排空（/session /rewind /mcp /skill /context：drainMenuIntents；
+      // 面板确认意图排空（/session /rewind /mcp /skill /context /settings：drainMenuIntents；
       // 确认路径已即时消费，这里是 run 在飞时跳过的兜底 + 其它意图的安全网）
       await drainMenuIntents();
+      if (exitRequested) {
+        await exitSession();
+        break;
+      }
       // 菜单打开时跳过“等待输入”状态刷新（会清掉面板提示）；面板由 keypress handler 驱动
       // 待发送积压优先：回合结束后自动消费——steer（打断）消息插入时在最前、queue 追加在末尾，
       // shift() 天然按 打断优先 → 排队顺序 发送；用户可在此之前用 ↑ 选中管理（排序/删除/编辑）
@@ -896,7 +969,13 @@ export async function runTuiInteractive(
           out.onWaitForInput();
           await session.paint();
         }
-        const r = await waitForSubmit(input, state);
+        const r = await waitForSubmit(input, state, (fn) => {
+          cancelWaitSubmit = fn;
+        });
+        if (exitRequested) {
+          await exitSession();
+          break;
+        }
         text = r.text;
         submitMode = r.mode;
         // 提交后回到最新：新消息和后续回答应立即可见
@@ -1041,8 +1120,12 @@ export async function runTuiInteractive(
         },
         // /resume /session <id>：恢复会话（共用 restoreSession：替换 messages +
         // 会话文件 + 重置落盘计数 + 把历史回放进对话流；事件记录器同步重开）
-        onResume: (file: string, msgs: ChatCompletionMessageParam[]) => {
-          void restoreSession(file, msgs);
+        onResume: async (file: string, msgs: ChatCompletionMessageParam[]) => {
+          await restoreSession(file, msgs);
+        },
+        onRewindChat: () => {
+          savedCount = persistableMessages(messages).length;
+          rebuildChatFromMessages(messages);
         },
         // /new：收尾旧会话 → 建新会话文件并切换 → 清空对话/统计/撤销栈/hook 状态 →
         // 回到 hero 初始态（旧会话文件保留，可 /session 找回；undo 快照随旧会话失效）
@@ -1064,14 +1147,19 @@ export async function runTuiInteractive(
             runOpts.sessionHookNote = undefined; // 新会话：hook note 重新触发，不继承旧的
             runOpts.hooks?.resetSessionStart();
             runOpts.undoStack?.clear(); // 旧会话快照失效，新会话从空栈开始
+            state.sessionTitle = null;
+            turn = 0;
             state.stats = { turns: 0, steps: 0, llmMs: 0, toolsMs: 0, firstTokenSum: 0, firstTokenCount: 0, genMs: 0, cached: 0 };
             state.tokens = { prompt: 0, completion: 0, total: 0 };
             state.lastPromptTokens = 0;
             state.liveTokens = 0;
             state.liveGenMs = 0;
             state.todoList = [];
+            if (runOpts.todoList) runOpts.todoList.length = 0;
             state.delegateRuns = [];
+            state.backgroundRuns.length = 0;
             state.pending = [];
+            state.pendingSelected = -1;
             state.scrollTop = null;
             state.restoreHint = `omni -s ${sessionIdFromPath(file)}`;
             out.clearScrollback();
@@ -1083,12 +1171,8 @@ export async function runTuiInteractive(
       };
       // Ctrl+X 前缀快捷键的 ctx 引用：每轮刷新（当前 client/model 等字段随之更新）
       shortcutCtx = ctx;
-      // /settings 菜单确认「环境诊断」的意图（confirmMenu 纯 state 无法执行——
-      // 记录 doctorPending，这里在命令分发前消费，输出诊断报告到命令面板）
       if (state.doctorPending) {
-        state.doctorPending = false;
-        await runCommand(ctx, '/settings doctor');
-        await session.paint();
+        await drainMenuIntents();
       }
       // 斜杠命令：注册表分发（/theme 打开面板、/exit 返回 'exit' 结束循环…）
       if (cmd.startsWith('/')) {
@@ -1123,8 +1207,9 @@ export async function runTuiInteractive(
       // 每轮同步权限档位：主循环按 runOpts.permission 新建 Safety；共用闸门（子代理）setTier 同步
       runOpts.permission = state.permission;
       runOpts.safetyGate?.setTier(state.permission);
-      // 每轮同步思考级别（/variants 切换即时生效）：loop 请求带 reasoning_effort
+      // 每轮同步思考级别与命名 variant（/variants 切换即时生效）：loop 请求带 reasoning_effort 与 variant 叠加层
       runOpts.reasoningEffort = state.reasoningEffort || undefined;
+      runOpts.activeVariant = state.activeVariant ?? undefined;
       // 每轮同步模型（/model 切换即时生效）：syncModel 里已重建 client 并更新 modelRuntime，
       // runAgent 用 currentClient/currentModel 发起请求。
       // 请求失败（网络/401/端点错误）时 runAgent 已在对话流提示并正常返回；这里再兜底
@@ -1155,6 +1240,9 @@ export async function runTuiInteractive(
       state.stopSubagent = runOpts.stopSubagent;
       out.startLoading(); // 会话进行中：统计行左侧 loading 一直转（Esc 取消/会话结束 stopLoading 消失）
       // 运行中提交处理（Enter / Cmd|Ctrl+Enter 都经此分流）：
+      //   · 斜杠命令（/ 开头）优先于 steer 分流（防止 Ctrl+Enter 把 /plan 当文本发给 LLM）；
+      //     其中会修改会话/历史的命令（/clear /new /session /resume /fork /compact /rewind /undo）
+      //     入待发送列表等待回合结束后串行执行，其余命令（/plan /theme /exit 等）立即分发
       //   · Enter 且文本非空 → queue 入待发送列表（输入框正上方小视图，回合结束后按序发送）
       //   · Cmd/Ctrl+Enter 且文本非空 → steer 打断当前回合（abort），插到列表最前优先执行
       input.onSubmit = () => {
@@ -1166,25 +1254,13 @@ export async function runTuiInteractive(
         if (state.ask) {
           return;
         }
-        if (m === 'steer') {
-          if (t) {
-            // 打断消息写入中断槽：loop 在流中断（AbortError）后经 takeInterrupt 取走，
-            // 插入当前轮（作为新的 user 消息）同一轮内继续——模型直接回答打断消息，
-            // 不结束本轮；回合自然结束时残留的消息由 finally 转入待发送列表
-            interruptText = t;
-            // 打断即用户主动发起新消息：回到最新——上滚残留会让打断消息与新一轮
-            // thinking/回答渲染在视口外（「多轮后 thinking 区域块丢」的根因之一）
-            state.scrollTop = null;
-            state.scrollIntent = null;
-            state.cancelRun?.(); // 打断当前回合（流中断后取走槽中的消息继续）
+        if (t.startsWith('/')) {
+          input.setText('');
+          if (/^\/(clear|new|session|resume|fork|compact|rewind|undo)(?:\s|$)/i.test(t)) {
+            enqueuePending(state, m, t);
+            void session.paint().catch(() => {});
+            return;
           }
-          input.setText('');
-        } else if (t.startsWith('/')) {
-          // 运行中输入 / 命令：**立即分发执行**（/theme 打开菜单、/undo 回滚等），
-          // 不进待发送列表——此前所有命令都被当普通消息排队，
-          // 要等当前回合 + 前面排队消息全部结束才执行（用户报告）。异步分发不阻塞
-          // 当前回合；/exit 返回 'exit' → 标记退出意图，回合结束后统一清理退出
-          input.setText('');
           void (async () => {
             try {
               const result = await runCommand(ctx, t);
@@ -1197,6 +1273,19 @@ export async function runTuiInteractive(
               });
             }
           })();
+        } else if (m === 'steer') {
+          if (t) {
+            // 打断消息写入中断槽：loop 在流中断（AbortError）后经 takeInterrupt 取走，
+            // 插入当前轮（作为新的 user 消息）同一轮内继续——模型直接回答打断消息，
+            // 不结束本轮；回合自然结束时残留的消息由 finally 转入待发送列表
+            interruptText = t;
+            // 打断即用户主动发起新消息：回到最新——上滚残留会让打断消息与新一轮
+            // thinking/回答渲染在视口外（「多轮后 thinking 区域块丢」的根因之一）
+            state.scrollTop = null;
+            state.scrollIntent = null;
+            state.cancelRun?.(); // 打断当前回合（流中断后取走槽中的消息继续）
+          }
+          input.setText('');
         } else if (t) {
           enqueuePending(state, 'queue', t); // 追加到待发送列表末尾（回合结束后按序发送）
           input.setText('');
@@ -1232,7 +1321,7 @@ export async function runTuiInteractive(
           interruptText = null;
         }
       }
-      // 运行中输入 /exit：回合结束后退出（与空闲 /exit 同一清理路径）
+      // 运行中输入 /exit 或 Ctrl+C：回合结束后退出（与空闲 /exit 同一清理路径）
       if (exitRequested) {
         await exitSession();
         break;
@@ -1266,5 +1355,6 @@ export async function runTuiInteractive(
   } finally {
     clearInterval(bannerAnimTimer); // 退出交互：停掉横幅动画定时器（setInterval 会拖住进程退出）
     unsubKey();
+    unsubExit?.();
   }
 }

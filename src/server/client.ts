@@ -297,6 +297,10 @@ export class ServerSession {
       throw error;
     } finally { attached?.removeEventListener('abort', onAbort); }
   }
+  /** 本地 run() 在途或服务端快照显示本会话在跑（ watcher 更新 status.runningSessions）。 */
+  isRunning(): boolean {
+    return this.running || (Array.isArray(this.status.runningSessions) && this.status.runningSessions.includes(this.id));
+  }
   async cancel(): Promise<void> { await this.client.request(`/api/sessions/${encodeURIComponent(this.id)}/cancel`, {}); }
   async steer(text: string): Promise<void> { await this.client.request(`/api/sessions/${encodeURIComponent(this.id)}/steer`, { text }); }
   async command(command: string): Promise<string[]> {

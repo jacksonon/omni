@@ -1096,11 +1096,16 @@ export class MiniOutput implements Output {
     const redraw = !this.capturing && this.composer !== null;
     if (redraw) this.composer?.clearInput();
     this.live.clear();
-    this.print('');
-    this.print('');
-    this.print(header);
-    for (const l of lines) this.print(l);
-    this.print('');
+    this.preOut();
+    try {
+      this.print('');
+      this.print('');
+      this.print(header);
+      for (const l of lines) this.print(l);
+      this.print('');
+    } finally {
+      this.postOut();
+    }
     if (redraw) this.rl?.prompt(true);
   }
 
@@ -1194,24 +1199,35 @@ export class MiniOutput implements Output {
     const cmd = resolveEditorCommand();
     if (!cmd) return 'no-editor';
     const initial = this.rl.line;
+    const wasRaw = input.isRaw;
     this.composer?.clearInput();
+    this.composer?.suspend();
     this.live.clear();
     this.print('');
     this.print(dim('正在打开外部编辑器组稿（存盘退出回填 `:wq`，放弃用 `:q!`）…'));
-    if (this.interactive) process.stdout.write(DISABLE_MINI_KEYBOARD);
+    if (this.interactive) process.stdout.write(DISABLE_BRACKETED_PASTE + DISABLE_MINI_KEYBOARD);
+    input.pause();
+    if (input.isTTY) input.setRawMode(false);
     let res: ReturnType<typeof composeInEditor>;
-    try { res = composeInEditor(initial, cmd); }
-    finally { if (this.interactive) process.stdout.write(ENABLE_MINI_KEYBOARD); }
+    try {
+      res = composeInEditor(initial, cmd);
+    } finally {
+      if (!input.destroyed && input.isTTY && !this.rl?.closed) input.setRawMode(wasRaw);
+      if (this.rl && !this.rl.closed) input.resume();
+      if (this.interactive) process.stdout.write(ENABLE_BRACKETED_PASTE + ENABLE_MINI_KEYBOARD);
+      this.composer?.resume();
+    }
     if (!res.ok) {
       this.print(dim(`外部编辑器：${res.error}`));
-      this.rl.prompt();
+      this.rl.prompt(true);
       return 'failed';
     }
-    // Ctrl+U 清行再回填（write(null, key) 走 readline 按键模拟，非显示层擦除）
-    this.rl.write(null, { ctrl: true, name: 'u' });
+    const editable = this.rl as unknown as { line: string; cursor: number };
     const trimmed = res.text.trim();
     if (!trimmed) {
-      this.rl.prompt();
+      editable.line = '';
+      editable.cursor = 0;
+      this.rl.prompt(true);
       return 'empty';
     }
     const lines = res.text.split(/\r?\n/);
@@ -1220,9 +1236,10 @@ export class MiniOutput implements Output {
       return 'done';
     }
     const flat = flattenComposedText(res.text);
-    if (flat) this.rl.write(flat);
-    this.rl.prompt();
-    return flattenComposedText(res.text) ? 'done' : 'empty';
+    editable.line = flat;
+    editable.cursor = flat.length;
+    this.rl.prompt(true);
+    return flat ? 'done' : 'empty';
   }
 
   /** 通知打印后把 `› ` 输入行重画回来（readline 下次按键也会自重画，这里立即恢复） */
@@ -1341,7 +1358,11 @@ export class MiniOutput implements Output {
       ['/model', 'choose what model and reasoning effort to use'],
       ['/review', 'review any changes and find issues'],
     ];
-    for (const [cmd, desc] of helps) print(`${PREFIX}${cmd}${dim(` - ${desc}`)}`);
+    for (const [cmd, desc] of helps) {
+      const paddedCmd = cmd.padEnd(12);
+      const descText = truncateToWidth(` - ${desc}`, Math.max(0, cols() - PREFIX.length - paddedCmd.length));
+      print(`${PREFIX}${paddedCmd}${dim(descText)}`);
+    }
     print('');
     const tip = TIPS[Math.floor(Math.random() * TIPS.length)] ?? TIPS[0]!;
     print(`${PREFIX}${dim(`Tip: ${tip}`)}`);
@@ -1494,6 +1515,12 @@ export class MiniOutput implements Output {
     if (this.opts.showThinking && !isTTY && this.opts.stream) {
       this.print(dim(`thinking (${len} chars) → ${file ?? '.omni/last-thinking.md'}`));
     }
+  }
+
+  onThinkingRestored(text: string, _ms?: number): void {
+    if (!this.opts.showThinking || !this.opts.stream || !text) return;
+    this.thinking.write(text);
+    this.thinking.finish();
   }
 
   // ── 工具调用 ───────────────────────────────────────────────────
@@ -1829,13 +1856,13 @@ export class MiniOutput implements Output {
         { label: '允许本次', value: 'once' },
         { label: '本会话记住此操作', value: 'session' },
         { label: '拒绝', value: 'deny' },
-      ], { placement: 'inline', title: '操作审批', selected: 2, signal });
+      ], { placement: 'inline', title: '操作审批', selected: 2, signal, hotkeys: { y: 0, a: 1, n: 2 } });
       return selected === 0 ? 'once' : selected === 1 ? 'session' : 'deny';
     } finally {
       if (!input.destroyed && !this.rl?.closed) input.setRawMode(wasRaw);
       this.finishPicker();
       this.resumeInput();
-      input.resume();
+      if (this.rl && !this.rl.closed) input.resume();
     }
   }
 
@@ -1877,10 +1904,12 @@ export class MiniOutput implements Output {
           { label: '自定义回答…', value: '__custom__' },
         ], { placement: 'inline', title: question, selected: 0, marked, signal,
           hint: multiple ? '↑↓ 导航 · 空格勾选 · Enter 确认 · Esc 取消' : undefined });
+        if (selected < 0) return null;
+        if (marked?.size) {
+          return parseAskAnswer([...marked].filter(i => i < options.length).map(i => i + 1).join(','), options);
+        }
         if (selected < options.length) {
-          return selected < 0 ? null : parseAskAnswer(marked?.size
-            ? [...marked].filter(i => i < options.length).map(i => i + 1).join(',')
-            : String(selected + 1), options);
+          return parseAskAnswer(String(selected + 1), options);
         }
       }
       this.preparePicker();
@@ -1899,7 +1928,7 @@ export class MiniOutput implements Output {
       if (!input.destroyed && !this.rl?.closed) input.setRawMode(wasRaw);
       this.finishPicker();
       this.resumeInput();
-      input.resume();
+      if (this.rl && !this.rl.closed) input.resume();
     }
   }
 }

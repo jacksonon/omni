@@ -5,7 +5,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { createTestRenderer } from '@opentui/core/testing';
 import { handleMenuKey, openModelMenu } from '../src/tui/commands-menus.js';
-import { mountTree, repaintTree, handleTuiMouseEvent, onAskKeyPress, type TuiKey, type TuiSession } from '../src/tui/render.js';
+import { computeRows, mountTree, repaintTree, handleTuiMouseEvent, onApprovalKeyPress, onAskKeyPress, type TuiKey, type TuiSession } from '../src/tui/render.js';
+import { charIndexToDisplayOffset } from '../src/tui/layout.js';
+import { t } from '../src/tui/i18n.js';
+import { visualWidth } from '../src/tui/width.js';
 import { createTuiState, pushLine } from '../src/tui/state.js';
 import { TuiOutput } from '../src/tui/output.js';
 import { syncRemoteTuiState } from '../src/tui/remote-state.js';
@@ -131,6 +134,100 @@ async function main(): Promise<void> {
     assert.equal(isLocalTuiCommand('/clear'), false);
     assert.equal(isLocalTuiCommand('/plan'), false);
 
+    // 回归 1：审批 Enter 默认拒绝、点击非提示行不误批、点击提示行 [n] 拒绝、多行 diff 不撑爆视口
+    const diffApproval = out.requestApproval({
+      tool: 'write_file',
+      summary: 'write_file a.ts',
+      reason: Array.from({ length: 18 }, (_, i) => `+ line ${i + 1}`).join('\n'),
+    });
+    repaintTree(test.renderer, tree, state, { withInput: true }); await test.renderOnce();
+    assert.ok(tree.footerBox!.screenY + tree.footerBox!.height <= 32, '多行审批 diff 下输入区须在视口内');
+    onApprovalKeyPress(key('return'), state, () => {});
+    assert.equal(await diffApproval, false, '审批卡片按 Enter 必须安全拒绝');
+    const clickApproval = out.requestApproval(request('click-reject'));
+    repaintTree(test.renderer, tree, state, { withInput: true }); await test.renderOnce();
+    assert.ok(tree.approvalRect && tree.approvalHintY !== null);
+    let clickSettled = false;
+    void clickApproval.then(() => { clickSettled = true; });
+    handleTuiMouseEvent({ type: 'down', button: 0, x: 5, y: tree.approvalRect!.top }, tree, state, 80, async () => {});
+    await pause();
+    assert.equal(clickSettled, false, '点击审批卡片非提示行不得误触发批准/拒绝');
+    const hintText = t(state.language, 'approval.hint');
+    const nSplitX = 3 + visualWidth(hintText.slice(0, hintText.indexOf('[n]')));
+    handleTuiMouseEvent({ type: 'down', button: 0, x: nSplitX + 1, y: tree.approvalHintY! }, tree, state, 80, async () => {});
+    assert.equal(await clickApproval, false, '点击提示行 [n] 半区必须拒绝');
+
+    // 回归 2 & 3：delegateCells > 48 行自动扩容不崩溃 + delegateRects / pendingRects 命中真实 screenY
+    state.delegateRuns = Array.from({ length: 5 }, (_, i) => ({
+      seq: i + 1,
+      title: `子代理 #${i + 1}`,
+      name: 'explorer',
+      status: '运行中',
+      stopped: false,
+      stopRequested: false,
+      ended: false,
+      failed: false,
+      expanded: true,
+      steps: 2,
+      durationMs: 100,
+      items: Array.from({ length: 10 }, (__, j) => ({ kind: 'tool' as const, text: `tool-${j}` })),
+      dropped: 1,
+    }));
+    state.pending = [{ id: 1, mode: 'queue', text: 'queued-msg-1' }];
+    repaintTree(test.renderer, tree, state, { withInput: true }); await test.renderOnce();
+    assert.ok(tree.delegateCells.length > 48, 'delegateCells 超 48 行须自动扩容');
+    const [degY, degAct] = [...tree.delegateRects][0]!;
+    assert.equal(degAct.kind, 'toggle');
+    handleTuiMouseEvent({ type: 'down', button: 0, x: 10, y: degY }, tree, state, 80, async () => {});
+    assert.equal(state.delegateRuns[0]!.expanded, false, 'delegateRects 点击标题行须收起子代理');
+    const [pendY, pendIdx] = [...tree.pendingRects][0]!;
+    assert.equal(pendIdx, 0);
+    handleTuiMouseEvent({ type: 'down', button: 0, x: 10, y: pendY }, tree, state, 80, async () => {});
+    assert.equal(tree.input!.plainText, 'queued-msg-1', 'pendingRects 点击须取回待发送消息到输入框');
+    assert.equal(state.pending.length, 0);
+    state.delegateRuns = [];
+    tree.input!.setText('');
+
+    // 回归 4（提及部分）：CJK 前缀下 cursorOffset（显示列）正确换算为字符下标触发 @ 提及
+    state.cwd = process.cwd();
+    tree.input!.setText('中文前缀 @package.json');
+    tree.input!.cursorOffset = charIndexToDisplayOffset(tree.input!.plainText, tree.input!.plainText.length);
+    repaintTree(test.renderer, tree, state, { withInput: true }); await test.renderOnce();
+    assert.ok(state.mention && state.mention.items.some(it => it.includes('package.json')), 'CJK 前缀后 @ 提及须正常命中');
+    tree.input!.setText('');
+    state.mention = null;
+
+    // 回归 5：切换主题同步更新 footerBox.borderColor
+    state.themeMode = 'dark';
+    repaintTree(test.renderer, tree, state, { withInput: true });
+    const darkBorder = JSON.stringify(tree.footerBox!.borderColor);
+    state.themeMode = 'light';
+    repaintTree(test.renderer, tree, state, { withInput: true });
+    const lightBorder = JSON.stringify(tree.footerBox!.borderColor);
+    assert.notEqual(darkBorder, lightBorder, '切换主题后 footerBox.borderColor 须同步更新');
+    state.themeMode = 'dark';
+
+    // 回归 6：computeRows 在极矮视口（cap <= 1）下绝不返回 > cap 行
+    state.lines = [];
+    for (let i = 0; i < 10; i++) pushLine(state, { kind: 'answer', text: `line ${i}` });
+    state.scrollTop = 2;
+    const tinyRows = computeRows(state, { width: 64, height: 8 }, { withInput: true });
+    assert.ok(tinyRows.length <= 1, `cap=1 时 computeRows 返回行数不得超过 1（实际 ${tinyRows.length}）`);
+
+    // 回归 7：hero 模式下激活 Ctrl+X 前缀时状态栏可见
+    state.lines = [];
+    state.scrollTop = null;
+    state.shortcutPrefix = false;
+    repaintTree(test.renderer, tree, state, { withInput: true }); await test.renderOnce();
+    assert.equal(tree.status.visible, false);
+    state.shortcutPrefix = true;
+    state.status = '快捷键提示行';
+    repaintTree(test.renderer, tree, state, { withInput: true }); await test.renderOnce();
+    assert.equal(tree.status.visible, true, 'hero 模式下 Ctrl+X 前缀激活时状态栏必须可见');
+    assert.ok(test.captureCharFrame().includes('快捷键提示行'));
+    state.shortcutPrefix = false;
+    state.status = '';
+
     const prevXdg = process.env.XDG_CONFIG_HOME;
     const tmpXdg = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-probe-tui-'));
     try {
@@ -152,7 +249,14 @@ async function main(): Promise<void> {
         client: { request: async (route: string, body: unknown) => { clientRequests.push({ route, body }); return {}; } },
       } as unknown as ServerSession;
       const remoteOptions = { remote: interactiveRemote, models: interactiveRemote.status.models, tools: [], context: { autoMemory: false }, cfg: {} } as unknown as RunOptions;
-      const session = { input: tree.input, paint: async () => {}, onKeyPress: () => () => {} } as unknown as TuiSession;
+      let capturedKeyHandler: ((k: TuiKey) => void) | null = null;
+      let capturedExitHandler: (() => void) | null = null;
+      const session = {
+        input: tree.input,
+        paint: async () => {},
+        onKeyPress: (cb: (k: TuiKey) => void) => { capturedKeyHandler = cb; return () => {}; },
+        onExit: (cb: () => void) => { capturedExitHandler = cb; return () => {}; },
+      } as unknown as TuiSession;
       const interaction = runTuiInteractive({} as never, 'old', [], remoteOptions, out, session, state);
       await pause();
       interactiveRemote.status = { ...interactiveRemote.status, model: 'new', reasoningEffort: 'low', activeVariant: 'fast', contextLimit: 64000 };
@@ -196,7 +300,23 @@ async function main(): Promise<void> {
       assert.deepEqual(remoteCommands, ['/clear', '/auto on', '/plan']);
       assert.equal(state.cmdPanel, null); assert.equal(state.toast, null);
 
-      tree.input!.setText('/exit'); tree.input!.submit(); await interaction;
+      // 回归 4（Vim 部分）：CJK 显示列偏移在 Vim normal l/x 下精确换算，未绑定单字符被拦截
+      state.vimMode = true; state.vimInsert = false; state.vimPending = '';
+      tree.input!.setText('你好世界');
+      tree.input!.cursorOffset = 0;
+      capturedKeyHandler!(key('l', 'l'));
+      assert.equal(tree.input!.cursorOffset, 2, 'Vim l 跨过 1 个中文字符后显示列偏移应为 2');
+      capturedKeyHandler!(key('x', 'x'));
+      assert.equal(tree.input!.plainText, '你世界', 'Vim x 应删除光标所在第 2 个中文字符「好」');
+      assert.equal(tree.input!.cursorOffset, 2);
+      let unboundPrevented = false;
+      capturedKeyHandler!({ name: 'z', sequence: 'z', preventDefault: () => { unboundPrevented = true; } } as TuiKey);
+      assert.equal(unboundPrevented, true, 'Vim normal 模式下未绑定可打印字符必须 preventDefault');
+      tree.input!.setText('');
+
+      // 空输入 Ctrl+C（onExit 回调）优雅结束交互循环，不挂起
+      capturedExitHandler!();
+      await interaction;
     } finally {
       if (prevXdg === undefined) delete process.env.XDG_CONFIG_HOME;
       else process.env.XDG_CONFIG_HOME = prevXdg;

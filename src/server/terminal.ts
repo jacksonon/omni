@@ -8,6 +8,7 @@ import type { RunOptions } from '../agent/types.js';
 import { ConsoleOutput } from '../output/console.js';
 import { MiniOutput } from '../output/mini.js';
 import { runMiniInteractive, splitMiniOneShotFlags } from '../cli/mini.js';
+import { detectMiniTheme } from '../cli/mini-theme.js';
 import { runInteractive } from '../cli/interactive.js';
 import { collectImageAttachments, loadImageAttachment, MAX_IMAGE_FILES, type ImageAttachment } from '../agent/context.js';
 import { ServerClient, connectTerminalServer, syncRemoteRunOptions, type ServerSession } from './client.js';
@@ -65,13 +66,17 @@ export function replayRemoteHistory(messages: ChatCompletionMessageParam[], out:
   if (rendered) out.onTurnEnd();
 }
 
-export async function prepareServerTerminal(options: Omit<ServerTerminalOptions, 'mode' | 'taskArgs'>): Promise<{
+export async function prepareServerTerminal(options: Omit<ServerTerminalOptions, 'mode' | 'taskArgs'> & { mode?: 'mini' | 'console' }): Promise<{
   ctx: import('../main.js').RunContext; remote: ServerSession;
 }> {
   const { prepareRun, resolveWorkspaceTrust } = await import('../main.js');
   const ctx = prepareRun(options.overrides, { allowMissingKey: true });
+  const makePromptOut = (): Output =>
+    options.mode === 'mini'
+      ? new MiniOutput({ stream: true, showThinking: false })
+      : new ConsoleOutput({ stream: true, showThinking: false });
   // 先完成用户级信任登记，再唤起 worker，使首个运行时也采用正确的信任边界。
-  if (!options.serverUrl) await resolveWorkspaceTrust(process.cwd(), new ConsoleOutput({ stream: true, showThinking: false }));
+  if (!options.serverUrl) await resolveWorkspaceTrust(process.cwd(), makePromptOut());
   const connection = await connectTerminalServer(process.cwd(), options.overrides, options.serverUrl);
   const client = new ServerClient(connection);
   let resume = options.resumeId ?? undefined;
@@ -81,9 +86,9 @@ export async function prepareServerTerminal(options: Omit<ServerTerminalOptions,
     const list = await client.request<{ id: string; title?: string; project?: string; archived?: boolean }[]>('/api/sessions');
     const filtered = list.filter(item => !item.archived && item.project && (options.fork && options.fork.kind !== 'id' && options.fork.all || item.project === status.cwd));
     if (options.fork?.kind === 'pick') {
-      const out = new ConsoleOutput({ stream: true, showThinking: false });
+      const out = makePromptOut();
       const labels = filtered.map(item => `${item.title || '新会话'} · ${item.id}`);
-      const choice = await out.askUser('选择要分叉的会话', labels, false);
+      const choice = await out.askUser?.('选择要分叉的会话', labels, false);
       resume = filtered[labels.indexOf(choice?.choice ?? '')]?.id;
     } else resume = filtered[0]?.id;
     if (!resume) throw new Error('当前工作区暂无可继续的会话');
@@ -147,9 +152,10 @@ export async function runRemoteCommand(remote: ServerSession, command: string, o
       const all = await remote.client.request<{ id: string; title: string; project?: string; archived?: boolean }[]>('/api/sessions');
       const cwd = remote.status.cwd;
       const sessions = all.filter(item => !item.archived && (!item.project || item.project === cwd));
+      if (sessions.length === 0) return ['当前工作区暂无可恢复的会话'];
       const labels = sessions.map(item => `${item.title || '新会话'} · ${item.id}`);
-      const answer = await out.askUser?.('恢复会话', labels, false);
-      const index = labels.indexOf(answer?.choice ?? '');
+      const choice = pick ? await pick('恢复会话', labels, undefined, head) : (await out.askUser?.('恢复会话', labels, false))?.choice;
+      const index = labels.indexOf(choice ?? '');
       if (index < 0) return [];
       id = sessions[index]!.id;
     }
@@ -170,7 +176,7 @@ export async function runRemoteCommand(remote: ServerSession, command: string, o
     if (!values.length) return remote.command(command);
     const title = head === '/model' ? 'Select Model' : head === '/variants' ? 'Select Reasoning Effort' : head === '/permission' ? 'Select Permission' : 'Context Window';
     const current = head === '/model' ? remote.status.model : head === '/variants'
-      ? remote.status.reasoningEffort : head === '/permission' ? remote.status.permission
+      ? (remote.status.activeVariant ?? remote.status.reasoningEffort) : head === '/permission' ? remote.status.permission
       : remote.status.contextOverride ? String(remote.status.contextLimit / 1000) : '默认';
     const selected = pick ? await pick(title, values, current, head)
       : (await out.askUser?.(title, values, false))?.choice;
@@ -197,7 +203,18 @@ export async function runRemoteCommand(remote: ServerSession, command: string, o
     out.clearScrollback();
     return [`工作区：${response.cwd}`];
   }
-  if (head === '/stop') { await remote.cancel(); return []; }
+  if (head === '/pwd' && !args.length) {
+    // 与本地 /pwd 对等：显示服务端工作区目录（status.cwd 与 /cd 无参同源，服务端命令表未注册 /pwd）
+    return [String(remote.status.cwd ?? process.cwd())];
+  }
+  if (head === '/stop' && !args.length) {
+    // 与本地空闲 /stop 对等：没有在跑的任务时明确提示，而不是静默 cancel；
+    // 带参 /stop 按本地 isStopCommand 精确匹配不认，落到服务端命令表回未知命令。
+    await remote.snapshot().catch(() => undefined); // 刷新 runningSessions，避免 watcher 状态滞后误判
+    if (!remote.isRunning()) return ['（当前没有正在执行的任务）'];
+    await remote.cancel();
+    return [];
+  }
   return remote.command(command);
 }
 
@@ -209,6 +226,7 @@ export async function runServerTerminal(options: ServerTerminalOptions): Promise
     const flags = splitMiniOneShotFlags(taskArgs);
     taskArgs = flags.taskArgs;
     outputPath = flags.outputLastMessage;
+    if (flags.approveForMe) overrides.approveForMe = true;
     overrides.images = [...(overrides.images ?? []), ...flags.images];
   }
   let task = taskArgs.join(' ').trim();
@@ -218,6 +236,7 @@ export async function runServerTerminal(options: ServerTerminalOptions): Promise
     for await (const chunk of process.stdin) buffers.push(Buffer.from(chunk));
     task = Buffer.concat(buffers).toString('utf8');
   }
+  if (options.mode === 'mini') await detectMiniTheme();
   const { ctx, remote } = await prepareServerTerminal({ ...options, overrides });
   const out: Output = options.mode === 'mini'
     ? new MiniOutput({ stream: true, showThinking: ctx.cfg.showThinking })

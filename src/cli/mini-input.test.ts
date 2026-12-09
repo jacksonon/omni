@@ -60,3 +60,22 @@ test('mini：增强键盘模式仍能解码 Ctrl+C/Ctrl+T 等已有快捷键', (
   assert.equal(cancel?.ctrl, true);
   assert.equal(miniExtendedKey('\x1b[116;5u')?.name, 't');
 });
+
+test('installMiniKeyNormalizer：兼容 xterm modifyOtherKeys (Ctrl+A) 与 Kitty :shifted 码点序列', () => {
+  const input = new PassThrough();
+  emitKeypressEvents(input);
+  const remove = installMiniKeyNormalizer(input);
+  const accepted: MiniInputKey[] = [];
+  input.on('keypress', (_text, key: MiniInputKey) => {
+    if (!key.miniBuffered) accepted.push({ ...key });
+  });
+  // xterm modifyOtherKeys Ctrl+A: \x1b[27;5;97~ ; Kitty带 shifted codepoint: \x1b[97:65;2u
+  input.write('\x1b[27;5;97~\x1b[97:65;2u');
+  assert.equal(accepted.length, 2);
+  assert.equal(accepted[0]?.name, 'a');
+  assert.equal(accepted[0]?.ctrl, true);
+  assert.equal(accepted[1]?.name, 'a');
+  assert.equal(accepted[1]?.shift, true);
+  remove();
+  input.destroy();
+});
