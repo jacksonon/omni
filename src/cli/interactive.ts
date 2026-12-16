@@ -53,6 +53,7 @@ import {
   lastUserText,
 } from '../agent/report.js';
 import { sessionWarnings } from '../agent/warnings.js';
+import { extractCopyTargets, type CopyTarget } from '../agent/copy-targets.js';
 import { INPUT_HISTORY_MAX, loadInputHistory, saveInputHistory } from './history.js';
 import { HOOK_EVENTS } from '../hooks/index.js';
 import { findSessionCandidates, listSessions, loadSession, createSession, removeEmptySession, deleteSessionFile, sessionIdFromPath, updateSessionTitle, updateSessionMeta, resolveSessionTarget } from '../agent/session.js';
@@ -88,6 +89,13 @@ import type { MentionSuggestHandle } from './picker.js';
 /** `/stop` 精确匹配（codex /stop：轮内前置拦截与空闲提示共用；`/stop xxx` 带参不认，避免误吞普通消息） */
 export function isStopCommand(text: string): boolean {
   return text.trim() === '/stop';
+}
+
+/** /copy 选择器描述：字符数 + 单行预览（只用于展示，不改变复制原文）。 */
+function copyTargetDescription(target: CopyTarget): string {
+  const compact = Array.from(target.text.replace(/\s+/g, ' ').trim());
+  const preview = compact.length > 54 ? `${compact.slice(0, 53).join('')}…` : compact.join('');
+  return preview ? `${target.chars} 字符 · ${preview}` : `${target.chars} 字符 · （空）`;
 }
 
 export async function runInteractive(
@@ -176,6 +184,8 @@ export async function runInteractive(
       variantIds: Object.keys(ep?.variants ?? {}),
     }, {
       secondWords: {
+        '/copy': ['all', 'code', 'quote', 'list'],
+        '/thinking': ['on', 'off'],
         '/mcp': ['reconnect', 'resources', 'prompts', 'verbose', 'login', 'logout', 'add', 'remove'],
         '/skill': ['find', 'add', 'show', 'create', 'delete'],
         '/skills': ['find', 'add', 'show', 'create', 'delete'],
@@ -683,6 +693,10 @@ export async function runInteractive(
   }
   // 计划模式（/plan 切换，会话级）：每轮同步进 runOpts.planMode（loop 只暴露只读工具 + 系统提示）
   let planMode = false;
+  // 思考过程显示（/thinking 会话级切换；mini/console 的 Output 暴露同名属性，默认跟随配置）
+  let showThinking = out instanceof MiniOutput || out instanceof ConsoleOutput
+    ? out.showThinking
+    : runOpts.showThinking !== false;
   // 安全权限档位（/permission 切换，会话级）：低=read / 中=safe / 高=ask / 全量=full。
   // 初始取入口配置（runOpts.permission = cfg.permission）；每轮同步 runOpts + 共用闸门 setTier
   let permission: PermissionTier = runOpts.permission ?? 'safe';
@@ -860,6 +874,150 @@ export async function runInteractive(
       await finishSession();
       break;
     }
+    // /copy 与 /thinking 是终端本地能力：共享 Server 模式下也不能把剪贴板/显示开关
+    // 转给服务端；放在 remote 分支前，本地与远端会话使用同一套行为。
+    if (cmd === '/copy' || cmd.startsWith('/copy ')) {
+      const rawArgs = cmd.slice('/copy'.length).trim();
+      const reply = lastAssistantText(messages);
+      if (!reply.trim()) {
+        suggestPrint(red('没有可复制的模型回复'));
+        safePrompt();
+        continue;
+      }
+
+      const targets = extractCopyTargets(reply);
+      const replyTarget = targets.find((target) => target.kind === 'reply')!;
+      const interactiveTty = Boolean(input.isTTY && output.isTTY);
+      const usage = '用法：/copy [all | code [N] | quote [N] | list]';
+      const fail = (message: string): void => suggestPrint(red(message));
+      const targetName = (target: CopyTarget): string =>
+        target.kind === 'reply' ? '上一条回复' : target.label;
+      const copySelected = (target: CopyTarget): void => {
+        const name = targetName(target);
+        if (target.text.length === 0) {
+          fail(`${name}为空，未修改剪贴板`);
+          return;
+        }
+        copyTextToClipboard(target.text);
+        suggestPrint(green(`已复制到剪贴板：${name}（${target.chars} 字符）`));
+      };
+      const pickCopyTarget = async (candidates: CopyTarget[]): Promise<CopyTarget | null> => {
+        const items: PickerItem[] = candidates.map((target) => ({
+          label: target.label,
+          description: copyTargetDescription(target),
+          value: target.id,
+        }));
+        try {
+          const idx = await pickMenu(input, items, {
+            selected: 0,
+            title: '复制到剪贴板',
+            hint: '↑↓ 选择 · Enter 复制 · Esc 取消',
+          });
+          // Esc / Ctrl+C 返回 -1：绝不触碰剪贴板。
+          return idx >= 0 ? candidates[idx] ?? null : null;
+        } catch (err) {
+          fail(`复制选择器失败：${err instanceof Error ? err.message : String(err)}`);
+          return null;
+        }
+      };
+
+      const args = rawArgs ? rawArgs.split(/\s+/) : [];
+      const action = args[0]?.toLowerCase() ?? '';
+
+      if (!action) {
+        if (interactiveTty && targets.length > 1) {
+          const chosen = await pickCopyTarget(targets);
+          if (chosen) copySelected(chosen);
+        } else {
+          // 非 TTY（脚本/管道）或回复只有整条回复一个目标：保持 /copy 直接复制整条回复。
+          copySelected(replyTarget);
+        }
+        safePrompt();
+        continue;
+      }
+
+      if (action === 'all' && args.length === 1) {
+        copySelected(replyTarget);
+        safePrompt();
+        continue;
+      }
+
+      if (action === 'list' && args.length === 1) {
+        suggestPrint(`可复制目标（${targets.length} 个）：`);
+        targets.forEach((target, i) => {
+          suggestPrint(dim(`  ${i + 1}. ${target.label}（${target.chars} 字符）`));
+        });
+        safePrompt();
+        continue;
+      }
+
+      if (action === 'code' || action === 'quote') {
+        const noun = action === 'code' ? '代码块' : '引用';
+        if (args.length > 2) {
+          fail(`参数过多。${usage}`);
+          safePrompt();
+          continue;
+        }
+        const kindTargets = targets.filter((target) => target.kind === action);
+        if (args.length === 2) {
+          const rawIndex = args[1]!;
+          if (!/^[1-9]\d*$/.test(rawIndex) || !Number.isSafeInteger(Number(rawIndex))) {
+            fail(`「/copy ${action} ${rawIndex}」的序号无效：请使用从 1 开始的正整数。${usage}`);
+            safePrompt();
+            continue;
+          }
+          const target = kindTargets[Number(rawIndex) - 1];
+          if (!target) {
+            fail(kindTargets.length === 0
+              ? `上一条回复中没有${noun}（/copy list 查看）`
+              : `/copy ${action} ${rawIndex} 超出范围：上一条回复共有 ${kindTargets.length} 个${noun}（/copy list 查看）`);
+            safePrompt();
+            continue;
+          }
+          copySelected(target);
+          safePrompt();
+          continue;
+        }
+        // 参数未指定 N：唯一目标直接复制；TTY 多个目标用过滤后的选择器；
+        // 非 TTY 给出确定错误要求显式 N，避免脚本随机挑一个。
+        if (kindTargets.length === 0) {
+          fail(`上一条回复中没有${noun}（/copy list 查看）`);
+        } else if (kindTargets.length === 1) {
+          copySelected(kindTargets[0]!);
+        } else if (interactiveTty) {
+          const chosen = await pickCopyTarget(kindTargets);
+          if (chosen) copySelected(chosen);
+        } else {
+          fail(`上一条回复有 ${kindTargets.length} 个${noun}，请用 /copy ${action} <1-${kindTargets.length}> 指定（/copy list 查看）`);
+        }
+        safePrompt();
+        continue;
+      }
+
+      fail(`未知的 /copy 参数「${rawArgs}」。${usage}`);
+      safePrompt();
+      continue;
+    }
+    if (cmd === '/thinking' || cmd.startsWith('/thinking ')) {
+      const arg = cmd.slice('/thinking'.length).trim().toLowerCase();
+      if (arg && arg !== 'on' && arg !== 'off') {
+        suggestPrint(red('用法：/thinking [on|off]'));
+        safePrompt();
+        continue;
+      }
+      const next = arg === 'on' ? true : arg === 'off' ? false : !showThinking;
+      showThinking = next;
+      runOpts.showThinking = next;
+      if (out instanceof MiniOutput || out instanceof ConsoleOutput) out.showThinking = next;
+      if (runOpts.remote?.status) runOpts.remote.status.showThinking = next;
+      suggestPrint(dim(
+        `思考过程显示：${next
+          ? '已展开（后续请求显示，仍写入 .omni/last-thinking.md）'
+          : '已收起（后续请求隐藏，仍写入 .omni/last-thinking.md）'}`
+      ));
+      safePrompt();
+      continue;
+    }
     // 共享服务模式只在本地维护编辑区；命令、上下文与会话副作用均交给 server。
     if (runOpts.remote) {
       if (!cmd) { safePrompt(); continue; }
@@ -992,18 +1150,6 @@ export async function runInteractive(
     if (cmd === '/pwd') {
       // /pwd：显示当前工作目录（codex 同款；配合 /cd 使用）
       suggestPrint(process.cwd());
-      safePrompt();
-      continue;
-    }
-    if (cmd === '/copy') {
-      // /copy：复制上一条 assistant 回复进系统剪贴板（codex 同款；OSC52 + 平台工具）
-      const text = lastAssistantText(messages);
-      if (!text) {
-        suggestPrint(dim('（暂无可复制的模型回复）'));
-      } else {
-        copyTextToClipboard(text);
-        suggestPrint(green(`已复制上一条回复（${text.length} 字符）到剪贴板`));
-      }
       safePrompt();
       continue;
     }

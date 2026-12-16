@@ -49,7 +49,7 @@ const DEFAULT_HINT = '↑↓ 选择 · 数字直选 · Enter 确认 · Esc 取�
 
 /** mini/console 斜杠命令表（Tab 补全用；加新命令时同步这里，来源是 interactive.ts 的分支） */
 export const MINI_SLASH_COMMANDS = [
-  '/exit', '/clear', '/new', '/plan', '/permission', '/undo', '/spec', '/preset',
+  '/exit', '/clear', '/new', '/plan', '/thinking', '/permission', '/undo', '/spec', '/preset',
   '/skill', '/compact', '/agents', '/orchestrate', '/goal', '/loop', '/review',
   '/btw', '/variants', '/settings', '/model', '/status', '/usage', '/context', '/export',
   '/mcp', '/diff', '/rewind', '/rename', '/memory-apply', '/fork', '/send',
@@ -94,7 +94,8 @@ export const MINI_SLASH_DESCRIPTIONS: Record<string, string> = {
   '/rename': '重命名当前会话',
   '/cd': '切换工作目录',
   '/pwd': '显示当前工作目录',
-  '/copy': '复制最近的回答',
+  '/copy': '复制整条回复、代码块或引用',
+  '/thinking': '展开或收起思考过程显示',
   '/recap': '回顾当前会话',
   '/trace': '查看完整执行轨迹',
   '/rollout': '查看会话轨迹',

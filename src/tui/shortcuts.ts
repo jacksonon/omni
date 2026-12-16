@@ -22,6 +22,7 @@ export const TUI_SHORTCUTS: Record<string, string> = {
   u: '/undo', // 撤销文件修改
   r: '/redo', // 重做
   c: '/clear', // 清空上下文
+  y: '/copy', // 复制最近模型回复 / 代码块 / 引用
   '?': '/settings help', // 帮助（已移入 settings）
 };
 

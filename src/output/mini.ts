@@ -871,6 +871,8 @@ interface MiniToolState {
 
 export class MiniOutput implements Output {
   readonly thinking: ThinkingDisplay;
+  /** 思考过程展示开关（/thinking 会话级切换；初始值来自配置 showThinking）。 */
+  showThinking: boolean;
   private live: LiveBlock;
   private answer: StreamingCell;
   /** 思考流式单元格（dim + italic，首次出现时才建立——没思考就不该有 `• ` 空行） */
@@ -1295,15 +1297,18 @@ export class MiniOutput implements Output {
   }
 
   constructor(private opts: MiniOutputOptions) {
+    this.showThinking = opts.showThinking !== false;
     this.live = new LiveBlock(isTTY && opts.stream);
     this.answer = this.newAnswerCell();
-    let reasoningShown = false;
+    const self = this;
     this.thinking = {
       get shown(): boolean {
-        return reasoningShown;
+        // 表示“思考单元格当前处于打开状态”，供 loop 决定是否收尾；不因 /thinking
+        // 中途切换而丢掉已打开的单元格（下一次回合按 showThinking 门控）。
+        return self.reasoning !== null;
       },
       write: (text: string) => {
-        if (!this.opts.showThinking || !this.opts.stream) return;
+        if (!this.showThinking || !this.opts.stream) return;
         this.preOut();
         try {
           // 一个 reasoning 块 = 一个单元格：块结束后重新 `• ` 起头（codex 同款）
@@ -1311,7 +1316,6 @@ export class MiniOutput implements Output {
             this.stopWorking();
             this.reasoning = this.newReasoningCell();
           }
-          reasoningShown = true;
           this.reasoning.write(text);
         } finally {
           this.postOut();
@@ -1512,13 +1516,13 @@ export class MiniOutput implements Output {
   }
 
   onThinkingSaved(len: number, file: string | null): void {
-    if (this.opts.showThinking && !isTTY && this.opts.stream) {
+    if (this.showThinking && !isTTY && this.opts.stream) {
       this.print(dim(`thinking (${len} chars) → ${file ?? '.omni/last-thinking.md'}`));
     }
   }
 
   onThinkingRestored(text: string, _ms?: number): void {
-    if (!this.opts.showThinking || !this.opts.stream || !text) return;
+    if (!this.showThinking || !this.opts.stream || !text) return;
     this.thinking.write(text);
     this.thinking.finish();
   }

@@ -10,6 +10,8 @@ import type { WriteDiff } from '../output/format.js';
 import type { OmniMarkAxis } from './omni-mark.js';
 import type { TuiLang } from './i18n.js';
 import type { AskResult } from '../tools/ask.js';
+import type { PaletteEntry, TuiPalette } from './palette.js';
+import type { CopyTarget } from '../agent/copy-targets.js';
 
 /** spinner 动画帧（braille 点阵） */
 export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -487,6 +489,24 @@ export interface TuiState {
   /** 当前打开的命令面板（null = 无面板；打开时键盘事件由面板消费） */
   menu: TuiMenu | null;
   /**
+   * /copy 选择器的候选目标（仅 menu.id === 'copy' 有效）：
+   * confirmMenu 确认时按 option.value 同步查找并写入剪贴板，关闭/确认后清空。
+   */
+  copyTargets: CopyTarget[] | null;
+  /** 剪贴板写入回调（默认 copyTextToClipboard；测试/探针可注入，避免触碰真实系统剪贴板） */
+  copyText: ((text: string) => void) | null;
+  /**
+   * 全局命令面板（Ctrl+P，对标 OpenCode TUI / Codex 命令面板）：null = 关闭。
+   * 独立模态浮层（复用 render.ts 的 menuOverlay），不写主输入框；打开期间
+   * 全部按键由 palette.ts 的状态机消费，关闭后恢复输入焦点与草稿。
+   */
+  palette: TuiPalette | null;
+  /**
+   * 命令面板选中执行回调（runTuiInteractive 注入）：键盘 Enter 与鼠标点击共用，
+   * 统一走现有 runCommand（含共享 Server 转发）和运行中延迟命令的 pending 排队。
+   */
+  paletteExecute?: (entry: PaletteEntry) => void;
+  /**
    * 界面语言（/settings 语言面板切换；来自配置 language，tui-entry 初始化）。
    * 切换后界面 chrome 即时按新语言重绘（rows/render/output/commands 全部经 t()/tf()）。
    */
@@ -757,6 +777,9 @@ export function createTuiState(): TuiState {
     themeMode: 'system',
     detectedTheme: 'dark',
     menu: null,
+    copyTargets: null,
+    copyText: null,
+    palette: null,
     language: 'zh',
     languageSave: null,
     modelSave: null,

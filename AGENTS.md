@@ -202,6 +202,7 @@ for step in 1..maxSteps:
 
 - [x] **MVP → 完整能力（已完成）**：Agent 循环 + 工具 + mock e2e → 安全护栏（权限分级/审批/审计/工作区信任/OS 沙箱 2.0）→ 上下文管理（截断/摘要压缩/预载）→ 评估体系 → CLI/TUI → MCP（双传输/Resources/Prompts/OAuth/通知流）→ 子代理与编排 → 记忆系统（嵌套 AGENTS.md/渐进披露/TTL/结构化）→ 会话持久化/检查点/撤销 → 技能系统 → Web/Electron 多前端 → Headless 与 CI（协议冻结 + omni-action）→ **1.0**（providers 模型层/Web 多会话并发/子代理 worktree 隔离/Hooks 扩展/压缩 2.0/LSP 反馈/预设/规格/遥测/eval 成本报告/发布工程）
 - [x] **2026-09 市场对齐批次（第一百七十八次）**：动态工作流 / Mission 编排（task_board + send_message + 并发预算 + `/team`）· 插件系统（plugin.json + `omni plugin` + 运行时加载）· 后台子代理 + `/tasks` + Web 远程令牌 · MCP elicitation/sampling + 2026-07-28 分页发现 + DCR/CIMD · AI 自动审批（autoReview）· 会话 pin/archive/`/cd`/Vim/LSP/密钥脱敏 · 修复 MCP 子进程阻止退出（stdio unref）
+- [x] **2026-12 上游对齐 · Batch 1**：TUI `Ctrl+P` 全局命令面板（`TUI_COMMANDS` 派生、模糊搜索、草稿隔离、键鼠/共享转发/运行中排队）· Web `Cmd+K` 统一“搜索一切”（会话/命令/文件/设置，异步防竞态）并补齐 Web 命令补全与快捷键目录 · TUI/CLI/mini `/copy` 目标选择器（整条回复/代码块/引用与参数）· CLI `/thinking` · TUI `/pwd` `/warnings` `/rollout` `/recap` `/stop` 与 Web `/recap`。审计基线与后续批次见 `Doc/upstream-alignment-2026-12.md`。
 - [ ] 进阶：SWE-bench 评测、Windows 原生沙箱（AppContainer 需原生模块）
 
 ## 文档地图
@@ -216,6 +217,7 @@ for step in 1..maxSteps:
 | `Doc/Usage-Guide.md` · `Doc/使用指导.md` | 用户手册（英 / 中） |
 | `Doc/Headless-Protocol.md` | Headless 协议冻结说明 |
 | `Doc/research-terminal-agents-2026.md` | 全市场 Agent Harness 调研原始报告 |
+| `Doc/upstream-alignment-2026-12.md` | 2026-12 Codex 0.177.4 / OpenCode 2.5.1 上游对齐审计、差距矩阵、批次记录与验证边界 |
 | `README.md` · `README.zh-CN.md` | 项目总览 / 快速开始 |
 | `config.schema.json` · `schemas/` | 配置 JSON Schema / 协议冻结 Schema |
 | `Doc/agents-reference.md` | 详细架构参考（完整 `src/`/`scripts/` 文件树 / TUI 实现要点 / 工具与斜杠命令全表） |
@@ -228,6 +230,10 @@ for step in 1..maxSteps:
 - TUI 模型选择使用专用 sheet：中性色标题与模型计数、整行蓝底白字选中、右侧当前模型标记，长列表窗口滚动且与输入区留一行间隔。共享 Server 与 `--local` 共用菜单渲染，确认后才发送服务端切换，Esc 取消不发送命令；`bun run scripts/probe-tui-model-menu.ts` 验证主题、分组当前项、窄窗口、缩放与鼠标/键盘确认取消。
 
 - TUI 菜单/联想/提问按实际面板的横向范围命中，长提问窗口保留自定义与确认行，命中坐标取已布局的文本细胞；模态按键不进入主草稿，自定义删除保持 Unicode 完整。共享状态统一同步 provider/variant/思考展示/工作区等字段；`bun run scripts/probe-tui-interactions.ts` 验证实际渲染和事件。
+
+- TUI `Ctrl+P` 打开从 `TUI_COMMANDS` 单一事实源派生的全局命令面板：名称/别名/中英描述模糊搜索、分组徽标与窗口滚动，面板打开时全部按键消费；Esc/再次 `Ctrl+P` 关闭并保留原草稿与焦点，Enter/鼠标确认后先清面板再走同一 `runCommand`（共享 Server 转发、运行中延迟命令排队、`/exit` 信号）。复用 `menuOverlay` 与主题；`modalBlocking`、`menuRowMapKind`、鼠标优先级与旧 cell 清理防止与联想/菜单/审批/提问叠层。`bun run scripts/probe-tui-palette.ts` 与快照场景 52 验证。
+
+- TUI `/copy` 本地命令复用 `src/agent/copy-targets.ts`：`/copy` 多目标时打开 `TuiMenu` 选择整条回复/代码块/引用（含语言与字符数），Esc 不触碰剪贴板；支持 `/copy all|list|code [N]|quote [N]` 与 `Ctrl+X y`；共享 Server 模式仍在终端本机复制。补齐 `/pwd`、`/warnings`、`/rollout`、`/recap`（只读输出、共享转发）、`/stop`（本机取消 / 远端转发），全部自动进入 Ctrl+P 面板；`bun run scripts/probe-tui-copy.ts` 与快照场景 53 验证。
 
 - 终端审批/提问共用单一输入权。共享 Server 为每个请求传独立 `AbortSignal`，其它端已回答、任务结束、重连发现请求失效或切会话时撤下对应面板，迟到答案不得提交到新会话；mini/console 临时问答独占按键，结束后恢复原草稿、raw 模式与 stdin，不保留会误吞后续相同消息的旧答案记录。TUI 下一条交互延后到当前按键广播结束，历史回放收尾不取消 pending 交互。取消不改变审批权限边界；真 PTY 回归见 `mini-interaction-cancel-pty.py`、`console-interactions-pty.py`。
 
@@ -249,6 +255,8 @@ for step in 1..maxSteps:
 
 - mini 思考显示蓝色圆点与 `Think` 标题，续行与思考内容对齐，正式回答继续使用 `•`；统计行与输入块之间保留一行外部留白。思考流按当前终端可用列宽即时提交完整行，不等待模型换行或思考结束；缩放后重排未完成行，live 清理按当前物理行数回退，结束时卸载 resize 监听。
 
+- mini/console `/copy` 复用 `src/agent/copy-targets.ts`：TTY 多目标时用现有 `pickMenu` 选择整条回复/代码块/引用（Esc 不触碰剪贴板），支持 `/copy all|list|code [N]|quote [N]`，非 TTY 无参保持直接复制整条回复；新增 `/thinking [on|off]` 会话级显示开关，复用 `Output.thinking` 流式通道，不修改已输出历史、仍落盘思考文件。
+
 - token 速率统一由 `src/output/token-rate.ts` 计算，采用 OpenCode 口径：输出（含思考）token / 每步请求开始至流结束的累计耗时，包含首 token 等待、排除工具执行；OpenAI completion/output tokens 已含思考，不重复加。流中估算标 `~`，请求口径记录带 `generation.basis=request`；旧历史按 durMs 重建，不复用纯生成分母。Web vendor 打包共享同一函数。
 
 - 宠物设计与持续实施记录见 `Doc/specs/omni-pet.md`。`src/pet/state.ts` 从运行事件派生状态，`turn.step` 在关闭思考正文时仍驱动思考动作；并行工具与待处理交互分别配对，取消不冒充完成，已读操作带 revision 水位。Web/Electron 页面与独立桌面宠物共用 `web/pet.js` / `pet.css`：原创 SVG 小猫/小狗 + 主动导入 Codex v1/v2 PNG/WebP；默认发行不打包第三方形象。宠物由独立透明窗口显示，点击打开独立的专属对话/输出窗（`pet-chat-preload.cjs`，原 bot 快速窗口保持独立），任务点击定位原会话；macOS/Windows 支持按图形/alpha 命中穿透，Linux 保持窗口可点击。`/_omni/pet` 汇总各工作区，SSE 只发状态变化提示。`--local` 只向已有本机 broker 轻量广播（15 秒租约，不改变执行归属），`OMNI_PET=off` 关闭此广播。`npm run probe:pet` 验证跨工作区、审批/提问、重连快照、独立 CLI 与图像资源。
@@ -260,6 +268,8 @@ for step in 1..maxSteps:
 - 模型/权限浮层统一挂在 body，按输入卡片与视口定位，避免新会话/滚动区裁切；快速窗口打开菜单时通过受信 `omni:bot-popover` IPC 临时借用空间，关闭/隐藏恢复原尺寸，不持久化菜单高度。剪贴板/截图在所有 GUI 输入区使用带 title/aria-label 的 SVG 图标按钮。内置宠物含 `omni` 小猫与 `omni-dog` 小狗，小狗复用状态、注视和互动；内置形象不可删除。
 
 - Web/Electron 输入菜单的 Esc 只关闭当前浮层，下一次 Esc 才隐藏 bot/取消任务；关闭或离开 `@` 时废弃旧查询。输入框宽度变化自动重算草稿高度，设置失败时模型选择与滑条数值/填充/高亮共同回退，宠物对话跨工作区保持专属页面。`node scripts/probe-web-ui.cjs` 使用隔离 Electron DOM 验证这些交互。
+
+- Web/Electron `Cmd+K` 升级统一“搜索一切”面板（保留 `#session-switch-modal`/`#sw-search`/`#sw-list`）：空查询保留最近会话并附推荐命令，非空统一检索会话、命令、设置与工作区文件（`/api/files` 140ms 防抖 + 请求序号/AbortController 防迟到覆盖）；搜索中 Enter 不误发，选中文件只在光标处插入 `@path ` 草稿，需参数命令预填 `/name `，无匹配 Enter 仍新建并发送。Web 补全/快捷键命令目录补齐已核对的 `/copy` `/pwd` `/stop` `/recap` 及后端命令；`node scripts/probe-web-ui.cjs` 46 项与 `scripts/probe-web.ts` F8–F11 验证。
 
 - 宠物跨屏移动累计期望坐标，移动中不按单屏夹回；松手后才选目标屏工作区校正并持久化，避免 AppKit 边缘约束让小步移动卡住。专属对话窗按宠物位置在同屏左右避让，跨屏时跟随，拔屏/显示参数变化时重定位；坐标统一使用 Electron DIP。宠物对话页独立保存当前窗口的草稿/会话，关闭后任务继续，支持历史/新会话/模型权限/截图；原 bot 不被自动显示。Web 以 `petChat=1` 呈现专属样式与统一输入/输出，原生操作仅接受受信的专属窗口 sender。
 

@@ -76,7 +76,8 @@ const HELP_DETAILS = {
   /stop stop the running turn
   /btw side question (read-only tools; --keep keeps the answer in context)
   /vim Vim keybindings
-  /copy copy last assistant reply to clipboard
+  /thinking toggle thinking display (on|off; still saved to .omni/last-thinking.md)
+  /copy copy last reply, code block, or quote (/copy all | code [N] | quote [N] | list)
 
 Sessions:
   /new new session (old file kept)
@@ -245,7 +246,8 @@ Example: cp omni.example.jsonc omni.json then edit as needed.`,
   /stop 停止当前任务
   /btw 旁问（只读工具查证；--keep 将答案留在上下文）
   /vim Vim 键位
-  /copy 复制上一条回复到剪贴板
+  /thinking 展开/收起思考过程显示（on|off；仍写入 .omni/last-thinking.md）
+  /copy 复制上一条回复、代码块或引用（/copy all · code [N] · quote [N] · list）
 
 会话：
   /new 新建会话（旧文件保留）

@@ -32,7 +32,7 @@ import type OpenAI from 'openai';
 import type { ChatCompletionContentPart, ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 
 import { createClient } from '../client.js';
-import { prepareContext, summarizeContext } from '../agent/context.js';
+import { prepareContext, recapConversation, summarizeContext } from '../agent/context.js';
 import { runAgent } from '../agent/loop.js';
 import { EventRecorder } from '../agent/events.js';
 import { generateSessionTitle } from '../agent/title.js';
@@ -1497,6 +1497,35 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       return { lines };
     }
 
+    if (cmd === '/recap') {
+      // /recap：只读摘要当前对话（不压缩、不改历史，仅把摘要按行返回给前端）
+      if (!client) {
+        add('当前未配置可用的模型客户端，无法生成对话摘要。');
+        return { lines };
+      }
+      const hasContent = messages.some((m) => {
+        if (m.role !== 'user' && m.role !== 'assistant') return false;
+        const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+        return text.trim().length > 0;
+      });
+      if (!hasContent) {
+        add('当前对话没有可总结的内容。');
+        return { lines };
+      }
+      let summary: string | null = null;
+      try {
+        summary = await recapConversation(client, model, messages);
+      } catch {
+        summary = null;
+      }
+      if (!summary) {
+        add('生成对话摘要失败，请稍后重试或检查模型配置。');
+        return { lines };
+      }
+      for (const line of summary.split(/\r?\n/)) add(line);
+      return { lines };
+    }
+
     // -- 需要 LLM 的命令（无 client 时提示）--
 
     if (!client) {
@@ -1674,7 +1703,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       if (sub === 'help') {
         add('可用命令：/status（含上下文用量）/context <档位>|默认 /export /diff [--stat|--full] /rewind /doctor /trace /agents');
         add('/model [名称|add] /variants [级别] /permission [档位] /plan /clear /undo /redo /warnings /rollout /hooks');
-        add('/skill (/skills) [find|add|show|create|delete] /compact /review /btw /rename /session /resume /mcp [verbose] /init');
+        add('/skill (/skills) [find|add|show|create|delete] /compact /recap /review /btw /rename /session /resume /mcp [verbose] /init');
         add('/orchestrate /goal /loop /spec /preset /send /memory-apply /fork /compact /plugins list');
         add('/settings help（本帮助）· /settings models [refresh]（模型能力快照）· /settings <面板名>（打开设置面板）');
         return { lines };

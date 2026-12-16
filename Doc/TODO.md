@@ -22,6 +22,8 @@
 
 同日宠物第二轮体验已补充空闲注视/v2 16 向、点击拖动反馈及分级提醒节奏，并新增原创小狗；实施与验收见 `Doc/specs/omni-pet.md` 第 11–12 节。GUI 新会话/快速窗口的模型与权限浮层裁切、采集图标入口已同步修复。
 
+2026-12-16 完成 **Codex 0.177.4 / OpenCode 2.5.1 上游对齐 Batch 1**：TUI `Ctrl+P` 命令面板、Web `Cmd+K` 统一“搜索一切”与命令目录补齐、跨端 `/copy` 目标选择器（整条回复/代码块/引用）、CLI `/thinking`、TUI `/pwd` `/warnings` `/rollout` `/recap` `/stop` 及 Web `/recap` 已落地。审计基线、差距矩阵与后续批次（Statusline/终端标题、Keymap、转录查找/键盘选区、模型 Picker、服务端持久队列/Stash 等）见 `Doc/upstream-alignment-2026-12.md`，验证边界见 `Doc/evolution-log.md` 当日记录。
+
 | 待办项 | 内容 | 详见 |
 |---|---|---|
 | ✅ **/rewind 三模式**（P0-1，已落地） | code-only / conversation-only / both + 恢复前预览确认 + 100 个/30 天滚动上限 | 二·D.1 P0-1 · 三·第五节 |

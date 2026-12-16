@@ -282,6 +282,21 @@ async function main(): Promise<void> {
     const btwUsage = await post(WEB_PORT, '/api/command', { command: '/btw', sessionId: fSid });
     check('F7 /btw 无参数用法提示', btwUsage.status === 200 && (btwUsage.json.lines ?? []).some((l) => l.includes('用法：/btw')), JSON.stringify(btwUsage.json.lines).slice(0, 120));
 
+    /* F8. /recap 只读摘要（不改历史；无内容/生成失败清晰提示） */
+    const histBeforeRecap = await (await fetch(`${BASE}/api/sessions/${fSid}/messages`)).json();
+    const recap = await post(WEB_PORT, '/api/command', { command: '/recap', sessionId: fSid });
+    const recapLines: string[] = recap.json.lines ?? [];
+    check('F8 /recap 返回摘要', recap.status === 200 && recapLines.some((l) => l.includes('摘要')), JSON.stringify(recapLines).slice(0, 160));
+    const histAfterRecap = await (await fetch(`${BASE}/api/sessions/${fSid}/messages`)).json();
+    check('F9 /recap 不改会话历史', JSON.stringify(histAfterRecap.messages) === JSON.stringify(histBeforeRecap.messages), `${(histBeforeRecap.messages ?? []).length} → ${(histAfterRecap.messages ?? []).length}`);
+    const emptyRecapSession = await post(WEB_PORT, '/api/sessions', {});
+    const emptyRecap = await post(WEB_PORT, '/api/command', { command: '/recap', sessionId: emptyRecapSession.json.id });
+    check('F10 /recap 无内容提示清晰', emptyRecap.status === 200 && (emptyRecap.json.lines ?? []).some((l) => l.includes('没有可总结')), JSON.stringify(emptyRecap.json.lines).slice(0, 120));
+    await post(MOCK_PORT, '/__mock/config', { status500: true });
+    const failedRecap = await post(WEB_PORT, '/api/command', { command: '/recap', sessionId: fSid });
+    await post(MOCK_PORT, '/__mock/config', { status500: false });
+    check('F11 /recap 生成失败提示清晰', failedRecap.status === 200 && (failedRecap.json.lines ?? []).some((l) => l.includes('生成对话摘要失败')), JSON.stringify(failedRecap.json.lines).slice(0, 120));
+
     /* G0. 新增只读命令（/warnings /rollout /hooks /skills /plugins，与交互端同源） */
     const gWarn = await post(WEB_PORT, '/api/command', { command: '/warnings', sessionId: fSid });
     check('G0 /warnings 可用', gWarn.status === 200 && (gWarn.json.lines ?? []).some((l) => l.includes('警告')), JSON.stringify(gWarn.json.lines).slice(0, 120));

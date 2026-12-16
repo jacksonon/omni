@@ -31,8 +31,9 @@ import { EventRecorder } from '../agent/events.js';
 import { closeMcpClients, discoverMcpServers, buildMcpTools, mcpInstructionsMessage, type McpServerConfig } from '../tools/mcp.js';
 import { setTerminalTitle } from '../ui.js';
 import { resolveContextLimit } from '../config/model-context.js';
-import { applyContextLimitChoice, filterTuiCommandPanelLines, handleMenuKey, mcpServerDetailLines, pushSkillShow, runCommand as runLocalCommand, scheduleCmdPanelAutoClose, taskDetailLines, type TuiCommandContext } from './commands.js';
+import { applyContextLimitChoice, createCommandPalette, filterTuiCommandPanelLines, handleMenuKey, mcpServerDetailLines, pushSkillShow, runCommand as runLocalCommand, scheduleCmdPanelAutoClose, taskDetailLines, type TuiCommandContext } from './commands.js';
 import { matchShortcutKey } from './shortcuts.js';
+import { handlePaletteKey, isPaletteToggleKey, type PaletteEntry } from './palette.js';
 import { persistLanguageToConfig, persistModelDefaultToConfig, persistReasoningEffortToConfig, persistVariantToConfig } from '../config/write.js';
 
 function findProviderForModel(endpoints: ModelEndpoint[], model: string): string | undefined {
@@ -50,8 +51,16 @@ import { pickRemoteMenu } from './commands-menus.js';
 
 /** 纯 TUI 本地的命令与开关，共享模式下也在当前进程执行（避免误走 Web 提示）。 */
 export function isLocalTuiCommand(command: string): boolean {
-  return /^\/(exit|quit|theme|vim|thinking|settings)(\s|$)/.test(command.trim());
+  // /copy 写的是当前终端本地剪贴板：共享 Server 模式也不能转发到服务端。
+  // /pwd /warnings /rollout /stop /recap 保持现有共享模式远端转发（其中 /stop 由 runRemoteCommand 处理）。
+  return /^\/(exit|quit|theme|vim|thinking|settings|copy)(\s|$)/.test(command.trim());
 }
+
+/**
+ * 运行中必须延迟到当前回合结束再执行的会话/历史变更命令。
+ * 输入框提交与 Ctrl+P 命令面板共用同一判定，保证排队语义一致。
+ */
+const RUNNING_DEFERRED_COMMANDS = /^\/(clear|new|session|resume|fork|compact|rewind|undo)(?:\s|$)/i;
 
 async function executeRemoteTuiCommand(
   remote: NonNullable<RunOptions['remote']>,
@@ -531,9 +540,28 @@ export async function runTuiInteractive(
       state.askKeyJustConsumed = false;
       return;
     }
+    // 全局命令面板（Ctrl+P）：打开期间拥有全部按键输入权。可打印字符/Backspace/
+    // 方向键/PgUp/PgDn/Enter/Esc/Ctrl+U/Ctrl+P 等全部由纯状态机消费并 preventDefault，
+    // 主输入框草稿与光标原样保留；审批/提问 handler 已先 consume（defaultPrevented）。
+    if (state.palette && !state.approval && !state.ask) {
+      const action = handlePaletteKey(state.palette, key);
+      key.preventDefault();
+      if (action.kind === 'close') {
+        state.palette = null;
+        input.focus();
+      } else if (action.kind === 'select') {
+        const entry = action.entry;
+        // 必须先关 palette 再执行：/model、/settings 等会再开菜单，不能叠层或残留旧命中表。
+        state.palette = null;
+        input.focus();
+        state.paletteExecute?.(entry);
+      }
+      paintNow();
+      return;
+    }
     // Ctrl+X 前缀快捷键（opencode 风格，见 shortcuts.ts）：前缀激活时下一个按键
     // 触发绑定动作（t 主题 / p 权限 / m 模型 / v 级别 / s 设置 / l 计划 / h 思考 /
-    // u 撤销 / r 重做 / c 清空 / ? 帮助）——执行与手输斜杠命令等价的 runCommand；
+    // u 撤销 / r 重做 / c 清空 / y 复制 / ? 帮助）——执行与手输斜杠命令等价的 runCommand；
     // Esc 取消前缀；未绑定键取消前缀并放行给输入框（继续输入即返回）。
     if (state.shortcutPrefix) {
       const cmd = matchShortcutKey(key);
@@ -568,7 +596,7 @@ export async function runTuiInteractive(
     }
     // Ctrl+X 进入前缀（无模态浮层时；ask 提问面板由 onAskKey 先消费按键，避免冲突）：
     // 状态栏显示绑定键提示，再按一次绑定键触发 / 再按 Esc/其它键取消。
-    if (key.ctrl && key.name === 'x' && !state.menu && !state.ask && !state.cmdPanel) {
+    if (key.ctrl && key.name === 'x' && !state.menu && !state.palette && !state.ask && !state.approval && !state.cmdPanel) {
       state.shortcutPrefix = true;
       state.status = t(state.language, 'shortcut.hint');
       key.preventDefault();
@@ -629,6 +657,19 @@ export async function runTuiInteractive(
         paintDeferred(); // 放行按键（如 / 或 @）在输入框生效后再刷一帧以弹出联想/提及
       }
       // 滚动位置由 cmdPanelRows 在渲染时 clamp 到合法区间（回写 panel.scroll）
+      paintNow();
+      return;
+    }
+    // Ctrl+P 打开全局命令面板（对标 OpenCode / Codex）：放在 Ctrl+X、menu、cmdPanel
+    // 分支之后——原 Ctrl+X 行为不变，菜单/命令输出面板打开时不抢键；审批/提问已先消费。
+    if (isPaletteToggleKey(key) && !state.menu && !state.cmdPanel && !state.ask && !state.approval) {
+      state.palette = createCommandPalette();
+      state.shortcutPrefix = false;
+      state.cmdSuggest = null;
+      state.mention = null;
+      state.pendingSelected = -1;
+      input.focus();
+      key.preventDefault();
       paintNow();
       return;
     }
@@ -842,10 +883,45 @@ export async function runTuiInteractive(
     state.askResolve?.(null);
     state.menu?.resolve?.(null);
     state.menu = null;
+    state.copyTargets = null;
+    state.palette = null;
     state.cancelRun?.();
     out.cancelVisuals();
     cancelWaitSubmit?.();
   });
+
+  /**
+   * 命令面板选中执行（键盘 Enter 与鼠标点击共用）：
+   *   · 与手输 / Ctrl+X 走同一 runCommand（含共享 Server 转发）；
+   *   · 运行中命中现有延迟命令集合 → 沿用 pending 队列，不绕过当前回合；
+   *   · /exit 返回 'exit' 时与手输路径一致：运行中标记后本轮结束退出，空闲时唤醒 waitForSubmit。
+   */
+  const executePaletteCommand = (entry: PaletteEntry): void => {
+    const command = entry.command;
+    if (state.running && RUNNING_DEFERRED_COMMANDS.test(command)) {
+      enqueuePending(state, 'queue', command);
+      void session.paint().catch(() => {});
+      return;
+    }
+    const c = shortcutCtx;
+    if (!c) return;
+    void runCommand(c, command)
+      .then((result) => {
+        if (result === 'exit') {
+          exitRequested = true;
+          cancelWaitSubmit?.();
+        }
+        return session.paint();
+      })
+      .catch((err) => {
+        pushLine(state, {
+          kind: 'warn',
+          text: tf(state.language, 'meta.cmdError', { msg: (err as Error)?.message ?? String(err) }),
+        });
+        return session.paint();
+      });
+  };
+  state.paletteExecute = executePaletteCommand;
 
   try {
     input.focus();
@@ -1256,7 +1332,7 @@ export async function runTuiInteractive(
         }
         if (t.startsWith('/')) {
           input.setText('');
-          if (/^\/(clear|new|session|resume|fork|compact|rewind|undo)(?:\s|$)/i.test(t)) {
+          if (RUNNING_DEFERRED_COMMANDS.test(t)) {
             enqueuePending(state, m, t);
             void session.paint().catch(() => {});
             return;
@@ -1354,6 +1430,8 @@ export async function runTuiInteractive(
     }
   } finally {
     clearInterval(bannerAnimTimer); // 退出交互：停掉横幅动画定时器（setInterval 会拖住进程退出）
+    state.palette = null;
+    state.paletteExecute = undefined;
     unsubKey();
     unsubExit?.();
   }

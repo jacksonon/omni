@@ -44,7 +44,8 @@ import {
   removeSkill,
   runSkillsCli,
 } from '../agent/skill.js';
-import { summarizeContext } from '../agent/context.js';
+import { recapConversation, summarizeContext } from '../agent/context.js';
+import { extractCopyTargets, type CopyTarget } from '../agent/copy-targets.js';
 import { runGoal, runOrchestrate } from '../agent/orchestrate.js';
 import { collectDiff, detectCheckCommand, reviewCode, captureCommand } from '../agent/review.js';
 import {
@@ -52,9 +53,11 @@ import {
   doctorReport,
   exportSession,
   fullStatusReport,
+  lastAssistantText,
   memoryFilesFromMessages,
   usageReport,
 } from '../agent/report.js';
+import { sessionWarnings } from '../agent/warnings.js';
 import {
   findSessionCandidates,
   listSessions,
@@ -77,10 +80,11 @@ import { autoFillLimit, CONTEXT_K_TIERS, describeModelContextWindow, formatToken
 import { describeModelIntelligence } from '../config/model-pricing.js';
 import type { ModelEndpoint } from '../client.js';
 import { EventRecorder } from '../agent/events.js';
-import { setTerminalTitle } from '../ui.js';
-import { openCmdPanel, pushCmdLine, pushLine, type TuiLine, type TuiState, type TuiThemeMode } from './state.js';
+import { copyTextToClipboard, setTerminalTitle } from '../ui.js';
+import { openCmdPanel, pushCmdLine, pushLine, pushToast, type TuiLine, type TuiState, type TuiThemeMode } from './state.js';
+import { createPalette, type PaletteEntry, type TuiPalette } from './palette.js';
 import { formatSubagentLine, hydrateRegistryFromSession, subagentStatusLabel, type SubagentRecord } from '../agent/subagent-registry.js';
-import { t, tf, TUI_LANG_LABELS, TUI_LANGS } from './i18n.js';
+import { t, tf, TUI_LANG_LABELS, TUI_LANGS, type TuiLang } from './i18n.js';
 import {
   applyContextLimitChoice,
   openContextMenu,
@@ -317,6 +321,15 @@ function toggleGlobalBoolCommand(
   if (!res.ok) pushCmdLine(ctx.state, { kind: 'warn', text: res.message });
   ctx.state.schedulePaint?.();
   return next;
+}
+
+/** /copy 选择器中的目标标签（语言 + 序号 + 字符数由调用方追加）。 */
+function copyMenuLabel(lang: TuiLang, target: CopyTarget): string {
+  if (target.kind === 'reply') return t(lang, 'copy.reply');
+  if (target.kind === 'quote') return tf(lang, 'copy.quote', { n: target.index });
+  return target.language
+    ? tf(lang, 'copy.codeLang', { lang: target.language, n: target.index })
+    : tf(lang, 'copy.code', { n: target.index });
 }
 
 /** 命令注册表：新增命令在这里登记（interactive.ts 按此分发） */
@@ -1849,6 +1862,184 @@ export const TUI_COMMANDS: TuiCommand[] = [
       ctx.messages.push({ role: 'system', content: `[已执行 /redo] ${msg}。` });
     },
   },
+  {
+    name: 'copy',
+    description: '复制最近模型回复的整条回复、代码块或引用',
+    descriptionEn: 'Copy the last assistant reply, code blocks, or quotes',
+    run: (ctx) => {
+      const rawArgs = (ctx.args ?? '').trim();
+      const reply = lastAssistantText(ctx.messages);
+      if (!reply.trim()) {
+        pushCmdLine(ctx.state, { kind: 'warn', text: '没有可复制的模型回复' });
+        return;
+      }
+      const targets = extractCopyTargets(reply);
+      const replyTarget = targets.find((target) => target.kind === 'reply');
+      if (!replyTarget) {
+        pushCmdLine(ctx.state, { kind: 'warn', text: '没有可复制的模型回复' });
+        return;
+      }
+      const usage = '用法：/copy [all | code [N] | quote [N] | list]';
+      const args = rawArgs ? rawArgs.split(/\s+/) : [];
+      const action = args[0]?.toLowerCase() ?? '';
+      const targetName = (target: CopyTarget): string =>
+        target.kind === 'reply' ? '上一条回复' : target.label;
+      const copySelected = (target: CopyTarget): void => {
+        const name = targetName(target);
+        if (target.text.length === 0) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `${name}为空，未修改剪贴板` });
+          return;
+        }
+        (ctx.state.copyText ?? copyTextToClipboard)(target.text);
+        pushCmdLine(ctx.state, { kind: 'meta', text: `已复制到剪贴板：${name}（${target.chars} 字符）` });
+        pushToast(ctx.state, t(ctx.state.language, 'toast.copied'), 'success');
+        scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+      };
+      const pickCopyTarget = (candidates: CopyTarget[]): void => {
+        ctx.state.copyTargets = candidates;
+        ctx.state.menu = {
+          id: 'copy',
+          title: t(ctx.state.language, 'copy.menuTitle'),
+          options: candidates.map((target) => ({
+            label: `${copyMenuLabel(ctx.state.language, target)} · ${tf(ctx.state.language, 'copy.chars', { n: target.chars })}`,
+            value: target.id,
+          })),
+          selectedIndex: 0,
+          currentValue: '',
+          scrollTop: 0,
+        };
+      };
+
+      if (!action) {
+        if (targets.length > 1) pickCopyTarget(targets);
+        else copySelected(replyTarget);
+        return;
+      }
+      if (action === 'all' && args.length === 1) {
+        copySelected(replyTarget);
+        return;
+      }
+      if (action === 'list' && args.length === 1) {
+        pushCmdLine(ctx.state, { kind: 'meta', text: `可复制目标（${targets.length} 个）：` });
+        targets.forEach((target, i) => {
+          pushCmdLine(ctx.state, { kind: 'meta', text: `  ${i + 1}. ${target.label}（${target.chars} 字符）` });
+        });
+        return;
+      }
+      if (action === 'code' || action === 'quote') {
+        const noun = action === 'code' ? '代码块' : '引用';
+        if (args.length > 2) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `参数过多。${usage}` });
+          return;
+        }
+        const kindTargets = targets.filter((target) => target.kind === action);
+        if (args.length === 2) {
+          const rawIndex = args[1]!;
+          if (!/^[1-9]\d*$/.test(rawIndex) || !Number.isSafeInteger(Number(rawIndex))) {
+            pushCmdLine(ctx.state, { kind: 'warn', text: `「/copy ${action} ${rawIndex}」的序号无效：请使用从 1 开始的正整数。${usage}` });
+            return;
+          }
+          const target = kindTargets[Number(rawIndex) - 1];
+          if (!target) {
+            pushCmdLine(ctx.state, {
+              kind: 'warn',
+              text: kindTargets.length === 0
+                ? `上一条回复中没有${noun}（/copy list 查看）`
+                : `/copy ${action} ${rawIndex} 超出范围：上一条回复共有 ${kindTargets.length} 个${noun}（/copy list 查看）`,
+            });
+            return;
+          }
+          copySelected(target);
+          return;
+        }
+        if (kindTargets.length === 0) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `上一条回复中没有${noun}（/copy list 查看）` });
+        } else if (kindTargets.length === 1) {
+          copySelected(kindTargets[0]!);
+        } else {
+          pickCopyTarget(kindTargets);
+        }
+        return;
+      }
+      pushCmdLine(ctx.state, { kind: 'warn', text: `未知的 /copy 参数「${rawArgs}」。${usage}` });
+    },
+  },
+  {
+    name: 'pwd',
+    description: '显示当前工作目录',
+    descriptionEn: 'Show current working directory',
+    run: (ctx) => {
+      pushCmdLine(ctx.state, { kind: 'answer', text: ctx.state.cwd || process.cwd() });
+    },
+  },
+  {
+    name: 'warnings',
+    description: '查看本会话保留的警告（MCP/信任/网络降级）',
+    descriptionEn: 'Show retained session warnings (MCP/trust/network)',
+    run: (ctx) => {
+      const kept = sessionWarnings();
+      if (kept.length === 0) {
+        pushCmdLine(ctx.state, { kind: 'meta', text: '本会话暂无警告（MCP/信任/网络降级会保留在这里）。' });
+        return;
+      }
+      pushCmdLine(ctx.state, { kind: 'meta', text: `会话警告（${kept.length} 条）：` });
+      for (const w of kept) pushCmdLine(ctx.state, { kind: 'warn', text: `· [${w.source}] ${w.message}` });
+    },
+  },
+  {
+    name: 'rollout',
+    description: '显示当前会话文件路径',
+    descriptionEn: 'Show current session file path',
+    run: (ctx) => {
+      const sp = ctx.runOpts?.sessionPath ?? ctx.sessionPath;
+      pushCmdLine(ctx.state, { kind: 'answer', text: sp ? `当前会话文件：${sp}` : '当前无会话文件。' });
+    },
+  },
+  {
+    name: 'recap',
+    description: '总结当前对话（只读，不压缩、不改历史）',
+    descriptionEn: 'Summarize the conversation (read-only)',
+    run: async (ctx) => {
+      if (!ctx.client || !ctx.model) {
+        pushCmdLine(ctx.state, { kind: 'warn', text: '/recap 需要 LLM 客户端（当前环境不可用）' });
+        return;
+      }
+      const hasContent = ctx.messages.some((m) => {
+        if (m.role !== 'user' && m.role !== 'assistant') return false;
+        const text = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
+        return text.trim().length > 0;
+      });
+      if (!hasContent) {
+        pushCmdLine(ctx.state, { kind: 'warn', text: '当前会话暂无可总结的对话内容' });
+        return;
+      }
+      pushCmdLine(ctx.state, { kind: 'meta', text: '正在生成会话回顾…' });
+      await ctx.session.paint().catch(() => {});
+      const summary = await recapConversation(ctx.client, ctx.model, ctx.messages).catch(() => null);
+      if (!summary) {
+        pushCmdLine(ctx.state, { kind: 'warn', text: '会话回顾生成失败（模型未返回内容，请稍后重试）' });
+        return;
+      }
+      for (const line of summary.split(/\r?\n/)) {
+        pushCmdLine(ctx.state, { kind: 'answer', text: line });
+      }
+    },
+  },
+  {
+    name: 'stop',
+    description: '停止当前运行中的任务',
+    descriptionEn: 'Stop the currently running task',
+    run: (ctx) => {
+      if (ctx.state.running && ctx.state.cancelRun) {
+        ctx.state.cancelRun();
+        pushCmdLine(ctx.state, { kind: 'meta', text: '已请求停止当前任务…' });
+        pushToast(ctx.state, t(ctx.state.language, 'toast.stopping'), 'info');
+        scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+      } else {
+        pushCmdLine(ctx.state, { kind: 'meta', text: '（当前没有正在执行的任务）' });
+      }
+    },
+  },
 ];
 
 /** 按名称（含别名）查找命令，未找到返回 undefined */
@@ -1864,6 +2055,7 @@ const COMMAND_GROUPS: Record<string, CommandGroupId> = {
   session: 'session', resume: 'session', fork: 'session', send: 'session', clear: 'session',
   compact: 'session', rename: 'session', export: 'session', status: 'session', usage: 'session', context: 'session',
   rewind: 'session', undo: 'session', redo: 'session', diff: 'session',
+  copy: 'session', pwd: 'session', warnings: 'session', rollout: 'session', recap: 'session', stop: 'session',
   model: 'model', variants: 'model',
   agents: 'agent', orchestrate: 'agent', goal: 'agent', skill: 'agent',
   plan: 'agent', thinking: 'agent', review: 'agent', btw: 'agent', spec: 'agent',
@@ -1893,6 +2085,36 @@ export function commandSuggestions(query: string): TuiCommand[] {
     .map((c, i) => ({ c, i }))
     .sort((a, b) => rank(a.c) - rank(b.c) || a.i - b.i)
     .map(({ c }) => c);
+}
+
+/**
+ * 全局命令面板条目：唯一事实源 = TUI_COMMANDS（不要维护第二份命令名/描述表）。
+ * 默认顺序按 COMMAND_GROUP_ORDER 分组 + 组内注册顺序稳定排列；查询时的子串/模糊
+ * 匹配与相关性排序由 palette.ts 的 filterPaletteEntries 负责。
+ */
+export function commandPaletteEntries(): PaletteEntry[] {
+  const ranked = TUI_COMMANDS.map((cmd, index) => {
+    const entry: PaletteEntry = {
+      name: cmd.name,
+      command: `/${cmd.name}`,
+      description: cmd.description,
+      ...(cmd.descriptionEn ? { descriptionEn: cmd.descriptionEn } : {}),
+      aliases: cmd.aliases ? [...cmd.aliases] : [],
+      group: commandGroup(cmd),
+    };
+    return { entry, index };
+  });
+  ranked.sort((a, b) => {
+    const ga = COMMAND_GROUP_ORDER.indexOf(a.entry.group);
+    const gb = COMMAND_GROUP_ORDER.indexOf(b.entry.group);
+    return ga - gb || a.index - b.index;
+  });
+  return ranked.map(({ entry }) => entry);
+}
+
+/** 打开命令面板时的初始状态（空查询，保留全部命令的稳定分组顺序） */
+export function createCommandPalette(): TuiPalette {
+  return createPalette(commandPaletteEntries());
 }
 
 /** 模型菜单条目：label 附元数据摘要（上下文/输出上限），value = 切换名 */

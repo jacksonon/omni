@@ -26,6 +26,7 @@ import { CONTENT_PAD, STREAM_CURSOR, colToChar, fitCount, formatCompact, formatT
 import { visualWidth } from './width.js';
 import { isLightTheme, themeColor, themeFor, type TuiTheme } from './theme.js';
 import { SPINNER_FRAMES, type CmdPanel, type TuiLineKind, type TuiMenu, type TuiState, type ToolStatus } from './state.js';
+import { clampPaletteSelection, type PaletteEntry, type TuiPalette } from './palette.js';
 
 /** 行样式（对应 createTextAttributes 的字段） */
 export interface RowStyle {
@@ -466,6 +467,154 @@ export function menuPanelRows(
     });
   }
   rows.push({ text: flatPanelLine(t(lang, 'menu.hint'), contentWidth), style: { dim: true } });
+  return rows;
+}
+
+/** 搜索框末尾保留截断（窄屏优先显示刚输入的尾部，前部以 … 省略） */
+function fitTail(text: string, width: number): string {
+  if (width <= 0) return '';
+  if (visualWidth(text) <= width) return text;
+  if (width === 1) return '…';
+  const chars = [...text];
+  let cols = 1; // 前导省略号
+  const tail: string[] = [];
+  for (let i = chars.length - 1; i >= 0; i--) {
+    const w = visualWidth(chars[i]!);
+    if (cols + w > width) break;
+    cols += w;
+    tail.push(chars[i]!);
+  }
+  return `…${tail.reverse().join('')}`;
+}
+
+/** 按显示列右补空格到指定宽度（已超宽则原样返回） */
+function padDisplay(text: string, width: number): string {
+  const w = visualWidth(text);
+  return w >= width ? text : text + ' '.repeat(width - w);
+}
+
+/** 命令面板搜索行：始终展示输入焦点符 ▏；查询超宽时保留尾部便于继续编辑 */
+function paletteSearchRow(palette: TuiPalette, contentWidth: number, lang: TuiLang): Row {
+  const usable = Math.max(1, contentWidth - 1); // flatPanelLine 行首占 1 列
+  const prefix = `${t(lang, 'palette.searchLabel')}  `;
+  const cursor = '▏';
+  const avail = Math.max(1, usable - visualWidth(prefix) - visualWidth(cursor));
+  if (palette.query === '') {
+    const placeholder = truncateToWidth(t(lang, 'palette.searchPlaceholder'), avail);
+    return {
+      text: flatPanelLine(`${prefix}${placeholder}${cursor}`, contentWidth),
+      style: { dim: true },
+    };
+  }
+  return {
+    text: flatPanelLine(`${prefix}${fitTail(palette.query, avail)}${cursor}`, contentWidth),
+    style: { bold: true },
+  };
+}
+
+/** 单条命令行：命令名 + 清晰分组徽标 + 描述；宽屏对齐列，窄屏优先保留命令名/分组/描述截断 */
+function paletteItemText(
+  entry: PaletteEntry,
+  selected: boolean,
+  lang: TuiLang,
+  usable: number,
+  aligned: { nameWidth: number; badgeWidth: number } | null,
+): string {
+  const cursor = selected ? '› ' : '  ';
+  const fullName = `/${entry.name}`;
+  const badge = `[${t(lang, `cmdgroup.${entry.group}`)}]`;
+  const desc = lang === 'en' ? (entry.descriptionEn ?? entry.description) : entry.description;
+  if (aligned) {
+    let text = `${cursor}${padDisplay(fullName, aligned.nameWidth)} ${padDisplay(badge, aligned.badgeWidth)}  `;
+    const descBudget = usable - visualWidth(text);
+    if (descBudget > 0) text += truncateToWidth(desc, descBudget);
+    return text;
+  }
+  let text = cursor;
+  let left = usable - visualWidth(cursor);
+  const name = truncateToWidth(fullName, Math.max(0, left));
+  text += name;
+  left -= visualWidth(name);
+  if (left >= 2) {
+    const shownBadge = truncateToWidth(badge, Math.max(0, left - 1));
+    if (shownBadge && visualWidth(shownBadge) + 1 <= left) {
+      text += ` ${shownBadge}`;
+      left -= visualWidth(shownBadge) + 1;
+    }
+  }
+  if (left >= 5 && desc) {
+    const shownDesc = truncateToWidth(desc, left - 2);
+    if (shownDesc) text += `  ${shownDesc}`;
+  }
+  return text;
+}
+
+/**
+ * 全局命令面板行（Ctrl+P）：复用 menuOverlay 的扁平面板/配色，不另起视觉体系。
+ * 行结构：顶部留白 + 标题/计数 + 搜索行 + [上滚动提示] + 命令行* + [下滚动提示] + 操作提示。
+ * maxRows 是面板内部总行数预算（含搜索/提示，不含左侧竖线），默认最多 18 行；
+ * 结果超长时按窗口滚动并回写 palette.window/scrollTop，row.menuIdx = results 下标。
+ */
+export function palettePanelRows(
+  palette: TuiPalette,
+  contentWidth: number,
+  lang: TuiLang = 'zh',
+  maxRows = 18,
+): Row[] {
+  const usable = Math.max(1, contentWidth - 1); // flatPanelLine 行首留 1 列
+  const total = palette.results.length;
+  const budget = Math.max(5, maxRows);
+  const fixed = 4; // 顶部留白 + 标题 + 搜索行 + 底部操作提示
+  const resultCapacity = Math.max(1, budget - fixed);
+  let win = 0;
+  if (total > 0) {
+    win = Math.min(total, resultCapacity);
+    if (total > win && resultCapacity >= 3) {
+      // 需要滚动时预留上下各一行提示（最多 2 行），避免提示挤掉输入区
+      win = Math.min(total, Math.max(1, resultCapacity - 2));
+    }
+  }
+  palette.window = win;
+  clampPaletteSelection(palette);
+
+  const header = `${t(lang, 'palette.title')}  ${total}/${palette.entries.length}`;
+  const rows: Row[] = [
+    { text: ' ', style: {} },
+    { text: flatPanelLine(header, contentWidth), style: { fg: 'cyan', bold: true } },
+    paletteSearchRow(palette, contentWidth, lang),
+  ];
+  if (total === 0) {
+    rows.push({ text: flatPanelLine(t(lang, 'palette.empty'), contentWidth), style: { dim: true } });
+    rows.push({ text: flatPanelLine(t(lang, 'palette.hint'), contentWidth), style: { dim: true } });
+    return rows;
+  }
+
+  const top = palette.scrollTop;
+  const above = top;
+  const below = Math.max(0, total - (top + win));
+  const hintsEnabled = resultCapacity >= 3;
+  if (hintsEnabled && above > 0) {
+    rows.push({ text: flatPanelLine(tf(lang, 'palette.moreAbove', { n: above }), contentWidth), style: { dim: true } });
+  }
+  const visible = palette.results.slice(top, top + win);
+  const maxName = Math.max(...visible.map((e) => visualWidth(`/${e.name}`)));
+  const maxBadge = Math.max(...visible.map((e) => visualWidth(`[${t(lang, `cmdgroup.${e.group}`)}]`)));
+  const aligned = usable >= 44 && usable >= 2 + maxName + 1 + maxBadge + 8
+    ? { nameWidth: maxName, badgeWidth: maxBadge }
+    : null;
+  for (let k = top; k < top + win; k++) {
+    const entry = palette.results[k]!;
+    const selected = k === palette.selectedIndex;
+    rows.push({
+      text: flatPanelLine(paletteItemText(entry, selected, lang, usable, aligned), contentWidth),
+      style: selected ? { fg: 'cyan', bold: true } : {},
+      menuIdx: k,
+    });
+  }
+  if (hintsEnabled && below > 0) {
+    rows.push({ text: flatPanelLine(tf(lang, 'palette.moreBelow', { n: below }), contentWidth), style: { dim: true } });
+  }
+  rows.push({ text: flatPanelLine(t(lang, 'palette.hint'), contentWidth), style: { dim: true } });
   return rows;
 }
 

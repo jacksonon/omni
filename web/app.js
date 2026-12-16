@@ -459,13 +459,41 @@ const I18N_ZH = {
   'shortcut.restoreConfirm': '恢复全部默认快捷键？',
   'shortcut.cheatsheetTitle': '快捷键速查表',
   'shortcut.cheatsheetHint': '可在 设置 → 快捷键 重新绑定',
-  'shortcut.switchTitle': '切换会话',
-  'shortcut.switchPlaceholder': '搜索会话，无匹配时 Enter 新建…',
-  'shortcut.switchEmpty': '无匹配会话 · Enter 新建',
+  'shortcut.switchTitle': '搜索一切',
+  'shortcut.switchSub': '会话 · 命令 · 文件 · 设置',
+  'shortcut.switchPlaceholder': '搜索会话、命令、文件或设置… 无匹配时 Enter 新建',
+  'shortcut.switchEmpty': '无匹配结果 · Enter 新建会话并发送',
+  'shortcut.switchHintNav': '选择',
+  'shortcut.switchHintEnter': '执行 / 无匹配新建',
+  'shortcut.switchHintArgs': '需参数命令会预填',
+  'shortcut.switchHintEsc': '关闭',
   'shortcut.newSession': '新建会话',
   'shortcut.newSessionDesc': '创建新会话（运行中也可用，不打断当前任务）',
-  'shortcut.sessionSwitch': '会话快速切换',
-  'shortcut.sessionSwitchDesc': '弹出会话切换面板：输入过滤，无匹配时 Enter 新建',
+  'shortcut.sessionSwitch': '搜索一切',
+  'shortcut.sessionSwitchDesc': '打开统一搜索面板：会话、斜杠命令、文件、设置；无匹配时 Enter 新建会话',
+  'palette.groupSessions': '会话',
+  'palette.groupCommands': '命令',
+  'palette.groupRecommended': '推荐命令',
+  'palette.groupFiles': '文件',
+  'palette.groupSettings': '设置',
+  'palette.loadingFiles': '正在搜索文件…',
+  'palette.fileSearchFailed': '文件搜索失败',
+  'palette.noResults': '无匹配结果',
+  'palette.noResultsCreate': '无匹配结果 · Enter 新建会话并发送「{q}」',
+  'palette.noData': '暂无可搜索内容',
+  'palette.current': '当前',
+  'palette.kindSession': '会话',
+  'palette.kindCommand': '命令',
+  'palette.kindFile': '文件',
+  'palette.kindDir': '目录',
+  'palette.kindSetting': '设置',
+  'palette.needsArg': '预填参数',
+  'palette.resultsLabel': '搜索结果',
+  'palette.noReply': '没有可复制的回复',
+  'palette.noCwd': '当前工作目录不可用',
+  'palette.noRunning': '当前没有正在运行的任务',
+  'palette.stopped': '已停止当前任务',
+  'palette.aboutDesc': '版本、服务地址、账号与可用工具',
   'shortcut.sessionActions': '会话操作菜单',
   'shortcut.sessionActionsDesc': '分叉 / 导出 / 检查点 / 重命名 / 删除',
   'shortcut.stopTask': '停止当前任务',
@@ -971,13 +999,41 @@ const I18N_EN = {
   'shortcut.restoreConfirm': 'Restore all default shortcuts?',
   'shortcut.cheatsheetTitle': 'Keyboard shortcuts',
   'shortcut.cheatsheetHint': 'Rebind in Settings → Shortcuts',
-  'shortcut.switchTitle': 'Switch session',
-  'shortcut.switchPlaceholder': 'Search sessions; Enter creates a new one when no match…',
-  'shortcut.switchEmpty': 'No matching session · Enter to create',
+  'shortcut.switchTitle': 'Search everything',
+  'shortcut.switchSub': 'Sessions · Commands · Files · Settings',
+  'shortcut.switchPlaceholder': 'Search sessions, commands, files, settings… Enter creates when nothing matches',
+  'shortcut.switchEmpty': 'No matches · Enter starts a new session and sends',
+  'shortcut.switchHintNav': 'Navigate',
+  'shortcut.switchHintEnter': 'Run / create if empty',
+  'shortcut.switchHintArgs': 'Args are prefilled',
+  'shortcut.switchHintEsc': 'Close',
   'shortcut.newSession': 'New session',
   'shortcut.newSessionDesc': 'Create a new session (works while running)',
-  'shortcut.sessionSwitch': 'Quick session switch',
-  'shortcut.sessionSwitchDesc': 'Open the session switcher; filter to pick, Enter to create when no match',
+  'shortcut.sessionSwitch': 'Search everything',
+  'shortcut.sessionSwitchDesc': 'Open the unified search palette for sessions, slash commands, files, and settings; Enter creates a session when nothing matches',
+  'palette.groupSessions': 'Sessions',
+  'palette.groupCommands': 'Commands',
+  'palette.groupRecommended': 'Suggested commands',
+  'palette.groupFiles': 'Files',
+  'palette.groupSettings': 'Settings',
+  'palette.loadingFiles': 'Searching files…',
+  'palette.fileSearchFailed': 'File search failed',
+  'palette.noResults': 'No matches',
+  'palette.noResultsCreate': 'No matches · Enter to start a new session with "{q}"',
+  'palette.noData': 'Nothing to search yet',
+  'palette.current': 'Current',
+  'palette.kindSession': 'Session',
+  'palette.kindCommand': 'Command',
+  'palette.kindFile': 'File',
+  'palette.kindDir': 'Folder',
+  'palette.kindSetting': 'Setting',
+  'palette.needsArg': 'Prefill args',
+  'palette.resultsLabel': 'Search results',
+  'palette.noReply': 'No reply to copy',
+  'palette.noCwd': 'Working directory is unavailable',
+  'palette.noRunning': 'No task is currently running',
+  'palette.stopped': 'Stopped the current task',
+  'palette.aboutDesc': 'Version, server, account and available tools',
   'shortcut.sessionActions': 'Session actions',
   'shortcut.sessionActionsDesc': 'Fork / export / checkpoints / rename / delete',
   'shortcut.stopTask': 'Stop current task',
@@ -1140,6 +1196,7 @@ function applyLanguage(lang) {
   document.querySelectorAll('[data-i18n]').forEach((n) => { n.textContent = t(n.dataset.i18n); });
   document.querySelectorAll('[data-i18n-placeholder]').forEach((n) => { n.placeholder = t(n.dataset.i18nPlaceholder); });
   document.querySelectorAll('[data-i18n-title]').forEach((n) => { n.title = t(n.dataset.i18nTitle); });
+  document.querySelectorAll('[data-i18n-aria-label]').forEach((n) => { n.setAttribute('aria-label', t(n.dataset.i18nAriaLabel)); });
   const scrollBtn = $('#btn-scroll-bottom');
   if (scrollBtn) scrollBtn.setAttribute('aria-label', t('shortcut.scrollBottom'));
   updateStatusText();
@@ -1151,6 +1208,9 @@ function applyLanguage(lang) {
   renderThemeOptions(state.status?.webTheme || getStoredTheme() || 'system');
   renderShortcutsSettings();
   renderLangOptions(); // 设置 · 通用语言分段（中文/English，与主题分段同风格）
+  if ($('#session-switch-modal') && !$('#session-switch-modal').classList.contains('hidden')) {
+    renderSessionSwitch({ preserveSelection: true });
+  }
   const aboutLang = $('#about-language');
   if (aboutLang) aboutLang.textContent = state.language === 'en' ? 'English' : '中文';
   return state.language;
@@ -2855,20 +2915,18 @@ $('#btn-close-sc').addEventListener('click', () => $('#shortcuts-modal').classLi
 $('#shortcuts-modal').addEventListener('click', (e) => { if (e.target === $('#shortcuts-modal')) $('#shortcuts-modal').classList.add('hidden'); });
 // ⌘/ 速查表可搜索：输入即过滤（按功能名/描述/分组/绑定键），点击条目跳到 设置 → 快捷键 对应项
 $('#sc-search').addEventListener('input', (e) => { scFilter = e.target.value; openCheatsheet(); });
-$('#sw-search').addEventListener('input', (e) => { swFilter = e.target.value; swSelIdx = 0; renderSessionSwitch(); });
+$('#sw-search').addEventListener('input', (e) => {
+  swFilter = e.target.value;
+  swSelIdx = 0;
+  scheduleSwFileSearch();
+  renderSessionSwitch();
+});
 $('#sw-search').addEventListener('keydown', (e) => {
   if (e.isComposing || e.keyCode === 229) return;
-  if (e.key === 'ArrowDown') { e.preventDefault(); swSelIdx = Math.min(swSelIdx + 1, Math.max(swItems.length - 1, 0)); renderSessionSwitch(); }
-  else if (e.key === 'ArrowUp') { e.preventDefault(); swSelIdx = Math.max(swSelIdx - 1, 0); renderSessionSwitch(); }
-  else if (e.key === 'Enter') {
-    e.preventDefault();
-    const s = swItems[swSelIdx];
-    if (s) { pickSession(s); return; }
-    // 无匹配 → 新建会话并发送输入文本（D5：Enter 直接新建）
-    const text = swFilter.trim();
-    closeSessionSwitch();
-    if (text) newSession().then(() => { state._sending = true; void doSend(text); }).catch((err) => console.error(err));
-  }
+  if (e.key === 'ArrowDown') { e.preventDefault(); moveSwSelection(1); }
+  else if (e.key === 'ArrowUp') { e.preventDefault(); moveSwSelection(-1); }
+  else if (e.key === 'Enter') { e.preventDefault(); confirmSwSelection(); }
+  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); closeSessionSwitch(); }
 });
 
 /** 工作区操作菜单（组头 ⋯）：移除工作区（清单去掉 + 删该区全部会话记录，目录本身不动） */
@@ -4717,16 +4775,17 @@ const SLASH_COMMANDS = [
   { name: '/undo', desc: '撤销最近的文件修改（all = 全部）' },
   { name: '/redo', desc: '重做上次撤销（all = 全部）' },
   { name: '/compact', desc: '手动压缩上下文为摘要' },
+  { name: '/recap', desc: '总结当前对话（只读）' },
   { name: '/review', desc: '代码审查（typecheck + git diff）' },
-  { name: '/btw', desc: '旁问（不打断任务，只读工具查证，答案不进对话历史；--keep 留下）' },
+  { name: '/btw', desc: '旁问（不打断任务，只读工具查证，答案不进对话历史；--keep 留下）', needsArg: true },
   { name: '/diff', desc: '查看未提交改动（--stat 只看统计 · --full 不截断）' },
   { name: '/rewind', desc: '检查点三模式（无参数开面板，/rewind <N> 预览，/rewind <N> --code|--chat|--both）' },
   { name: '/tasks', desc: '子代理任务中心（无参数开面板；show <id> · resume <id> <追问> · stop <id|seq>）' },
   { name: '/trace', desc: '查看运行轨迹账本' },
   { name: '/agents', desc: '查看子代理配置与定义' },
-  { name: '/orchestrate', desc: '并行编排（fan-out delegate → 汇总 → 审查）' },
-  { name: '/goal', desc: '目标机制（自动推导验收标准并循环执行）' },
-  { name: '/loop', desc: '/goal 别名' },
+  { name: '/orchestrate', desc: '并行编排（fan-out delegate → 汇总 → 审查）', needsArg: true },
+  { name: '/goal', desc: '目标机制（自动推导验收标准并循环执行）', needsArg: true },
+  { name: '/loop', desc: '/goal 别名', needsArg: true },
   { name: '/thinking', desc: '展开/收起全部思考过程' },
   { name: '/skill', desc: '技能管理（设置 → 技能页列表/新建/查看，或 find/add/show）' },
   { name: '/init', desc: '生成 AGENTS.md 项目记忆（--global 全局）' },
@@ -4736,9 +4795,33 @@ const SLASH_COMMANDS = [
   { name: '/session', desc: '会话切换面板（无参数打开面板，有参数直接跳转）' },
   { name: '/resume', desc: '会话切换面板（无参数打开面板，有参数直接跳转）' },
   { name: '/doctor', desc: '环境诊断（Node/API/配置）' },
-  { name: '/spec', desc: '规格三件套（/spec <特性>）：requirements(EARS)/design/tasks 落盘 .omni/specs/' },
-  { name: '/preset', desc: '能力一键预设（/preset browser 安装浏览器自动化双雄 MCP）' },
-  { name: '/settings', desc: '打开设置面板（/settings <面板> 直达 · help 帮助 · models 模型能力快照）' },];
+  { name: '/spec', desc: '规格三件套（/spec <特性>）：requirements(EARS)/design/tasks 落盘 .omni/specs/', needsArg: true },
+  { name: '/preset', desc: '能力一键预设（/preset browser 安装浏览器自动化双雄 MCP）', needsArg: true },
+  { name: '/settings', desc: '打开设置面板（/settings <面板> 直达 · help 帮助 · models 模型能力快照）' },
+  // 以下为 Web/共享 Server 已实现、原补全覆盖缺失的命令（逐项核对 src/web/server.ts 或前端本地实现）
+  { name: '/team', desc: 'Team 任务看板（共享任务、未投递消息与后台子代理）' },
+  { name: '/usage', desc: '会话 token 用量与成本报告' },
+  { name: '/fork', desc: '分叉当前会话（无参数打开面板，/fork <N> 保留前 N 条）' },
+  { name: '/pin', desc: '置顶/取消置顶当前会话' },
+  { name: '/archive', desc: '归档当前会话（侧栏已归档组中可见）' },
+  { name: '/unarchive', desc: '取消归档当前会话' },
+  { name: '/send', desc: '向指定会话排队发送消息（/send <会话id> <消息>）', needsArg: true },
+  { name: '/memory-apply', desc: '应用待提交的项目记忆（.omni/memory-pending.md → AGENTS.md）' },
+  { name: '/copy', desc: '复制最后一条助手回复到剪贴板' },
+  { name: '/pwd', desc: '显示当前工作目录（status.cwd）' },
+  { name: '/stop', desc: '停止当前运行中的任务（空闲时提示）' },
+  { name: '/warnings', desc: '查看本会话保留的警告（MCP/信任/网络降级）' },
+  { name: '/rollout', desc: '查看当前会话文件路径' },
+  { name: '/hooks', desc: '查看生效中的生命周期 hooks' },
+  { name: '/skills', desc: '/skill 复数别名（列出或管理技能）' },
+  { name: '/plugin', desc: '查看已安装插件（安装/启停请到设置 → 插件）' },
+  { name: '/plugins', desc: '查看插件列表（只读；管理请到设置 → 插件）' },
+  { name: '/auto', desc: '切换 AI 自动审批（/auto on|off，缺省翻转）' },
+  { name: '/cd', desc: '切换工作区（Web 请用设置 → 通用 → 工作区或侧栏工作区）' },
+  { name: '/vim', desc: 'Vim 键位说明（仅 TUI 输入框生效）' },
+  { name: '/help', desc: '命令帮助（已迁移到 /settings help）' },
+  { name: '/models', desc: '模型能力快照（已迁移到 /settings models）' },
+];
 
 const cmdPalette = $('#cmd-palette');
 const mentionPop = $('#mention-pop');
@@ -5045,6 +5128,7 @@ function openSessionSwitchWithFilter(q) {
     inp.value = q || '';
     swFilter = q || '';
     swSelIdx = 0;
+    scheduleSwFileSearch();
     renderSessionSwitch();
     inp.focus();
   }
@@ -5077,6 +5161,33 @@ async function runBackendLinked(cmd) {
 async function runSlashCommand(cmd) {
   const { base, arg } = parseSlash(cmd);
   // —— 1. 纯前端 UI 命令（不经过后端） ——
+  // 剪贴板/工作目录/停止是浏览器本地能力，绝不能被转发到服务端执行。
+  if (base === '/copy') {
+    closeCmdPanel();
+    if (!document.querySelector('#messages .msg.assistant')) {
+      notify(t('palette.noReply'), 'info');
+      return;
+    }
+    copyLastReply();
+    return;
+  }
+  if (base === '/pwd') {
+    closeCmdPanel();
+    const cwd = state.status?.cwd || '';
+    if (!cwd) { notify(t('palette.noCwd'), 'info'); return; }
+    openCmdPanel([cwd]);
+    return;
+  }
+  if (base === '/stop') {
+    closeCmdPanel();
+    if (sessionRunning()) {
+      cancelCurrentRun();
+      notify(t('palette.stopped'), 'info');
+    } else {
+      notify(t('palette.noRunning'), 'info');
+    }
+    return;
+  }
   // /model、/variants、/context 无参数 → 打开输入区的模型选择面板（模型下拉 +
   // 思考级别滑条 + 上下文窗口滑条，面板即覆盖三者的切换能力）
   if ((base === '/model' || base === '/variants' || base === '/context') && !arg) {
@@ -5266,12 +5377,12 @@ async function runSlashCommand(cmd) {
     const c = cmd.trim();
     // ① 改运行时状态（模型/权限/计划/思考级别/上下文统计等）→ 刷新状态条
     //    （/clear 靠 clear 事件清消息流，此处再刷状态条清底部 context/缓存统计）
-    const statusCmds = ['/plan', '/permission', '/variants', '/model', '/thinking', '/preset', '/clear', '/context', '/settings'];
+    const statusCmds = ['/plan', '/permission', '/variants', '/model', '/thinking', '/preset', '/clear', '/context', '/settings', '/auto'];
     if (statusCmds.some((x) => c === x || c.startsWith(x + ' '))) {
       refreshStatus().catch(() => {});
     }
     // ② 改会话列表/侧栏（新建/删除/改名/分叉/记忆/跨会话消息落盘）→ 刷新侧栏
-    const sessionCmds = ['/rename', '/session', '/resume', '/new', '/fork', '/init', '/skill add', '/memory-apply', '/send'];
+    const sessionCmds = ['/rename', '/session', '/resume', '/new', '/fork', '/pin', '/archive', '/unarchive', '/init', '/skill add', '/memory-apply', '/send'];
     if (sessionCmds.some((x) => c === x || c.startsWith(x + ' '))) {
       refreshSessions().catch(() => {});
     }
@@ -5695,10 +5806,129 @@ function openSessionActionsMenu(session) {
   showSessionActions({ clientX: r.left + 24, clientY: r.bottom + 4 }, s);
 }
 
-/* —— ⌘K 会话快速切换面板（全部会话跨工作区；无匹配 Enter 新建） —— */
+/* —— ⌘K 搜索一切面板（会话 / 命令 / 文件 / 设置；无匹配 Enter 新建） ——
+ * DOM id 与公开函数保持旧会话切换器兼容；文件结果只在当前 query 且面板仍打开时生效。 */
 let swFilter = '';
 let swSelIdx = 0;
 let swItems = [];
+let swFiles = [];
+let swFileQuery = '';
+let swFileLoading = false;
+let swFileFailed = false;
+let swFileSeq = 0;
+let swFileTimer = null;
+let swFileAbort = null;
+const SW_FILE_DEBOUNCE_MS = 140;
+const SW_RECOMMENDED_COMMANDS = ['/new', '/settings', '/model', '/permission', '/copy'];
+/* 固定白名单：pane 始终来自这里，再交给 openSettingsPane 的安全映射。 */
+const SW_SETTINGS_PANES = [
+  { pane: 'general', labelKey: 'settings.general', descKey: 'settings.generalSub', keywords: 'general settings 通用 设置 权限 permission plan 计划 auto 自动审批 review 语言 language 工作区 workspace' },
+  { pane: 'theme', labelKey: 'settings.theme', descKey: 'settings.themeSub', keywords: 'theme appearance color dark light system 主题 外观 配色 深色 浅色 亮色 暗色' },
+  { pane: 'pet', labelKey: 'pet.settings', descKey: 'pet.showWebDesc', keywords: 'pet cat dog avatar desktop 宠物 猫 狗 形象 桌面' },
+  { pane: 'apikey', labelKey: 'settings.apikey', descKey: 'settings.apikeySub', keywords: 'apikey api key provider model models 模型 配置 端点 密钥 providers' },
+  { pane: 'mcp', labelKey: 'settings.mcp', descKey: 'settings.mcpSub', keywords: 'mcp server servers tools 服务 工具 服务器' },
+  { pane: 'skills', labelKey: 'settings.skills', descKey: 'settings.skillsSub', keywords: 'skills skill 技能' },
+  { pane: 'plugins', labelKey: 'settings.plugins', descKey: 'settings.pluginsSub', keywords: 'plugins plugin 插件' },
+  { pane: 'shortcuts', labelKey: 'settings.shortcuts', descKey: 'settings.shortcutsSub', keywords: 'shortcuts shortcut keymap keyboard keys 快捷键 键位 键盘' },
+  { pane: 'about', labelKey: 'settings.about', descKey: '', keywords: 'about version server account tools 关于 版本 服务 账号 工具' },
+];
+
+function swMatchesQuery(query, fields) {
+  if (!query) return true;
+  const hay = fields.filter((v) => v !== null && v !== undefined && v !== '').join(' ').toLowerCase();
+  return query.split(/\s+/).filter(Boolean).every((token) => hay.includes(token));
+}
+function swSettingDesc(item) {
+  return item.pane === 'about' ? t('palette.aboutDesc') : t(item.descKey);
+}
+function buildSessionSwitchGroups(rawQuery) {
+  const q = rawQuery.trim();
+  const query = q.toLowerCase();
+  const groups = [];
+
+  // 1) 会话：空 query 保持旧肌肉记忆（最近会话按原顺序全部列出）；非空匹配 title/id/project。
+  const sessions = q
+    ? (state.sessions || []).filter((s) => swMatchesQuery(query, [s.title, s.id, s.project, projectName(s.project || '')]))
+    : (state.sessions || []).slice();
+  if (sessions.length) {
+    groups.push({
+      title: t('palette.groupSessions'),
+      items: sessions.map((s) => ({
+        type: 'session',
+        key: 'session:' + (s.id || ''),
+        session: s,
+        title: s.title || s.id || t('session.new'),
+        meta: `${projectName(s.project || t('ws.unknown'))} · ${s.id || ''} · ${t('session.msgCount', { n: s.messages || 0 })}`,
+        badge: t('palette.kindSession'),
+        current: !!s.id && s.id === state.session,
+      })),
+    });
+  }
+
+  // 2) 斜杠命令：非空匹配命令名/说明；空 query 只附少量推荐命令。
+  let commands;
+  if (q) {
+    commands = SLASH_COMMANDS.filter((c) => swMatchesQuery(query, [c.name, c.name.replace(/^\//, ''), c.desc]));
+  } else {
+    commands = SW_RECOMMENDED_COMMANDS
+      .map((name) => SLASH_COMMANDS.find((c) => c.name === name))
+      .filter(Boolean);
+  }
+  if (commands.length) {
+    const seen = new Set();
+    commands = commands.filter((c) => !seen.has(c.name) && seen.add(c.name));
+    groups.push({
+      title: q ? t('palette.groupCommands') : t('palette.groupRecommended'),
+      items: commands.map((c) => ({
+        type: 'command',
+        key: 'command:' + c.name,
+        command: c,
+        title: c.name,
+        meta: c.desc,
+        badge: t('palette.kindCommand'),
+        needsArg: !!c.needsArg,
+      })),
+    });
+  }
+
+  if (q) {
+    // 3) 文件：仅非空 query 展示；只接受与当前 query 对应的文件结果。
+    const fileItems = swFileQuery === q ? swFiles : [];
+    const fileGroup = { title: t('palette.groupFiles'), items: [], status: '', error: false };
+    for (const f of fileItems) {
+      fileGroup.items.push({
+        type: 'file',
+        key: 'file:' + f.path + (f.isDir ? '/' : ''),
+        file: f,
+        title: f.isDir ? f.name + '/' : f.name,
+        meta: f.path,
+        badge: f.isDir ? t('palette.kindDir') : t('palette.kindFile'),
+      });
+    }
+    if (swFileLoading) fileGroup.status = t('palette.loadingFiles');
+    else if (swFileFailed) { fileGroup.status = t('palette.fileSearchFailed'); fileGroup.error = true; }
+    if (fileGroup.items.length || fileGroup.status) groups.push(fileGroup);
+
+    // 4) 设置面板：固定白名单 + 安全映射，避免把查询当 pane 注入。
+    const settings = SW_SETTINGS_PANES.filter((item) =>
+      swMatchesQuery(query, [t(item.labelKey), item.pane, item.keywords, swSettingDesc(item)]));
+    if (settings.length) {
+      groups.push({
+        title: t('palette.groupSettings'),
+        items: settings.map((item) => ({
+          type: 'setting',
+          key: 'setting:' + item.pane,
+          setting: item,
+          title: t(item.labelKey),
+          meta: swSettingDesc(item),
+          badge: t('palette.kindSetting'),
+        })),
+      });
+    }
+  }
+  return groups;
+}
+
 function toggleSessionSwitch() {
   const m = $('#session-switch-modal');
   if (!m) return;
@@ -5707,39 +5937,242 @@ function toggleSessionSwitch() {
 }
 function openSessionSwitch() {
   const inp = $('#sw-search');
-  if (!inp) return;
+  const modal = $('#session-switch-modal');
+  if (!inp || !modal) return;
   closeAllComposerPops();
+  if (cmdPalette) cmdPalette.classList.add('hidden');
+  closeMentionPop();
   ensureBotExpanded();
-  $('#session-switch-modal').classList.remove('hidden');
+  resetSwFileSearchState();
+  modal.classList.remove('hidden');
   inp.value = '';
+  inp.setAttribute('aria-expanded', 'true');
   swFilter = '';
   swSelIdx = 0;
+  swItems = [];
   renderSessionSwitch();
   inp.focus();
 }
-function closeSessionSwitch() { $('#session-switch-modal').classList.add('hidden'); }
-function renderSessionSwitch() {
+function closeSessionSwitch() {
+  const modal = $('#session-switch-modal');
+  if (!modal) return;
+  modal.classList.add('hidden');
+  const inp = $('#sw-search');
+  if (inp) inp.setAttribute('aria-expanded', 'false');
+  resetSwFileSearchState();
+  swItems = [];
+  swSelIdx = 0;
+}
+function resetSwFileSearchState() {
+  if (swFileTimer) { clearTimeout(swFileTimer); swFileTimer = null; }
+  swFileSeq++;
+  if (swFileAbort) {
+    try { swFileAbort.abort(); } catch { /* ignore */ }
+    swFileAbort = null;
+  }
+  swFiles = [];
+  swFileQuery = '';
+  swFileLoading = false;
+  swFileFailed = false;
+}
+function scheduleSwFileSearch() {
+  if (swFileTimer) { clearTimeout(swFileTimer); swFileTimer = null; }
+  swFileSeq++;
+  if (swFileAbort) {
+    try { swFileAbort.abort(); } catch { /* ignore */ }
+    swFileAbort = null;
+  }
+  swFiles = [];
+  swFileFailed = false;
+  const query = swFilter.trim();
+  swFileQuery = query;
+  if (!query) { swFileLoading = false; return; }
+  swFileLoading = true;
+  const modal = $('#session-switch-modal');
+  if (!modal || modal.classList.contains('hidden')) { swFileLoading = false; return; }
+  const seq = swFileSeq;
+  swFileTimer = setTimeout(async () => {
+    swFileTimer = null;
+    const isCurrent = () => seq === swFileSeq
+      && swFilter.trim() === query
+      && !$('#session-switch-modal').classList.contains('hidden');
+    if (!isCurrent()) return;
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    swFileAbort = controller;
+    try {
+      const data = await api(
+        '/api/files?q=' + encodeURIComponent(query),
+        controller ? { signal: controller.signal } : undefined,
+      );
+      if (!isCurrent()) return;
+      swFiles = (Array.isArray(data) ? data : [])
+        .filter((f) => f && typeof f.path === 'string' && typeof f.name === 'string');
+      swFileLoading = false;
+      swFileFailed = false;
+    } catch (err) {
+      if (err && err.name === 'AbortError') return;
+      if (!isCurrent()) return;
+      swFiles = [];
+      swFileLoading = false;
+      swFileFailed = true;
+    } finally {
+      if (swFileAbort === controller) swFileAbort = null;
+    }
+    if (!isCurrent()) return;
+    renderSessionSwitch({ preserveSelection: true });
+  }, SW_FILE_DEBOUNCE_MS);
+}
+function updateSwSelectionDom(scroll) {
+  const list = $('#sw-list');
+  const inp = $('#sw-search');
+  if (!list) return;
+  let selectedRow = null;
+  list.querySelectorAll('.sw-item[data-sw-index]').forEach((row) => {
+    const selected = Number(row.dataset.swIndex) === swSelIdx;
+    row.classList.toggle('selected', selected);
+    row.setAttribute('aria-selected', selected ? 'true' : 'false');
+    if (selected) selectedRow = row;
+  });
+  if (inp) {
+    if (selectedRow) inp.setAttribute('aria-activedescendant', selectedRow.id);
+    else inp.removeAttribute('aria-activedescendant');
+  }
+  if (selectedRow && scroll) selectedRow.scrollIntoView({ block: 'nearest' });
+}
+function setSwSelection(index, scroll = true) {
+  if (index < 0 || index >= swItems.length) return;
+  swSelIdx = index;
+  updateSwSelectionDom(scroll);
+}
+function moveSwSelection(delta) {
+  if (!swItems.length) return;
+  const next = Math.max(0, Math.min(swSelIdx + delta, swItems.length - 1));
+  if (next !== swSelIdx) setSwSelection(next, true);
+}
+function confirmSwSelection() {
+  const item = swItems[swSelIdx];
+  if (item) { executeSwItem(item); return; }
+  const text = swFilter.trim();
+  // 文件搜索仍在防抖/请求中：保持面板与 loading 状态，不能把文件名误当无匹配消息发送。
+  if (text && swFileLoading) return;
+  // 无匹配 → 新建会话并发送输入文本（保留旧 Cmd+K 肌肉记忆）
+  closeSessionSwitch();
+  if (text) newSession().then(() => { state._sending = true; void doSend(text); }).catch((err) => console.error(err));
+}
+function renderSessionSwitch(opts = {}) {
   const list = $('#sw-list');
   if (!list) return;
-  const q = swFilter.trim().toLowerCase();
-  swItems = q
-    ? state.sessions.filter((s) => (s.title || s.id || '').toLowerCase().includes(q))
-    : state.sessions.slice();
-  list.innerHTML = '';
+  const prevKey = opts.preserveSelection ? swItems[swSelIdx]?.key : null;
+  const groups = buildSessionSwitchGroups(swFilter);
+  swItems = [];
+  for (const group of groups) swItems.push(...group.items);
+  if (prevKey) {
+    const idx = swItems.findIndex((item) => item.key === prevKey);
+    if (idx >= 0) swSelIdx = idx;
+  }
+  if (!swItems.length) swSelIdx = 0;
+  else swSelIdx = Math.max(0, Math.min(swSelIdx, swItems.length - 1));
+
+  list.replaceChildren();
+  let flatIdx = 0;
+  let groupIdx = 0;
+  for (const group of groups) {
+    const wrap = el('div', 'sw-group');
+    wrap.setAttribute('role', 'group');
+    const headId = `sw-group-${groupIdx++}`;
+    const head = el('div', 'sw-group-head');
+    head.id = headId;
+    head.appendChild(el('span', 'sw-group-title', group.title));
+    if (group.items.length) head.appendChild(el('span', 'sw-group-count', String(group.items.length)));
+    wrap.appendChild(head);
+    wrap.setAttribute('aria-labelledby', headId);
+    if (group.status) {
+      const status = el('div', 'sw-status' + (group.error ? ' error' : ''), group.status);
+      status.setAttribute('role', 'status');
+      wrap.appendChild(status);
+    }
+    for (const item of group.items) {
+      const idx = flatIdx++;
+      const row = el('div', 'sw-item' + (idx === swSelIdx ? ' selected' : ''));
+      row.id = `sw-opt-${idx}`;
+      row.dataset.swIndex = String(idx);
+      row.setAttribute('role', 'option');
+      row.setAttribute('aria-selected', idx === swSelIdx ? 'true' : 'false');
+      row.appendChild(el('span', `sw-badge ${item.type}`, item.badge));
+      const main = el('div', 'sw-main');
+      const title = el('div', 'sw-title', item.title);
+      title.title = item.title;
+      main.appendChild(title);
+      if (item.meta) {
+        const meta = el('div', 'sw-meta', item.meta);
+        meta.title = item.meta;
+        main.appendChild(meta);
+      }
+      row.appendChild(main);
+      const tail = el('div', 'sw-tail');
+      if (item.current) tail.appendChild(el('span', 'sw-current', t('palette.current')));
+      if (item.needsArg) tail.appendChild(el('span', 'sw-arg-chip', t('palette.needsArg')));
+      if (tail.childNodes.length) row.appendChild(tail);
+      row.addEventListener('mouseenter', () => { if (swSelIdx !== idx) setSwSelection(idx, false); });
+      row.addEventListener('click', (event) => { event.preventDefault(); executeSwItem(item); });
+      wrap.appendChild(row);
+    }
+    list.appendChild(wrap);
+  }
   if (!swItems.length) {
-    list.appendChild(el('div', 'sw-empty', t('shortcut.switchEmpty')));
+    const raw = swFilter.trim();
+    const empty = el('div', 'sw-empty', raw
+      ? t('palette.noResultsCreate', { q: raw })
+      : t('palette.noData'));
+    empty.setAttribute('role', 'status');
+    list.appendChild(empty);
+  }
+  updateSwSelectionDom(true);
+}
+function executeSwItem(item) {
+  if (!item) return;
+  if (item.type === 'session') { pickSession(item.session); return; }
+  if (item.type === 'setting') {
+    closeSessionSwitch();
+    openSettingsPane(item.setting.pane);
     return;
   }
-  swItems.forEach((s, i) => {
-    const row = el('div', 'sw-item' + (i === swSelIdx ? ' selected' : ''));
-    row.appendChild(el('div', 'sw-title', s.title || t('session.new')));
-    row.appendChild(el('div', 'sw-meta', `${projectName(s.project || t('ws.unknown'))} · ${t('session.msgCount', { n: s.messages || 0 })}`));
-    row.addEventListener('click', () => pickSession(s));
-    list.appendChild(row);
-  });
-  // 上下键切换后选中项滚进可视区（会话多超出 sw-list 高度时保证当前项可见）
-  const selRow = list.querySelector('.sw-item.selected');
-  if (selRow) selRow.scrollIntoView({ block: 'nearest' });
+  if (item.type === 'file') { insertSwFile(item.file); return; }
+  if (item.type === 'command') {
+    const cmd = item.command;
+    closeSessionSwitch();
+    closeAllComposerPops();
+    if (cmdPalette) cmdPalette.classList.add('hidden');
+    closeMentionPop();
+    if (cmd.needsArg) {
+      // 需要参数的命令统一预填到输入框，用户补全后自行提交（不会直接触发后端）。
+      input.value = cmd.name + ' ';
+      autoResize();
+      input.focus();
+      input.setSelectionRange(input.value.length, input.value.length);
+      return;
+    }
+    Promise.resolve(runSlashCommand(cmd.name))
+      .catch((err) => notify(t('cmd.failed', { msg: err.message }), 'error'));
+  }
+}
+function insertSwFile(file) {
+  if (!file || !file.path) return;
+  const path = String(file.path).replace(/\\/g, '/');
+  const mention = '@' + path + (file.isDir ? '/' : '') + ' ';
+  const start = Number.isInteger(input.selectionStart) ? input.selectionStart : input.value.length;
+  const end = Number.isInteger(input.selectionEnd) ? input.selectionEnd : start;
+  const before = input.value.slice(0, start);
+  const after = input.value.slice(end);
+  const sep = before && !/\s$/.test(before) ? ' ' : '';
+  input.value = before + sep + mention + after;
+  const caret = (before + sep + mention).length;
+  closeSessionSwitch();
+  autoResize();
+  input.focus();
+  input.setSelectionRange(caret, caret);
+  if (cmdPalette) cmdPalette.classList.add('hidden');
+  closeMentionPop();
 }
 function pickSession(s) {
   closeSessionSwitch();

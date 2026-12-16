@@ -18,7 +18,8 @@ import type { McpServerConfig, McpServerHandle } from '../tools/mcp.js';
 import type { OmniConfig } from '../config/index.js';
 import { persistContextLimitToConfig, parseMcpAddArgs, persistMcpServerToConfig, removeMcpServerFromConfig } from '../config/write.js';
 import { CONTEXT_K_TIERS, formatTokenCount, snapshotInfo } from '../config/model-context.js';
-import { pushCmdLine, type TuiState, type TuiThemeMode } from './state.js';
+import { copyTextToClipboard } from '../ui.js';
+import { pushCmdLine, pushToast, type TuiState, type TuiThemeMode } from './state.js';
 import { t, tf, TUI_LANG_LABELS, TUI_LANGS } from './i18n.js';
 import type { TuiCommandContext } from './commands.js';
 
@@ -658,6 +659,8 @@ export function confirmMenu(state: TuiState): void {
   if (!menu) return;
   const opt = menu.options[menu.selectedIndex];
   if (!opt || opt.group) return; // 组头行不可选中
+  const copyTargets = menu.id === 'copy' ? state.copyTargets : null;
+  state.copyTargets = null;
   if (menu.resolve) {
     state.menu = null;
     state.status = '';
@@ -770,6 +773,18 @@ export function confirmMenu(state: TuiState): void {
       state.status = '';
     }
     return;
+  } else if (menu.id === 'copy') {
+    // /copy 选择器：同步写入本地剪贴板（键盘/鼠标确认共用；Esc 走 closeMenu 不触发）。
+    // 目标文本不存入 option.value，避免菜单状态携带大段回复；按 id 从 copyTargets 查找。
+    const target = copyTargets?.find((item) => item.id === opt.value);
+    if (!target || target.text.length === 0) {
+      pushCmdLine(state, { kind: 'warn', text: '复制目标为空，未修改剪贴板' }, '/copy');
+    } else {
+      (state.copyText ?? copyTextToClipboard)(target.text);
+      const name = target.kind === 'reply' ? '上一条回复' : target.label;
+      pushCmdLine(state, { kind: 'meta', text: `已复制到剪贴板：${name}（${target.chars} 字符）` }, '/copy');
+      pushToast(state, t(lang, 'toast.copied'), 'success');
+    }
   } else if (menu.id === 'language') {
     // 切换界面语言：立即生效（state.language 驱动全部界面 chrome 重绘），
     // 记录待持久化意图（interactive 每轮写入配置文件 language 字段）；
@@ -789,6 +804,7 @@ export function confirmMenu(state: TuiState): void {
 export function closeMenu(state: TuiState): void {
   const resolve = state.menu?.resolve;
   state.menu = null;
+  state.copyTargets = null;
   state.status = '';
   resolve?.(null);
 }

@@ -43,6 +43,8 @@ interface ActiveTool {
 
 export class ConsoleOutput implements Output {
   readonly thinking: ThinkingDisplay;
+  /** 思考过程展示开关（/thinking 会话级切换；初始值来自配置 showThinking）。 */
+  showThinking: boolean;
   private spinner: Spinner | null = null;
   private inTurn = false;
   /** 流式回答行缓冲（未等到 \n 的尾段暂存，防数学 span 被 chunk 切开）+ 围栏内状态 */
@@ -50,7 +52,22 @@ export class ConsoleOutput implements Output {
   private answerInFence = false;
 
   constructor(private opts: ConsoleOutputOptions) {
-    this.thinking = createThinkingDisplay(opts.showThinking);
+    this.showThinking = opts.showThinking !== false;
+    // createThinkingDisplay 本身是固定开关；这里用稳定代理读取运行时 showThinking，
+    // 让 /thinking 在 mini/console 共用最小属性切换，不新增第二条思考流通道。
+    const display = createThinkingDisplay(true);
+    const self = this;
+    this.thinking = {
+      get shown() {
+        return display.shown;
+      },
+      write(text: string) {
+        if (self.showThinking) display.write(text);
+      },
+      finish() {
+        display.finish();
+      },
+    };
   }
 
   banner(cfg: OmniConfig, toolNames?: string[]): void {
@@ -139,7 +156,7 @@ export class ConsoleOutput implements Output {
 
   onThinkingSaved(len: number, file: string | null): void {
     // 管道模式（非 TTY）下思考不内联显示，提示已落盘便于回溯
-    if (this.opts.showThinking && !isTTY && this.opts.stream) {
+    if (this.showThinking && !isTTY && this.opts.stream) {
       console.log(dim(`💭 思考过程（${len} 字符）→ ${file ?? '.omni/last-thinking.md'}`));
     }
   }

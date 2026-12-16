@@ -6663,6 +6663,430 @@ async function main(): Promise<void> {
   }
   console.log('✓ 场景 51 通过：联想/菜单/输出面板贴住输入区（hero 居中/底部钉住，间距 0 + 不拉底输入区）');
 
+  // =========================================================================
+  // 场景 52：全局命令面板（Ctrl+P）——TUI_COMMANDS 单一来源、复用 menuOverlay、
+  // 宽/窄屏截断、亮暗主题、空结果、menuRowMap 来源切换与快捷键提示。
+  // =========================================================================
+  console.log('=== 场景 52：全局命令面板（Ctrl+P）===');
+  {
+    const cmd52 = await import('../src/tui/commands.js');
+    const pal52 = await import('../src/tui/palette.js');
+    const i18n52 = await import('../src/tui/i18n.js');
+    const width52 = await import('../src/tui/width.js');
+
+    for (const lang of ['zh', 'en'] as const) {
+      const hint52 = i18n52.t(lang, 'shortcut.hint');
+      const help52 = i18n52.t(lang, 'help.shortcuts');
+      if (!/Ctrl\+P/i.test(hint52) || !/Ctrl\+P/i.test(help52)) {
+        console.error(`✗ 场景 52 ${lang} 快捷键说明缺少 Ctrl+P: hint=${hint52} help=${help52}`);
+        process.exit(1);
+      }
+      for (const key52 of ['palette.title', 'palette.empty', 'palette.hint']) {
+        if (i18n52.t(lang, key52) === key52) {
+          console.error(`✗ 场景 52 缺少 i18n ${lang}/${key52}`);
+          process.exit(1);
+        }
+      }
+    }
+
+    const entries52 = cmd52.commandPaletteEntries();
+    if (entries52.length !== cmd52.TUI_COMMANDS.length) {
+      console.error(`✗ 场景 52 命令条目未从 TUI_COMMANDS 全量派生: ${entries52.length}/${cmd52.TUI_COMMANDS.length}`);
+      process.exit(1);
+    }
+    if (!entries52.every((entry) => entry.command === `/${entry.name}`)) {
+      console.error('✗ 场景 52 条目 command 必须为 /<name>');
+      process.exit(1);
+    }
+
+    for (const mode52 of ['dark', 'light'] as const) {
+      for (const [w52, h52] of [[64, 24], [34, 20]] as const) {
+        const s52 = createTuiState();
+        s52.model = 'mock';
+        s52.provider = 'probe';
+        s52.themeMode = mode52;
+        const t52 = await createTestRenderer({ width: w52, height: h52 });
+        try {
+          const tree52 = mountTree(t52.renderer, s52, { withInput: true });
+          tree52.input!.setText('保留草稿 /model');
+          await t52.renderOnce();
+
+          s52.palette = cmd52.createCommandPalette();
+          repaintTree(t52.renderer, tree52, s52, { withInput: true });
+          await t52.renderOnce();
+          const frame52 = t52.captureCharFrame();
+          if (!tree52.menuOverlay?.visible || tree52.menuRowMapKind !== 'palette') {
+            console.error(`✗ 场景 52 palette 未复用 menuOverlay 渲染（${mode52} ${w52}x${h52}）`);
+            process.exit(1);
+          }
+          if (!frame52.includes(i18n52.t('zh', 'palette.title')) || !frame52.includes(`/${entries52[0]!.name}`)) {
+            console.error(`✗ 场景 52 palette 标题/首条命令缺失（${mode52} ${w52}x${h52}）:\n${frame52}`);
+            process.exit(1);
+          }
+          if (w52 >= 48 && !frame52.includes('[会话]') && !frame52.includes('[模型]')) {
+            console.error(`✗ 场景 52 宽屏应显示分组标识:\n${frame52}`);
+            process.exit(1);
+          }
+          if (!tree52.menuRowMap.includes(0)) {
+            console.error('✗ 场景 52 首条结果缺少可点击 menuRowMap 下标');
+            process.exit(1);
+          }
+          const fb52 = tree52.footerBox!;
+          if (
+            tree52.menuOverlay.left !== fb52.screenX ||
+            tree52.menuOverlay.width !== fb52.width ||
+            (tree52.menuOverlay.top as number) + (tree52.menuOverlay.height as number) !== fb52.screenY
+          ) {
+            console.error(
+              `✗ 场景 52 palette 未贴住输入区（${mode52} ${w52}x${h52}）: ` +
+                `left=${tree52.menuOverlay.left}/${fb52.screenX} width=${tree52.menuOverlay.width}/${fb52.width} ` +
+                `bottom=${(tree52.menuOverlay.top as number) + (tree52.menuOverlay.height as number)}/${fb52.screenY}`,
+            );
+            process.exit(1);
+          }
+          for (const line52 of frame52.split('\n')) {
+            if (width52.visualWidth(line52) > w52) {
+              console.error(`✗ 场景 52 渲染行超宽（${w52}）: ${width52.visualWidth(line52)} ${JSON.stringify(line52)}`);
+              process.exit(1);
+            }
+          }
+          if (tree52.input!.plainText !== '保留草稿 /model') {
+            console.error('✗ 场景 52 打开 palette 修改了主草稿');
+            process.exit(1);
+          }
+
+          pal52.setPaletteQuery(s52.palette, 'model');
+          repaintTree(t52.renderer, tree52, s52, { withInput: true });
+          await t52.renderOnce();
+          if (s52.palette.results[0]?.name !== 'model' || !t52.captureCharFrame().includes('/model')) {
+            console.error(`✗ 场景 52 查询 model 未命中正确结果（${mode52} ${w52}x${h52}）`);
+            process.exit(1);
+          }
+
+          pal52.setPaletteQuery(s52.palette, 'no-such-command-xyz');
+          repaintTree(t52.renderer, tree52, s52, { withInput: true });
+          await t52.renderOnce();
+          if (!t52.captureCharFrame().includes(i18n52.t('zh', 'palette.empty')) || s52.palette.window !== 0) {
+            console.error(`✗ 场景 52 空结果态渲染异常（${mode52} ${w52}x${h52}）`);
+            process.exit(1);
+          }
+
+          // palette ↔ menu 切换：rowMap 来源必须同步，关闭后清空且 overlay 隐藏
+          s52.palette = null;
+          cmd52.openPermissionMenu(s52);
+          repaintTree(t52.renderer, tree52, s52, { withInput: true });
+          await t52.renderOnce();
+          if (tree52.menuRowMapKind !== 'menu' || !tree52.menuOverlay.visible) {
+            console.error('✗ 场景 52 palette 关闭后菜单未正常接管 menuOverlay/menuRowMap');
+            process.exit(1);
+          }
+          cmd52.closeMenu(s52);
+          repaintTree(t52.renderer, tree52, s52, { withInput: true });
+          await t52.renderOnce();
+          if (tree52.menuOverlay.visible || tree52.menuRowMap.length !== 0 || tree52.menuRowMapKind !== 'none') {
+            console.error('✗ 场景 52 关闭菜单后 menuOverlay/menuRowMap 未清理');
+            process.exit(1);
+          }
+        } finally {
+          t52.renderer.destroy();
+        }
+      }
+    }
+  }
+  console.log('✓ 场景 52 通过：全局命令面板（TUI_COMMANDS 派生/menuOverlay 复用/亮暗与窄屏/空结果/rowMap 清理/Ctrl+P 提示）');
+
+  // =========================================================================
+  // 场景 53：本轮会话命令——/copy 多目标选择确认、/pwd /warnings /rollout
+  // /recap /stop 输出、TUI_COMMANDS 会话分组与 Ctrl+X Y 复制快捷键。
+  // =========================================================================
+  console.log('=== 场景 53：会话命令（/copy /pwd /warnings /rollout /recap /stop）===');
+  {
+    const cmd53 = await import('../src/tui/commands.js');
+    const menus53 = await import('../src/tui/commands-menus.js');
+    const warnings53 = await import('../src/agent/warnings.js');
+    const shortcuts53 = await import('../src/tui/shortcuts.js');
+
+    // a) 注册表/命令面板分组 + Y 复制快捷键：六个会话命令自动出现且归入 session
+    const sessionNames53 = ['copy', 'pwd', 'warnings', 'rollout', 'recap', 'stop'] as const;
+    const entries53 = cmd53.commandPaletteEntries();
+    for (const name53 of sessionNames53) {
+      const registered53 = cmd53.TUI_COMMANDS.find((cmd) => cmd.name === name53);
+      if (!registered53) {
+        console.error(`✗ 场景 53 TUI_COMMANDS 缺少 /${name53}`);
+        process.exit(1);
+      }
+      if (cmd53.commandGroup(registered53) !== 'session') {
+        console.error(`✗ 场景 53 /${name53} 分组应为 session，实为 ${cmd53.commandGroup(registered53)}`);
+        process.exit(1);
+      }
+      const entry53 = entries53.find((entry) => entry.name === name53);
+      if (!entry53 || entry53.command !== `/${name53}` || entry53.group !== 'session') {
+        console.error(`✗ 场景 53 commandPaletteEntries 缺少或分组错误 /${name53}: ${JSON.stringify(entry53)}`);
+        process.exit(1);
+      }
+    }
+    if (shortcuts53.TUI_SHORTCUTS.y !== '/copy') {
+      console.error(`✗ 场景 53 TUI_SHORTCUTS.y 应为 /copy，实为 ${shortcuts53.TUI_SHORTCUTS.y}`);
+      process.exit(1);
+    }
+    const matchedY53 = shortcuts53.matchShortcutKey({
+      name: 'y',
+      sequence: 'y',
+      preventDefault: () => {},
+      stopPropagation: () => {},
+    });
+    if (matchedY53 !== '/copy') {
+      console.error(`✗ 场景 53 Ctrl+X Y 未映射到 /copy: ${matchedY53}`);
+      process.exit(1);
+    }
+    const i18n53 = await import('../src/tui/i18n.js');
+    for (const lang53 of ['zh', 'en'] as const) {
+      const yToken53 = lang53 === 'zh' ? 'y 复制' : 'y copy';
+      if (
+        !i18n53.t(lang53, 'shortcut.hint').includes(yToken53) ||
+        !i18n53.t(lang53, 'help.shortcuts').includes(yToken53) ||
+        !i18n53.t(lang53, 'help.commands').includes('/copy') ||
+        !i18n53.t(lang53, 'help.commands').includes('/recap')
+      ) {
+        console.error(`✗ 场景 53 ${lang53} 帮助/提示未同步 Ctrl+X y 或新增会话命令`);
+        process.exit(1);
+      }
+    }
+
+    // b) /copy 多目标：打开 copy 菜单并把目标保存在 copyTargets；确认后同步消费注入的
+    // copyText（不碰真实剪贴板），清空菜单/目标并写入命令输出面板。
+    const reply53 = [
+      '已检查配置。',
+      '',
+      '> 保留原始引用',
+      '',
+      '```ts',
+      'const answer = 42;',
+      '```',
+    ].join('\n');
+    const s53copy = createTuiState();
+    const copied53: string[] = [];
+    s53copy.copyText = (text) => { copied53.push(text); };
+    const copyMessages53: ChatCompletionMessageParam[] = [
+      { role: 'user', content: '给我一段示例' },
+      { role: 'assistant', content: reply53 },
+    ];
+    await cmd53.runCommand({
+      state: s53copy,
+      out: {},
+      session: {},
+      input: {},
+      messages: copyMessages53,
+    } as never, '/copy');
+    if (!s53copy.menu || s53copy.menu.id !== 'copy' || s53copy.menu.selectedIndex !== 0) {
+      console.error(`✗ 场景 53 /copy 多目标未打开 copy 菜单: ${JSON.stringify(s53copy.menu)}`);
+      process.exit(1);
+    }
+    const targetIds53 = s53copy.menu.options.map((opt) => opt.value);
+    if (targetIds53.join(',') !== 'reply,quote-1,code-1') {
+      console.error(`✗ 场景 53 /copy 菜单目标顺序错误: ${JSON.stringify(targetIds53)}`);
+      process.exit(1);
+    }
+    if (
+      !s53copy.copyTargets ||
+      s53copy.copyTargets.map((target) => target.id).join(',') !== targetIds53.join(',') ||
+      s53copy.copyTargets.find((target) => target.id === 'code-1')?.text !== 'const answer = 42;\n'
+    ) {
+      console.error(`✗ 场景 53 copyTargets 未保存 /copy 菜单目标: ${JSON.stringify(s53copy.copyTargets)}`);
+      process.exit(1);
+    }
+    if (copied53.length !== 0) {
+      console.error(`✗ 场景 53 打开 /copy 菜单时不应写剪贴板: ${JSON.stringify(copied53)}`);
+      process.exit(1);
+    }
+
+    const codeIdx53 = s53copy.menu.options.findIndex((opt) => opt.value === 'code-1');
+    s53copy.menu.selectedIndex = codeIdx53;
+    menus53.confirmMenu(s53copy);
+    if (s53copy.menu !== null || s53copy.copyTargets !== null) {
+      console.error(`✗ 场景 53 /copy 确认后未清理菜单/目标: menu=${JSON.stringify(s53copy.menu)} targets=${JSON.stringify(s53copy.copyTargets)}`);
+      process.exit(1);
+    }
+    if (copied53.length !== 1 || copied53[0] !== 'const answer = 42;\n') {
+      console.error(`✗ 场景 53 /copy 确认未同步调用注入的 copyText: ${JSON.stringify(copied53)}`);
+      process.exit(1);
+    }
+    if (
+      s53copy.cmdPanel?.title !== '/copy' ||
+      !s53copy.cmdPanel.lines.some((line) => line.includes('已复制到剪贴板')) ||
+      s53copy.lines.length !== 0
+    ) {
+      console.error(`✗ 场景 53 /copy 确认未写入命令输出面板: ${JSON.stringify(s53copy.cmdPanel)}`);
+      process.exit(1);
+    }
+
+    // c) /pwd：输出 state.cwd 到命令面板，不进对话流
+    const s53pwd = createTuiState();
+    s53pwd.cwd = '/tmp/omni-snapshot-53/pwd';
+    await cmd53.runCommand({
+      state: s53pwd,
+      out: {},
+      session: {},
+      input: {},
+      messages: [],
+    } as never, '/pwd');
+    if (s53pwd.cmdPanel?.title !== '/pwd' || !s53pwd.cmdPanel.lines.includes(s53pwd.cwd) || s53pwd.lines.length !== 0) {
+      console.error(`✗ 场景 53 /pwd 未输出 state.cwd（或不进对话流）: panel=${JSON.stringify(s53pwd.cmdPanel)} lines=${s53pwd.lines.length}`);
+      process.exit(1);
+    }
+
+    // d) /warnings：逐条复用 sessionWarnings() 的进程级保留警告
+    const warnToken53 = 'snapshot-53-warning';
+    warnings53.pushWarning('snapshot53', warnToken53);
+    const retained53 = warnings53.sessionWarnings();
+    const s53warn = createTuiState();
+    await cmd53.runCommand({
+      state: s53warn,
+      out: {},
+      session: {},
+      input: {},
+      messages: [],
+    } as never, '/warnings');
+    const warnLines53 = s53warn.cmdPanel?.lines ?? [];
+    if (
+      s53warn.cmdPanel?.title !== '/warnings' ||
+      warnLines53.length !== retained53.length + 1 ||
+      warnLines53[0] !== `会话警告（${retained53.length} 条）：` ||
+      warnLines53.some((line, i) => i > 0 && line !== `· [${retained53[i - 1]!.source}] ${retained53[i - 1]!.message}`)
+    ) {
+      console.error(`✗ 场景 53 /warnings 未复用 sessionWarnings(): ${JSON.stringify(warnLines53)}`);
+      process.exit(1);
+    }
+    if (!warnLines53.includes(`· [snapshot53] ${warnToken53}`) || s53warn.lines.length !== 0) {
+      console.error(`✗ 场景 53 /warnings 缺少新增保留警告或污染对话流: ${JSON.stringify(warnLines53)}`);
+      process.exit(1);
+    }
+
+    // e) /rollout：优先输出 runOpts.sessionPath（而非旧 sessionPath）
+    const rolloutPath53 = '/tmp/omni-snapshot-53/rollout.jsonl';
+    const s53roll = createTuiState();
+    await cmd53.runCommand({
+      state: s53roll,
+      out: {},
+      session: {},
+      input: {},
+      messages: [],
+      runOpts: { sessionPath: rolloutPath53 } as never,
+      sessionPath: '/tmp/omni-snapshot-53/legacy-fallback.jsonl',
+    } as never, '/rollout');
+    const rolloutText53 = s53roll.cmdPanel?.lines.join('\n') ?? '';
+    if (
+      s53roll.cmdPanel?.title !== '/rollout' ||
+      !rolloutText53.includes(`当前会话文件：${rolloutPath53}`) ||
+      rolloutText53.includes('legacy-fallback') ||
+      s53roll.lines.length !== 0
+    ) {
+      console.error(`✗ 场景 53 /rollout 未输出 runOpts.sessionPath: ${JSON.stringify(s53roll.cmdPanel)}`);
+      process.exit(1);
+    }
+
+    // f) /recap 无 client：只给本地提示，不调用 session.paint / 网络
+    let paintCalled53 = false;
+    const s53recap = createTuiState();
+    await cmd53.runCommand({
+      state: s53recap,
+      out: {},
+      session: { paint: async () => { paintCalled53 = true; } },
+      input: {},
+      messages: [{ role: 'user', content: '总结一下当前对话' }],
+      model: 'mock-model',
+    } as never, '/recap');
+    if (
+      paintCalled53 ||
+      s53recap.cmdPanel?.title !== '/recap' ||
+      !s53recap.cmdPanel.lines.some((line) => line.includes('/recap 需要 LLM 客户端')) ||
+      s53recap.lines.length !== 0
+    ) {
+      console.error(`✗ 场景 53 /recap 无 client 未给本地提示: paint=${paintCalled53} panel=${JSON.stringify(s53recap.cmdPanel)}`);
+      process.exit(1);
+    }
+
+    // g) /stop 空闲：提示当前无任务，不误调 cancelRun
+    let cancelCalled53 = false;
+    const s53stop = createTuiState();
+    s53stop.running = false;
+    s53stop.cancelRun = () => { cancelCalled53 = true; };
+    await cmd53.runCommand({
+      state: s53stop,
+      out: {},
+      session: {},
+      input: {},
+      messages: [],
+    } as never, '/stop');
+    if (
+      cancelCalled53 ||
+      s53stop.cmdPanel?.title !== '/stop' ||
+      !s53stop.cmdPanel.lines.some((line) => line.includes('当前没有正在执行的任务')) ||
+      s53stop.lines.length !== 0
+    ) {
+      console.error(`✗ 场景 53 /stop 空闲未提示无任务: cancel=${cancelCalled53} panel=${JSON.stringify(s53stop.cmdPanel)}`);
+      process.exit(1);
+    }
+
+    // h) /stop 运行中：调用 cancelRun 并给出立即反馈
+    let stopped53 = false;
+    const s53stopRun = createTuiState();
+    s53stopRun.running = true;
+    s53stopRun.cancelRun = () => { stopped53 = true; };
+    await cmd53.runCommand({
+      state: s53stopRun,
+      out: {},
+      session: {},
+      input: {},
+      messages: [],
+    } as never, '/stop');
+    if (
+      !stopped53 ||
+      s53stopRun.cmdPanel?.title !== '/stop' ||
+      !s53stopRun.cmdPanel.lines.some((line) => line.includes('已请求停止当前任务'))
+    ) {
+      console.error(`✗ 场景 53 /stop 运行中未触发 cancelRun/反馈: stopped=${stopped53} panel=${JSON.stringify(s53stopRun.cmdPanel)}`);
+      process.exit(1);
+    }
+
+    // i) /recap 本地成功路径：调用 recapConversation 按行输出，且不修改 messages
+    const recapMessages53: ChatCompletionMessageParam[] = [
+      { role: 'user', content: '今天做了什么？' },
+      { role: 'assistant', content: '完成了复制与命令对齐。' },
+    ];
+    const recapBefore53 = JSON.stringify(recapMessages53);
+    const recapClient53 = {
+      chat: {
+        completions: {
+          create: async () => (async function* () {
+            yield { choices: [{ delta: { content: '回顾第一行\n回顾第二行' } }] };
+          })(),
+        },
+      },
+    } as never;
+    const s53recapOk = createTuiState();
+    await cmd53.runCommand({
+      state: s53recapOk,
+      out: {},
+      session: { paint: async () => {} },
+      input: {},
+      messages: recapMessages53,
+      client: recapClient53,
+      model: 'mock-model',
+    } as never, '/recap');
+    if (
+      JSON.stringify(recapMessages53) !== recapBefore53 ||
+      s53recapOk.cmdPanel?.title !== '/recap' ||
+      !s53recapOk.cmdPanel.lines.some((line) => line.includes('回顾第一行')) ||
+      !s53recapOk.cmdPanel.lines.some((line) => line.includes('回顾第二行')) ||
+      s53recapOk.lines.length !== 0
+    ) {
+      console.error(`✗ 场景 53 /recap 本地成功路径异常: panel=${JSON.stringify(s53recapOk.cmdPanel)} history=${JSON.stringify(recapMessages53)}`);
+      process.exit(1);
+    }
+  }
+  console.log('✓ 场景 53 通过：/copy 多目标选择确认（注入 copyText）/pwd /warnings（sessionWarnings）/rollout（runOpts.sessionPath）/recap（无 client + 本地成功只读）/stop（空闲 + 运行中取消）+ 会话分组与 Ctrl+X Y /copy');
+
   console.log('\n✓✓ TUI 快照断言全部通过');
   process.exit(0);
 }

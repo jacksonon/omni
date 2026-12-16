@@ -464,9 +464,25 @@
 
 <div id="session-switch-modal" class="modal hidden" role="dialog" aria-modal="true" aria-labelledby="sw-title">
   <div class="modal-card sw-card">
-    <div class="modal-head"><h2 id="sw-title" data-i18n="shortcut.switchTitle">切换会话</h2><button class="icon-button" id="btn-close-sw" type="button" title="关闭" aria-label="关闭" data-i18n-title="modal.close"><svg><use href="#i-x"/></svg></button></div>
-    <input type="text" id="sw-search" class="sw-search" placeholder="搜索会话，无匹配时 Enter 新建…" autocomplete="off" spellcheck="false" data-i18n-placeholder="shortcut.switchPlaceholder">
-    <div id="sw-list" class="sw-list"></div>
+    <div class="modal-head sw-head">
+      <div class="sw-head-copy">
+        <h2 id="sw-title" data-i18n="shortcut.switchTitle">搜索一切</h2>
+        <p class="sw-subtitle" data-i18n="shortcut.switchSub">会话 · 命令 · 文件 · 设置</p>
+      </div>
+      <button class="icon-button" id="btn-close-sw" type="button" title="关闭" aria-label="关闭" data-i18n-title="modal.close"><svg><use href="#i-x"/></svg></button>
+    </div>
+    <div class="sw-search-wrap">
+      <svg class="sw-search-icon" aria-hidden="true"><use href="#i-search"/></svg>
+      <input type="text" id="sw-search" class="sw-search" placeholder="搜索会话、命令、文件或设置… 无匹配时 Enter 新建" autocomplete="off" spellcheck="false" role="combobox" aria-autocomplete="list" aria-expanded="false" aria-controls="sw-list" aria-haspopup="listbox" data-i18n-placeholder="shortcut.switchPlaceholder">
+      <kbd class="sw-search-kbd">Esc</kbd>
+    </div>
+    <div id="sw-list" class="sw-list" role="listbox" aria-label="搜索结果" data-i18n-aria-label="palette.resultsLabel"></div>
+    <div class="sw-foot">
+      <span><kbd>↑</kbd><kbd>↓</kbd><span data-i18n="shortcut.switchHintNav">选择</span></span>
+      <span><kbd>↵</kbd><span data-i18n="shortcut.switchHintEnter">执行 / 无匹配新建</span></span>
+      <span data-i18n="shortcut.switchHintArgs">需参数命令会预填</span>
+      <span><kbd>Esc</kbd><span data-i18n="shortcut.switchHintEsc">关闭</span></span>
+    </div>
   </div>
 </div>
 

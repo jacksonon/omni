@@ -65,6 +65,7 @@ import { detectMention, insertMention, listMentionCandidates } from './mention.j
 import { ACCENT_BAR, CONTENT_PAD, contextPercent, displayOffsetToCharIndex, estimateInputLines, fitCount, formatCompact, formatContextUsage, formatCostUsd, formatMiniBar, sessionAvgRate, truncatePathHead } from './layout.js';
 import { effortColor, hslToHex, isLightTheme, modeCycleColor, themeColor, themeFor, type TuiTheme } from './theme.js';
 import { SPINNER_FRAMES, pushLine, pushToast, type CmdSuggestion, type MentionSuggestion, type TuiState } from './state.js';
+import { movePaletteSelection } from './palette.js';
 import { editPending } from './pending.js';
 import { inlineMathToText } from './markdown.js';
 import { visualWidth } from './width.js';
@@ -81,6 +82,7 @@ import {
   markRowSelected,
   menuPanelRows,
   modelMenuRows,
+  palettePanelRows,
   selectionMoved,
   selectionText,
   type CardRect,
@@ -99,6 +101,7 @@ export {
   hitTestThinking,
   hitTestTokens,
   menuPanelRows,
+  palettePanelRows,
   rowStyle,
   type CardRect,
   type Row,
@@ -226,13 +229,15 @@ export interface TuiTree {
   suggestRect: { top: number; bottom: number } | null;
   /** 联想浮层内部行 → items 下标映射（-1 = ↑/↓ 提示行，不可点击；点击命中用） */
   suggestRowMap: number[];
-  /** 命令面板浮层（/theme alert：绝对定位居中，不占用内容流） */
+  /** 命令选择浮层（通用菜单 + Ctrl+P 全局命令面板共用：绝对定位，不占用内容流） */
   menuOverlay: BoxRenderable | null;
   menuCells: TextRenderable[];
   /** 菜单浮层左侧深灰竖线（同输入区蓝线写法，独立渲染列） */
   menuBar: TextRenderable | null;
-  /** 菜单浮层内部行 → 选项下标映射（-1 = 标题/提示/底边行，不可点击；鼠标点击命中用） */
+  /** 浮层内部行 → 当前来源的可选下标映射（-1 = 标题/搜索/提示/分组行，不可点击） */
   menuRowMap: number[];
+  /** menuRowMap 的来源：防止 palette ↔ menu 切换的同一帧间隙误用旧下标 */
+  menuRowMapKind: 'none' | 'menu' | 'palette';
   /** 命令输出面板浮层（所有 / 命令的独立窗口：绝对定位居中，不占用内容流/不参与滚动） */
   cmdPanelOverlay: BoxRenderable | null;
   /** 命令输出面板内容列（供 cmdPanelCells 按需惰性扩容，避免超高终端截断） */
@@ -733,6 +738,7 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
     menuCells,
     menuBar,
     menuRowMap: [],
+    menuRowMapKind: 'none',
     cmdPanelOverlay,
     cmdPanelContent,
     cmdPanelCells,
@@ -1011,8 +1017,8 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     // 面板是圆角方框（内部行 + 上下边框 2）：底部边框距灰色块 ≥1 行、顶部 ≥1 行
     // → 最大内部行数 ≤ footerTop - 3（footerTop = 视口 - 根底内边距(1) - 任务清单(todoRows) - 待发送区(pendingRows) - delegate 面板(delegateRows) - 灰色块(inputLines+4，含圆角边框)）
     footerTop = (height ?? 24) - 7 - pendingRows - todoRows - delegateRows - state.inputLines - heroOffset; // 灰色块顶部（0-based 屏幕行）；hero 居中模式再减 heroOffset
-    // 模态浮层（菜单/输出面板/提问/审批）打开时不显示联想或提及浮层，避免叠层错乱
-    const modalBlocking = !!(state.menu || state.cmdPanel || state.ask || state.approval);
+    // 模态浮层（菜单/命令面板/输出面板/提问/审批）打开时不显示联想或提及浮层，避免叠层错乱
+    const modalBlocking = !!(state.menu || state.palette || state.cmdPanel || state.ask || state.approval);
     if (!modalBlocking && state.inputText.startsWith('/')) {
       // 用户按 Esc 关闭过联想且文本未变 → 保持隐藏（否则 repaintTree 每次
       // 按 inputText 重新生成列表，Esc 就失效了——review 抓到的 bug）
@@ -1692,16 +1698,62 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       }
     }
 
-  // 命令面板浮层（/theme alert 等）：
-  // 绝对定位、水平垂直居中、zIndex 高于内容；每帧按视口重算位置，行内容原地更新
-  // （细胞池复用，不重建 TextRenderable）。
+  // 命令选择浮层（通用菜单 / 全局命令面板共用）：
+  // 绝对定位、底边贴住灰色块；每帧按视口重算位置，行内容原地更新（细胞池复用）。
+  // 审批/提问优先级更高：即使 palette 此前已打开，也先隐藏浮层避免遮挡安全关键交互。
   if (tree.menuOverlay) {
-    tree.menuOverlay.backgroundColor = theme.footerBg; // 输入区同底（主题切换跟随），不透明浮于对话流之上
+    tree.menuOverlay.backgroundColor = theme.footerBg;
+    const palette = state.palette;
     const menu = state.menu;
-    if (!menu) {
-      tree.menuOverlay.visible = false;
+    const modalAbove = !!(state.approval || state.ask);
+    const resetRowMap = (): void => {
       tree.menuRowMap = [];
-    } else {
+      tree.menuRowMapKind = 'none';
+    };
+    if (modalAbove) {
+      tree.menuOverlay.visible = false;
+      resetRowMap();
+    } else if (palette) {
+      // 全局命令面板：复用输入区同宽同左、底边贴灰块的 menuOverlay；不另建第三套样式。
+      const vwMenu = width ?? 80;
+      const heroFooter = hero && !!tree.footerBox;
+      const footerW = heroFooterWidth(vwMenu, heroFooter);
+      const panelW = Math.max(12, footerW - 1);
+      // 总预算上限 18 行；至少给标题/搜索/操作提示留出空间，面板不盖住输入区。
+      const maxPanelRows = Math.max(5, Math.min(18, footerTop - 1));
+      const panelRows = palettePanelRows(palette, panelW, state.language, maxPanelRows);
+      tree.menuOverlay.backgroundColor = theme.footerBg;
+      tree.menuOverlay.visible = true;
+      tree.menuOverlay.top = Math.max(1, footerTop - panelRows.length);
+      tree.menuOverlay.left = heroFooter ? Math.max(1, 1 + Math.round((vwMenu - 2 - footerW) / 2)) : 1;
+      tree.menuOverlay.width = panelW + 1; // 竖线 1 列 + 卡片 panelW = 输入区同宽
+      if (tree.menuBar) {
+        tree.menuBar.height = panelRows.length;
+        tree.menuBar.content = Array(panelRows.length).fill(ACCENT_BAR).join('\n');
+        tree.menuBar.fg = parseColor(theme.suggestBorder);
+        tree.menuBar.bg = parseColor(theme.footerBg);
+      }
+      const rowMap: number[] = [];
+      for (const r of panelRows) rowMap.push(r.menuIdx ?? -1);
+      tree.menuRowMap = rowMap;
+      tree.menuRowMapKind = 'palette';
+      for (let i = 0; i < tree.menuCells.length; i++) {
+        const cell = tree.menuCells[i]!;
+        if (i >= panelRows.length) {
+          // 清掉上一菜单/上一帧的长表尾部，避免隐藏 cell 残留旧内容
+          cell.visible = false;
+          cell.content = '';
+          continue;
+        }
+        cell.visible = true;
+        try {
+          applyRowToCell(cell, panelRows[i]!, theme);
+          cell.bg = parseColor(theme.footerBg);
+        } catch (e) {
+          logCrash('palette-row', e);
+        }
+      }
+    } else if (menu) {
       const isModel = menu.id === 'model';
       const panelBg = isModel ? theme.suggestBg : theme.footerBg;
       tree.menuOverlay.backgroundColor = panelBg;
@@ -1735,20 +1787,25 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       const rowMap: number[] = [];
       for (const r of panelRows) rowMap.push(r.menuIdx ?? -1);
       tree.menuRowMap = rowMap;
+      tree.menuRowMapKind = 'menu';
       for (let i = 0; i < tree.menuCells.length; i++) {
-        const cell = tree.menuCells[i];
+        const cell = tree.menuCells[i]!;
         if (i >= panelRows.length) {
           cell.visible = false;
+          cell.content = '';
           continue;
         }
         cell.visible = true;
         try {
-          applyRowToCell(cell, panelRows[i], theme);
+          applyRowToCell(cell, panelRows[i]!, theme);
           cell.bg = parseColor(panelBg); // 复用细胞时清除上一菜单底色
         } catch (e) {
           logCrash('menu-row', e);
         }
       }
+    } else {
+      tree.menuOverlay.visible = false;
+      resetRowMap();
     }
   }
 
@@ -1995,8 +2052,8 @@ interface MouseEventLike {
  * 滚轮上/下 → 滚动意图（每格约 3 行），与键盘滚动同一套机制；只在 scroll 类型事件时
  * 消费，点击/移动保持默认行为（不干扰输入框聚焦）。同方向连续滚轮累加步长——
  * 帧执行期间到达的多格并入同一意图，由尾沿补帧一次性消费，快速连滚不丢格。
- * 左键点击优先级：① 菜单浮层选项行（选中并确认，等同数字键+Enter）② 审批卡片
- * ③ 命令联想/@ 提及浮层 ④ 待发送消息选中 ⑤ 思考/token 模块展开收起 ⑥ 工具卡片。
+ * 左键点击优先级：① 审批/提问 ② 全局命令面板 ③ 菜单浮层选项行（选中并确认，等同数字键+Enter）
+ * ④ 命令联想/@ 提及浮层 ⑤ 待发送消息选中 ⑥ 思考/token 模块展开收起 ⑦ 工具卡片。
  * 浮层打开时点击不穿透到下层内容（避免误触被遮挡的工具卡片）。
  * 坐标语义：MouseEvent.y 为 0-based（实测 SGR y 减 1）；repaintTree 已把
  * 每个可见卡片/思考行按事件坐标登记（内容行 i → y = i）。
@@ -2016,7 +2073,7 @@ export function handleTuiMouseEvent(
     e.x >= box.screenX && e.x < box.screenX + box.width;
   const mark = tree.omniTitle;
   if (e.type === 'down' && e.button === 0 && mark?.visible &&
-      !state.menu && !state.ask && !tree.suggestBox?.visible && !tree.cmdPanelOverlay?.visible &&
+      !state.menu && !state.palette && !state.ask && !tree.suggestBox?.visible && !tree.cmdPanelOverlay?.visible &&
       typeof e.x === 'number' && typeof e.y === 'number') {
     const cell = tree.omniCells[0];
     if (cell && e.x >= cell.screenX && e.x < cell.screenX + cell.width &&
@@ -2028,7 +2085,7 @@ export function handleTuiMouseEvent(
     }
   }
   // 任何模态浮层打开时清掉陈旧选区，避免拖选状态截留模态鼠标事件
-  if (state.menu || state.cmdPanel || state.ask || state.approval) {
+  if (state.menu || state.palette || state.cmdPanel || state.ask || state.approval) {
     if (tree.sel) tree.sel = null;
   }
   // —— 拖选复制与内容行纯点击（字符级精选取中，见 AGENTS.md）——
@@ -2077,6 +2134,44 @@ export function handleTuiMouseEvent(
       return;
     }
   }
+  // 全局命令面板（Ctrl+P）：审批/提问之外的最高鼠标优先级；滚轮移动选择、点击执行，
+  // 面板外点击/滚动不穿透到下层内容或命令输出面板。关闭时清掉 rowMap/选区并恢复输入焦点。
+  if (state.palette && !state.approval && !state.ask) {
+    if (e.type === 'scroll' && e.scroll) {
+      const dir = e.scroll.direction;
+      if (dir === 'up' || dir === 'down') {
+        const step = Math.min(6, Math.max(1, Math.round(e.scroll.delta ?? 1)));
+        movePaletteSelection(state.palette, dir === 'up' ? -step : step, { wrap: false });
+        void paint();
+      }
+      return;
+    }
+    if (
+      e.type === 'down' &&
+      e.button === 0 &&
+      typeof e.y === 'number' &&
+      tree.menuOverlay &&
+      tree.menuRowMapKind === 'palette' &&
+      withinX(tree.menuOverlay)
+    ) {
+      const overlayTop = (tree.menuOverlay.top ?? 0) as number;
+      const panelIdx = e.y - overlayTop;
+      const resultIdx = panelIdx >= 0 && panelIdx < tree.menuRowMap.length ? tree.menuRowMap[panelIdx] ?? -1 : -1;
+      const entry = resultIdx >= 0 ? state.palette.results[resultIdx] : undefined;
+      if (entry) {
+        state.palette.selectedIndex = resultIdx;
+        state.palette = null;
+        tree.menuOverlay.visible = false;
+        tree.menuRowMap = [];
+        tree.menuRowMapKind = 'none';
+        tree.sel = null;
+        tree.input?.focus();
+        state.paletteExecute?.(entry);
+        void paint();
+      }
+    }
+    return;
+  }
   // 菜单浮层（/theme /permission /settings language 等）：点击选项行 = 选中并确认；
   // 滚轮上下滚动高亮项（跳过分组头）；面板外点击不穿透。
   if (state.menu) {
@@ -2098,7 +2193,7 @@ export function handleTuiMouseEvent(
       }
       return;
     }
-    if (e.type === 'down' && e.button === 0 && typeof e.y === 'number' && tree.menuOverlay && withinX(tree.menuOverlay)) {
+    if (e.type === 'down' && e.button === 0 && typeof e.y === 'number' && tree.menuOverlay && tree.menuRowMapKind === 'menu' && withinX(tree.menuOverlay)) {
       const overlayTop = (tree.menuOverlay.top ?? 0) as number;
       const panelIdx = e.y - overlayTop;
       const optIdx = panelIdx >= 0 && panelIdx < tree.menuRowMap.length ? tree.menuRowMap[panelIdx] : -1;
@@ -2448,6 +2543,9 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   // 交互模式通知 onExit 优雅退出（取消运行任务 + exitSession 落盘 + 入口统一 stop）；
   // 单任务模式或二次 Ctrl+C 兜底直接恢复终端并退出进程，避免僵尸进程挂起。
   const onCtrlC = (key: TuiKey): void => {
+    // 全局命令面板打开时拥有输入权：Ctrl+C 交给 interactive 的 palette 分支消费，
+    // 不能在这里清空主输入框草稿或退出进程。
+    if (state.palette) return;
     const r = handleCtrlCKey(key, tree.input);
     if (!r) return;
     key.preventDefault(); // 消费按键：不让输入框/其它 handler 处理 ctrl+c
