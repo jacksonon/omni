@@ -4,10 +4,11 @@
 
 ![Node >= 18](https://img.shields.io/badge/Node-18%2B-brightgreen?style=flat-square) [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue?style=flat-square)](LICENSE)
 
-Omni is a terminal-based AI coding assistant: it reads your codebase, edits files, runs commands, and finishes programming tasks through natural language — with safety guardrails on every step.
+Omni is a terminal-based AI coding assistant: it reads your codebase, edits files, runs commands, and finishes programming tasks through natural language — with safety guardrails on every step. One runtime powers the full-screen TUI, plain-terminal mini, Web/desktop apps, and headless modes.
 
-![Omni TUI](Doc/images/tui.png)
+![Omni TUI (Ctrl+P command palette)](Doc/images/tui.png)
 ![Omni mini](Doc/images/mini.png)
+![Omni Web](Doc/images/web.png)
 ![Omni pet](Doc/images/pet.png)
 
 ## Quickstart
@@ -46,10 +47,10 @@ No key at hand? `npm run mock` starts a local mock API for keyless end-to-end ru
 
 | Command | What it is |
 |---|---|
-| `omni` | Full-screen TUI: scrollable history, Markdown rendering, click-to-expand tool cards, `/` commands + `@` file mentions |
-| `omni mini` | Pure terminal CLI (Codex CLI style): same runtime, plain scrollback lines, `Ctrl+T` to expand/collapse tool output |
+| `omni` | Full-screen TUI: scrollable history, Markdown rendering, click-to-expand tool cards, `/` commands + `@` file mentions, `Ctrl+P` global command palette |
+| `omni mini` | Pure terminal CLI (Codex CLI style): same runtime, adaptive bottom composer, `Ctrl+T` to expand/collapse tool output, Tab to queue / Cmd·Ctrl+Enter to steer while running |
 | `omni exec "<task>"` | Headless mode for scripts/pipes/CI: stdout carries only the result (`--output-format text\|json\|stream-json`) |
-| `omni web` | Local backend (REST + SSE) + browser UI, multi-session sidebar |
+| `omni web` | Local backend (REST + SSE) + browser UI: multi-session sidebar, `Cmd+K` search everything (sessions/commands/settings/files), remote pairing and tunneling |
 | `omni bot` | Menu-bar/tray assistant with a global summon shortcut (desktop app) |
 | `omni pet` | Desktop companion that follows tasks across CLI, mini, TUI, exec, Web and Electron (desktop app) |
 | `omni server` | Shared server lifecycle; TUI/mini/exec/Web/Electron reuse one broker (`--local` opts out) |
@@ -85,11 +86,12 @@ Background reading (different tasks and harnesses — **not** a like-for-like co
 
 ## Features
 
-- **Agent loop**: streams the model → runs tool calls in parallel → feeds results back; failures are returned to the model so it fixes its own mistakes
+- **Agent loop**: streams the model → runs tool calls in parallel → feeds results back; failures are returned to the model so it fixes its own mistakes; supports subagents, parallel orchestration, dynamic workflows and a team board
 - **Tools**: files (`read`/`write`/`edit`), `search_code`, `run_command`, `skill`, `lsp` navigation, plus runtime tools (`delegate` subagents, MCP, `web_fetch`/`web_search`, `ask_user`, team board)
-- **Safety first**: permission tiers (`full`/`safe`/`ask`/`read`), dangerous-command confirmation, approval UI, audit log, workspace trust, OS-level sandbox
-- **Memory & sessions**: `AGENTS.md` project/global memory cascade, JSONL session persistence with resume/fork/rewind
+- **Safety first**: permission tiers (`full`/`safe`/`ask`/`read`), dangerous-command confirmation, approval UI, audit log, workspace trust, OS-level sandbox, AI auto-review
+- **Memory & sessions**: `AGENTS.md` project/global memory cascade, structured memory (provenance plus file/dependency baselines that flag entries for review when they change), JSONL session persistence with resume/fork/rewind/rename/pin/archive, secret redaction
 - **Multi-model**: `providers` groups (one gateway, many models), `/model` switching, Completions + Responses protocols, reasoning levels
+- **Cross-surface UX**: TUI `Ctrl+P` command palette; shared `/copy` target picker across TUI/CLI/mini (whole reply/code blocks/quotes); Web `Cmd+K` search everything; mini queue/steer and `/thinking`; `/recap` read-only summary
 - **Desktop companion**: `omni pet` follows tasks across every surface (original cat/dog; dedicated conversation and output window, drag across monitors; Web/Electron can import transparent PNG/WebP sprites)
 - **Extensible**: MCP servers, lifecycle hooks, skills, plugins, headless `exec`/`mcp-server` for CI
 

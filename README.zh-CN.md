@@ -4,10 +4,11 @@
 
 ![Node >= 18](https://img.shields.io/badge/Node-18%2B-brightgreen?style=flat-square) [![License](https://img.shields.io/badge/license-BSD--3--Clause-blue?style=flat-square)](LICENSE)
 
-Omni 是一个终端型 AI 编程助手：读代码、改文件、跑命令，用自然语言完成编程任务——每一步都有安全护栏。
+Omni 是一个终端型 AI 编程助手：读代码、改文件、跑命令，用自然语言完成编程任务——每一步都有安全护栏。同一运行时覆盖全屏 TUI、纯终端 mini、Web/桌面端与 Headless 模式。
 
-![Omni TUI](Doc/images/tui.png)
+![Omni TUI（Ctrl+P 全局命令面板）](Doc/images/tui.png)
 ![Omni mini](Doc/images/mini.png)
+![Omni Web](Doc/images/web.png)
 ![Omni 宠物](Doc/images/pet.png)
 
 ## 快速开始
@@ -45,10 +46,10 @@ omni                             # 交互会话
 
 | 命令 | 说明 |
 |---|---|
-| `omni` | 全屏 TUI：可滚动历史、Markdown 渲染、可点击展开的工具卡片、`/` 命令 + `@` 文件提及 |
-| `omni mini` | 纯终端 CLI（Codex CLI 风格）：同一套运行时，普通滚动行，`Ctrl+T` 展开/收起工具输出 |
+| `omni` | 全屏 TUI：可滚动历史、Markdown 渲染、可点击展开的工具卡片、`/` 命令 + `@` 文件提及、`Ctrl+P` 全局命令面板 |
+| `omni mini` | 纯终端 CLI（Codex CLI 风格）：同一套运行时，页底自适应输入区，`Ctrl+T` 展开/收起工具输出，运行中 Tab 排队 / Cmd·Ctrl+Enter 插话 |
 | `omni exec "<任务>"` | Headless 模式（脚本/管道/CI）：stdout 只出结果（`--output-format text\|json\|stream-json`） |
-| `omni web` | 本地后端（REST + SSE）+ 浏览器界面，多会话侧栏 |
+| `omni web` | 本地后端（REST + SSE）+ 浏览器界面：多会话侧栏、`Cmd+K` 统一搜索（会话/命令/设置/文件）、远程配对与隧道 |
 | `omni bot` | 菜单栏/托盘常驻助手 + 全局快捷键唤起（桌面应用） |
 | `omni pet` | 桌面宠物：跟随 CLI、mini、TUI、exec、Web、Electron 的任务（桌面应用） |
 | `omni server` | 共享 Server 生命周期；TUI/mini/exec/Web/Electron 共用一个 broker（`--local` 回退） |
@@ -77,11 +78,12 @@ npx tsx scripts/eval/run-headless-eval.ts --real --repeat 5
 
 ## 特性
 
-- **Agent 主循环**：流式调模型 → 并行执行工具 → 结果回传；失败信息回传给模型自我修正
+- **Agent 主循环**：流式调模型 → 并行执行工具 → 结果回传；失败信息回传给模型自我修正；支持子代理、并行编排、动态工作流与 Team 看板
 - **工具集**：文件读写改（`read`/`write`/`edit`）、`search_code`、`run_command`、`skill`、`lsp` 导航，+ 运行时工具（`delegate` 子代理、MCP、`web_fetch`/`web_search`、`ask_user`、Team 看板）
-- **安全优先**：权限分级（`full`/`safe`/`ask`/`read`）、危险命令确认、审批 UI、审计日志、工作区信任、OS 级沙箱
-- **记忆与会话**：`AGENTS.md` 项目/全局记忆级联、JSONL 会话持久化（恢复/分叉/回滚）
+- **安全优先**：权限分级（`full`/`safe`/`ask`/`read`）、危险命令确认、审批 UI、审计日志、工作区信任、OS 级沙箱、AI 自动审批
+- **记忆与会话**：`AGENTS.md` 项目/全局记忆级联、结构化记忆（记录来源与文件/依赖基线，变化时标记待复核）、JSONL 会话持久化（恢复/分叉/回滚/重命名/置顶/归档）、密钥脱敏
 - **多模型**：`providers` 分组（一个网关挂多模型）、`/model` 切换、Completions + Responses 双协议、思考级别
+- **跨端交互**：TUI `Ctrl+P` 全局命令面板；TUI/CLI/mini 共享 `/copy` 目标选择器（整条回复/代码块/引用）；Web `Cmd+K` 搜索一切；mini 队列/插话与 `/thinking`；`/recap` 只读总结
 - **桌面宠物**：`omni pet` 跨端跟随任务（原创猫/狗形象；点击专属对话与输出窗、跨屏拖动记忆位置；Web/Electron 可导入透明 PNG/WebP 精灵图）
 - **可扩展**：MCP 服务器、生命周期 hooks、技能、插件、Headless `exec`/`mcp-server` 进 CI
 
