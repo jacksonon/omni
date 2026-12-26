@@ -18,12 +18,12 @@
  */
 import { mkdir, readFile, readdir, rm, stat, unlink, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
-import { exec } from 'node:child_process';
+import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { sessionIdFromPath } from './session.js';
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 /** 单文件快照字节上限：超过则跳过该文件（防快照被大文件撑爆；与 UndoStack.SNAPSHOT_MAX_BYTES 同量级） */
 export const CHECKPOINT_FILE_MAX_BYTES = 1024 * 1024;
@@ -89,7 +89,7 @@ export function isExcludedPath(abs: string, cwd: string): boolean {
  */
 export async function modifiedTrackedFiles(cwd: string): Promise<string[]> {
   try {
-    const { stdout } = await execAsync('git status --porcelain', { cwd, timeout: 5000, maxBuffer: 4 * 1024 * 1024 });
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain'], { cwd, timeout: 5000, maxBuffer: 4 * 1024 * 1024 });
     const out: string[] = [];
     for (const line of stdout.split('\n')) {
       if (line.length < 4) continue;
@@ -489,13 +489,12 @@ export async function removeCheckpoints(sessionPath: string | undefined, cwd = p
  */
 export async function autoGitCommit(userMessage: string, cwd = process.cwd()): Promise<string | null> {
   try {
-    const { stdout: status } = await execAsync('git status --porcelain', { cwd, timeout: 5000, maxBuffer: 1024 * 1024 });
+    const { stdout: status } = await execFileAsync('git', ['status', '--porcelain'], { cwd, timeout: 5000, maxBuffer: 1024 * 1024 });
     if (!status.trim()) return null; // 无改动
-    await execAsync('git add -A', { cwd, timeout: 10_000 });
+    await execFileAsync('git', ['add', '-A'], { cwd, timeout: 10_000 });
     // 消息：用户消息首行摘要（截 72 字符；空消息回退固定文案）
     const firstLine = userMessage.replace(/\s+/g, ' ').trim().slice(0, 72) || 'omni 自动提交';
-    const escaped = firstLine.replace(/"/g, '\\"');
-    const { stdout } = await execAsync(`git commit -m "${escaped}"`, { cwd, timeout: 10_000 });
+    const { stdout } = await execFileAsync('git', ['commit', '-m', firstLine], { cwd, timeout: 10_000 });
     const hash = stdout.match(/\[.*? ([0-9a-f]+)\]/)?.[1] ?? '';
     return `已自动提交 ${hash ? `${hash} ` : ''}：${firstLine}`;
   } catch {

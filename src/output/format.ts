@@ -384,12 +384,28 @@ export interface UnifiedDiff {
 /** diff 展示行数上限（超出按行截断，防大文件把卡片撑爆） */
 const DIFF_MAX_ROWS = 300;
 
+/** LCS 矩阵单元预算：超大文件改用线性前缀/后缀裁剪，避免 O(n×m) 内存与卡顿 */
+const MAX_DIFF_CELLS = 1_500_000;
+
 /** 行级 LCS：未改动/删除/新增的操作序列（sideBySideDiff 与 countDiffLines 共用） */
 function lineOps(original: string, content: string): { t: '=' | 'd' | 'i'; line: string }[] {
   const a = original.split('\n');
   const b = content.split('\n');
   const n = a.length;
   const m = b.length;
+  if (n * m > MAX_DIFF_CELLS) {
+    // 线性兜底：保留公共前后缀，中间整段替换（大文件 diff 预览足够且不爆内存）。
+    let pre = 0;
+    while (pre < n && pre < m && a[pre] === b[pre]) pre++;
+    let suf = 0;
+    while (suf < n - pre && suf < m - pre && a[n - 1 - suf] === b[m - 1 - suf]) suf++;
+    const ops: { t: '=' | 'd' | 'i'; line: string }[] = [];
+    for (let i = 0; i < pre; i++) ops.push({ t: '=', line: a[i]! });
+    for (let i = pre; i < n - suf; i++) ops.push({ t: 'd', line: a[i]! });
+    for (let i = pre; i < m - suf; i++) ops.push({ t: 'i', line: b[i]! });
+    for (let i = n - suf; i < n; i++) ops.push({ t: '=', line: a[i]! });
+    return ops;
+  }
   const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
   for (let i = n - 1; i >= 0; i--) {
     for (let j = m - 1; j >= 0; j--) {
@@ -615,14 +631,10 @@ export function toolCardLines(card: ToolCardView, contentWidth: number): ToolCar
     });
   } else if (isRead) {
     const paths = card.paths ?? [];
-    if (paths.length > 1) {
-      const exploredHead = `→ Explored — ${paths.length} reads`;
-      lines.push({ text: padInner(`  ${exploredHead}${spinSuffix}`, contentWidth), role: 'cmd' });
-    } else {
-      lines.push({ text: padInner(`  ${card.summary}${spinSuffix}`, contentWidth), role: 'cmd' });
-    }
+    const head = paths.length > 1 ? `→ Explored — ${paths.length} reads` : card.summary;
+    lines.push({ text: padInner(`  ${truncateToWidth(head, Math.max(1, inner - 2))}${spinSuffix}`, contentWidth), role: 'cmd' });
   } else if (isSearch || card.name === 'list_directory' || card.name === 'web_fetch') {
-    lines.push({ text: padInner(`  ${card.summary}${spinSuffix}`, contentWidth), role: 'cmd' });
+    lines.push({ text: padInner(`  ${truncateToWidth(card.summary, Math.max(1, inner - 2))}${spinSuffix}`, contentWidth), role: 'cmd' });
   } else {
     const segs = wrapText(card.summary, inner - 1 - spinSuffix.length);
     if (segs.length === 0) {

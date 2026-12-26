@@ -18,7 +18,7 @@ import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { prepareRun } from './main.js';
 import type { ConfigOverrides } from './config/index.js';
-import { createSession, appendSessionMessages, finalizeSession, persistableMessages } from './agent/session.js';
+import { createSession, appendSessionMessages, finalizeSession, persistableMessages, replaceSessionMessages } from './agent/session.js';
 import { EventRecorder } from './agent/events.js';
 import { prepareContext } from './agent/context.js';
 import { runAgent } from './agent/loop.js';
@@ -33,6 +33,8 @@ interface AcpSession {
   messages: ChatCompletionMessageParam[];
   runOpts: RunOptions;
   abort: AbortController | null;
+  /** 已写入 JSONL 的可落盘消息数（增量追加，避免每轮重复写入全部历史）。 */
+  persisted: number;
 }
 
 /** 安静 Output：ACP 的输出走 JSON-RPC 响应/通知，终端过程不打印 */
@@ -106,6 +108,7 @@ export async function runAcpServer(overrides: ConfigOverrides, options: { local?
       messages,
       runOpts,
       abort: null,
+      persisted: 0,
     };
   }
 
@@ -147,6 +150,7 @@ export async function runAcpServer(overrides: ConfigOverrides, options: { local?
         }
         active = s;
         s.abort = new AbortController();
+        s.runOpts.abortSignal = s.abort.signal;
         try {
           s.messages.push({ role: 'user', content: text });
           const client = s.runOpts.modelRuntime?.client ?? ctx.client;
@@ -158,14 +162,21 @@ export async function runAcpServer(overrides: ConfigOverrides, options: { local?
             sessionId: s.id,
             update: { sessionUpdate: 'agent_message', content: { type: 'text', text: lastAssistantText(s.messages) } },
           });
-          // 持久化（JSONL 生态互通）
-          await appendSessionMessages(s.file, persistableMessages(s.messages)).catch(() => {});
+          // 持久化（JSONL 生态互通）：只追加本轮新增增量；压缩导致缩短则整体重写。
+          const persistable = persistableMessages(s.messages);
+          if (s.persisted > persistable.length) {
+            if (await replaceSessionMessages(s.file, s.messages).catch(() => false)) s.persisted = persistable.length;
+          } else if (persistable.length > s.persisted) {
+            await appendSessionMessages(s.file, persistable.slice(s.persisted)).catch(() => {});
+            s.persisted = persistable.length;
+          }
           if (s.runOpts.events) await s.runOpts.events.flush().catch(() => {});
           await finalizeSession(s.file).catch(() => {});
           respond(id, { stopReason: s.abort.signal.aborted ? 'cancelled' : 'end_turn' });
         } catch (err) {
           respondError(id, -32000, err instanceof Error ? err.message : String(err));
         } finally {
+          s.runOpts.abortSignal = undefined;
           s.abort = null;
           active = null;
         }
@@ -198,6 +209,11 @@ export async function runAcpServer(overrides: ConfigOverrides, options: { local?
       return; // 非 JSON 行忽略
     }
     if (msg.id == null || !msg.method) return; // 通知忽略（客户端→服务器的 notification 无需处理）
+    // session/cancel 必须绕过串行队列立即执行，否则会排在正在运行的 session/prompt 之后永远取消不了。
+    if (msg.method === 'session/cancel') {
+      void handle(msg.method, msg.params ?? {}, msg.id).catch(() => {});
+      return;
+    }
     // 请求串行：tail 链保证顺序处理（共享 runOpts 无并发交错）
     tail = tail.then(() => handle(msg.method!, msg.params ?? {}, msg.id!)).catch(() => {});
   });

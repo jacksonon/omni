@@ -247,17 +247,9 @@ export class ConsoleOutput implements Output {
       return;
     }
 
-    if (isTTY) {
-      // TTY：常规工具开框（顶边 + 命令 + ⏳ 执行中），若后续无其它输出则原地收口
-      console.log(`\n  ${`╭${'─'.repeat(inner)}╮`}`);
-      for (const seg of wrapText(argsPreview, inner - 1)) console.log(`  ${cardContentLine(seg, inner)}`);
-      console.log(`  ${dim(cardContentLine('⏳ 执行中…', inner))}`);
-      entry.boxOpen = true;
-      this.outSeq++;
-      entry.boxOpenSeq = this.outSeq;
-    } else {
-      this.outSeq++;
-    }
+    // 常规工具延迟到 onToolResult 一次画完整卡片：并行工具/审批/提问会在 start 与
+    // result 之间插入其它输出，提前画的「⏳ 执行中…」占位框无法安全原位擦除，会残留。
+    this.outSeq++;
   }
 
   onToolResult(ok: boolean, chars: number, preview?: string[], detail?: ToolResultDetail, toolSeq?: number): void {
@@ -430,6 +422,12 @@ export class ConsoleOutput implements Output {
     this.spinner = null;
     this.activeTools.clear();
     this.fallbackTools = [];
+    // 流异常可能跳过 onAnswerEnd：清空半截回答缓冲与围栏状态，避免污染下一轮。
+    if (this.answerBuf.length > 0) {
+      try { process.stdout.write(this.answerInFence ? this.answerBuf : inlineMathToText(this.answerBuf)); } catch { /* ignore */ }
+      this.answerBuf = '';
+    }
+    this.answerInFence = false;
     // 本轮用量 dim 行（无用量不打印；成本 >0 才附带，避免未知单价时误导性 $0）
     if (this.turnPrompt > 0 || this.turnCompletion > 0) {
       const costSeg = this.turnCost > 0 ? ` · 预估成本 $${this.turnCost.toFixed(6)}` : '';

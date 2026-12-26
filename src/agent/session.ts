@@ -12,7 +12,7 @@
  * 过滤：注入上下文的环境脚手架（[项目记忆 / [全局记忆 / [已按任务预载 的 system 消息）
  * 不落盘——它们随文件/配置变化，下次恢复时由 prepareContext 按最新内容重新注入。
  */
-import { appendFile, mkdir, readFile, readdir, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, readFile, readdir, rename, rm, writeFile } from 'node:fs/promises';
 import { existsSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -162,6 +162,34 @@ export async function truncateSessionFile(file: string, keepCount: number): Prom
     return seen;
   } catch {
     return null;
+  }
+}
+
+/**
+ * 用给定消息列表原子重写会话文件的消息部分（/compact 压缩后保持磁盘与内存一致；
+ * 保留 meta 首行并刷新 updated）。辅助行（ev/wfile）不保留以免与重写后的消息错位。
+ */
+export async function replaceSessionMessages(
+  file: string,
+  msgs: ChatCompletionMessageParam[]
+): Promise<boolean> {
+  try {
+    if (!existsSync(file)) return false;
+    const raw = await readFile(file, 'utf8');
+    const nl = raw.indexOf('\n');
+    const first = nl < 0 ? raw : raw.slice(0, nl);
+    let meta: SessionMeta | null = null;
+    try { meta = parseSessionMeta(JSON.parse(first)); } catch { meta = null; }
+    if (!meta) return false;
+    meta.updated = Date.now();
+    const lines = [JSON.stringify({ t: 'meta', ...meta })];
+    for (const m of persistableMessages(msgs)) lines.push(JSON.stringify({ t: 'm', m: redactDeep(m) }));
+    const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+    await writeFile(tmp, lines.join('\n') + '\n', 'utf8');
+    await rename(tmp, file);
+    return true;
+  } catch {
+    return false;
   }
 }
 

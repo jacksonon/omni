@@ -2520,6 +2520,8 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   const exitHandlers = new Set<() => void>();
   let ctrlCExiting = false;
   let destroyed = false;
+  let stopped = false; // stop() 后置位：迟到 paint 直接 no-op（必须在早期按键回调前声明，避免 TDZ）
+  let tree!: TuiTree;  // mountTree 在主题协商完成后赋值；协商窗口内按键回调须判空
   // 工具审批卡片按键（安全护栏）：仅 y 批准，n/Enter/Esc 安全拒绝。
   // 必须在能力协商（waitForThemeMode）之前注册——实测 OpenTUI 在协商/paint 完成后
   // 才注册的 keypress 全局监听收不到按键（事件派发已与监听注册脱节）
@@ -2532,7 +2534,10 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   // ask_user 提问面板按键（输入区上方选项）：A-D 字母选对应选项、Esc 取消。
   // 与审批同注册时机（能力协商前）+ preventDefault——运行中输入框保持聚焦，
   // 字母键不拦截会直接打进输入框（自定义输入场景 Enter 提交走 onSubmit 分流）。
-  const onAskKey = (key: TuiKey): void => onAskKeyPress(key, state, tree, () => void paint());
+  const onAskKey = (key: TuiKey): void => {
+    if (!tree) return;
+    onAskKeyPress(key, state, tree, () => void paint());
+  };
   const unsubAsk = () => {
     renderer.keyInput.off('keypress', onAskKey);
   };
@@ -2543,6 +2548,19 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   // 交互模式通知 onExit 优雅退出（取消运行任务 + exitSession 落盘 + 入口统一 stop）；
   // 单任务模式或二次 Ctrl+C 兜底直接恢复终端并退出进程，避免僵尸进程挂起。
   const onCtrlC = (key: TuiKey): void => {
+    // 主题协商完成前 tree 尚未挂载：直接优雅恢复终端退出，避免访问未初始化对象。
+    if (!tree) {
+      key.preventDefault();
+      stopped = true;
+      process.nextTick(() => {
+        if (!destroyed) {
+          destroyed = true;
+          try { (renderer as unknown as { destroy(): void }).destroy(); } catch (err) { logCrash('destroy-on-ctrl-c', err); }
+        }
+        process.exit(0);
+      });
+      return;
+    }
     // 全局命令面板打开时拥有输入权：Ctrl+C 交给 interactive 的 palette 分支消费，
     // 不能在这里清空主输入框草稿或退出进程。
     if (state.palette) return;
@@ -2592,7 +2610,7 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   } catch {
     // 主题查询失败 → detectedTheme 保持默认深色
   }
-  const tree = mountTree(ctx, state, opts);
+  tree = mountTree(ctx, state, opts);
 
   // 重绘串行化 + 尾沿合并：OpenTUI 渲染器不允许并发 loop()（原生侧非线程安全，
   // 并发调用是闪退高危候选），而流式节流/按键/滚轮/flush 的 paint 可能重叠。
@@ -2602,7 +2620,7 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
   // 单次失败写崩溃日志后继续，不让整个 TUI 拖崩。
   let paintRunning = false;
   let paintQueued = false;
-  let stopped = false; // stop() 后置位：任何迟到的 paint（节流定时器/按键回调）直接 no-op，
+  // stopped 已在早期按键回调前声明；任何迟到的 paint（节流定时器/按键回调）直接 no-op，
   // 不再触碰已销毁的渲染树——否则 repaintTree 在已 destroy 的输入框上设 textColor 会
   // 反复抛「EditBuffer is destroyed」（崩溃日志里 5 连刷的 paint 错误）
   let paintSettled: Promise<void> = Promise.resolve();

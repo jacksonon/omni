@@ -82,7 +82,12 @@ export async function runPluginCommand(args: string[]): Promise<number> {
     // 预览源清单（本地目录可直接读；git 源克隆后才知道——安装函数内部校验）
     const localSrc = path.resolve(src);
     const preview = existsSync(localSrc) ? readPlugin(localSrc) : null;
-    if (preview && !flags.has('--yes')) {
+    if (!flags.has('--yes')) {
+      if (!preview) {
+        // 源不存在，或 git URL 等无法在克隆前预览清单：未显式确认不得自动安装并启用。
+        console.error('插件源不存在或无法预览清单（hooks/MCP 会执行命令）；确认安装并启用请加 --yes');
+        return 1;
+      }
       console.log(`将安装：${describePlugin(preview)}`);
       if (!(await confirm('确认安装并启用？'))) {
         console.log('已取消');

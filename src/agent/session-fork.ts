@@ -70,18 +70,14 @@ export async function sendSessionMessage(
   // 当前会话的消息（保存/恢复用）
   currentMessages: ChatCompletionMessageParam[]
 ): Promise<string | null> {
+  const savedMessages = [...currentMessages];
   try {
     // 查找目标会话
-    const { findSessionById } = await import('./session.js');
+    const { findSessionById, appendSessionMessages } = await import('./session.js');
     const targetFile = await findSessionById(sessionId);
     if (!targetFile) return null;
     const loaded = await loadSession(targetFile);
     if (!loaded) return null;
-
-    // 保存当前消息快照
-    const savedMessages = [...currentMessages];
-    // 当前消息数量（用于恢复后截取差值）
-    const savedLen = currentMessages.length;
 
     // 替换为目标会话的上下文
     currentMessages.length = 0;
@@ -89,11 +85,17 @@ export async function sendSessionMessage(
     // 追加用户消息
     currentMessages.push({ role: 'user', content: text });
 
+    // 目标会话的落盘路径/事件流必须隔离：不能把目标会话消息写进当前会话文件。
+    const targetRunOpts: RunOptions = {
+      ...runOpts,
+      sessionPath: targetFile,
+      events: undefined,
+    };
     // 准备上下文 + 跑一轮 Agent（记录本轮新增消息的起点）
-    await prepareContext(client, model, currentMessages, runOpts.context ?? {}, runOpts.events);
+    await prepareContext(client, model, currentMessages, targetRunOpts.context ?? {}, targetRunOpts.events);
     const beforeLen = currentMessages.length;
     output.onUserMessage(text);
-    await runAgent(client, model, currentMessages, runOpts, output);
+    await runAgent(client, model, currentMessages, targetRunOpts, output);
 
     // 提取新增的助手消息作为结果（本轮起点之后的消息，精确——不受 prepareContext 注入影响）
     const newMsgs = currentMessages.slice(beforeLen);
@@ -106,16 +108,15 @@ export async function sendSessionMessage(
     const result = resultParts.join('\n') || null;
 
     // 落盘目标会话（本轮新增消息）
-    const { appendSessionMessages } = await import('./session.js');
     await appendSessionMessages(targetFile, newMsgs);
     await finalizeSession(targetFile);
-
-    // 恢复当前会话消息（只保留原始消息，不保留目标会话的历史）
-    currentMessages.length = 0;
-    currentMessages.push(...savedMessages);
 
     return result;
   } catch {
     return null;
+  } finally {
+    // 无论成功/失败都恢复当前会话消息，避免交叉污染。
+    currentMessages.length = 0;
+    currentMessages.push(...savedMessages);
   }
 }

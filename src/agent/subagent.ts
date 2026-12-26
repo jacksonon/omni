@@ -361,7 +361,10 @@ export async function runSubagent(
       maxSteps,
       tool: calls.length === 1 ? calls[0].function.name : `${calls.length} 个工具`,
     });
-    const results = await Promise.all(
+    // 停止/取消时与主循环同策略：不等待仍在执行的工具（结果丢弃、立即收尾），
+    // 避免 run_command 最长 120s 阻塞「停止」按钮。
+    let stoppedDuringTools = false;
+    const batch = Promise.all(
       calls.map(async (call) => {
         const tool = opts.tools.find((t) => t.name === call.function.name);
         if (!tool) {
@@ -413,9 +416,29 @@ export async function runSubagent(
         return result;
       })
     );
+    const results = await new Promise<string[]>((resolve) => {
+      let settled = false;
+      const done = (arr: string[]) => {
+        if (settled) return;
+        settled = true;
+        opts.signal?.removeEventListener('abort', onAbort);
+        resolve(arr);
+      };
+      const onAbort = () => {
+        stoppedDuringTools = true;
+        done([]);
+      };
+      if (isStopped(opts)) {
+        onAbort();
+        void batch.catch(() => {});
+        return;
+      }
+      opts.signal?.addEventListener('abort', onAbort, { once: true });
+      batch.then(done, () => done([]));
+    });
     // 停止在工具执行期间到达：工具仍在后台跑（结果丢弃），子代理立即结束。
     // 先补配对占位——assistant(tool_calls) 已入 transcript，续跑（追问）时会原样发送
-    if (isStopped(opts)) {
+    if (stoppedDuringTools || isStopped(opts)) {
       appendInterruptedToolResults(messages, calls);
       return finish('', step + 1);
     }

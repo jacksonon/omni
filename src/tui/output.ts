@@ -369,6 +369,9 @@ export class TuiOutput implements Output {
   onRequestFailed(err: unknown): void {
     this.stopSpinner();
     this.state.spinnerIndex = -1;
+    this.state.generating = false;
+    this.state.liveTokens = 0;
+    this.state.liveGenMs = 0;
     const lang = this.state.language;
     this.state.status = t(lang, 'status.requestFailed');
     pushLine(this.state, { kind: 'warn', text: `${t(lang, 'status.requestFailed')}：${(err as Error)?.message ?? String(err)}` });
@@ -840,6 +843,8 @@ export class TuiOutput implements Output {
     this.state.approval = { tool: next.req.tool, summary: next.req.summary, reason: next.req.reason };
     this.state.approvalResolve = next.resolve;
     this.state.status = tf(this.state.language, 'status.approval', { tool: next.req.tool });
+    // 审批卡追加在内容流末尾：用户上滚阅读时必须回到跟随态，确保危险操作内容可见。
+    this.state.scrollTop = null;
     this.schedulePaint();
   }
 
@@ -899,6 +904,7 @@ export class TuiOutput implements Output {
     };
     this.state.askResolve = next.resolve;
     this.state.status = t(this.state.language, 'status.ask');
+    if (this.state.scrollTop != null) this.state.scrollTop = null;
     this.schedulePaint();
   }
 
@@ -939,6 +945,9 @@ export class TuiOutput implements Output {
     // 不会执行——状态栏会残留「⠋ 思考中」+ spinner 定时器继续跑，用户反馈 ESC 后仍显示）
     this.stopSpinner();
     this.state.spinnerIndex = -1;
+    this.state.generating = false;
+    this.state.liveTokens = 0;
+    this.state.liveGenMs = 0;
     this.state.status = '';
     // 回合结束兜底：清空 delegate 面板残留（正常路径 onToolResult 已逐个移除；
     // 取消/异常中断时可能有未收尾 run——delegate 子代理继续在后台跑，面板行不再显示）

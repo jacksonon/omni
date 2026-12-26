@@ -136,23 +136,40 @@ export function parseWorkflowPlan(text: string): WorkflowStep[] | null {
   }
   const rawSteps = (obj as { steps?: unknown }).steps;
   if (!Array.isArray(rawSteps) || rawSteps.length === 0) return null;
-  const steps: WorkflowStep[] = [];
-  for (const raw of rawSteps.slice(0, 12)) {
+  // 先保留原始下标，跳过空任务后重建下标映射，避免 dependsOn 下标错位。
+  const accepted: Array<{ rawIdx: number; title: string; task: string; rawDeps: unknown; agent?: string }> = [];
+  rawSteps.slice(0, 12).forEach((raw, rawIdx) => {
     const o = raw as { title?: unknown; task?: unknown; dependsOn?: unknown; agent?: unknown };
     const title = typeof o?.title === 'string' ? o.title.trim() : '';
     const task = typeof o?.task === 'string' ? o.task.trim() : '';
-    if (!task) continue;
-    const idx = steps.length;
-    const deps = Array.isArray(o.dependsOn)
-      ? [...new Set(o.dependsOn.filter((x): x is number => Number.isInteger(x) && x >= 0 && x < idx))]
-      : [];
-    steps.push({
-      title: title || `步骤 ${idx + 1}`,
+    if (!task) return;
+    accepted.push({
+      rawIdx,
+      title,
       task,
-      ...(deps.length > 0 ? { dependsOn: deps } : {}),
+      rawDeps: o?.dependsOn,
       ...(typeof o.agent === 'string' && o.agent.trim() ? { agent: o.agent.trim() } : {}),
     });
-  }
+  });
+  const remap = new Map<number, number>();
+  accepted.forEach((a, idx) => remap.set(a.rawIdx, idx));
+  const steps: WorkflowStep[] = accepted.map((a, idx) => {
+    const depSet = new Set<number>();
+    if (Array.isArray(a.rawDeps)) {
+      for (const x of a.rawDeps) {
+        if (!Number.isInteger(x)) continue;
+        const mapped = remap.get(x);
+        if (mapped !== undefined && mapped < idx) depSet.add(mapped);
+      }
+    }
+    const deps = [...depSet];
+    return {
+      title: a.title || `步骤 ${idx + 1}`,
+      task: a.task,
+      ...(deps.length > 0 ? { dependsOn: deps } : {}),
+      ...(a.agent ? { agent: a.agent } : {}),
+    };
+  });
   return steps.length > 0 ? steps : null;
 }
 

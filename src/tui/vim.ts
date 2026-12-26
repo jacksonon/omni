@@ -27,6 +27,11 @@ export interface VimEdit {
 }
 
 const isWordChar = (ch: string): boolean => /[\p{L}\p{N}_]/u.test(ch);
+const isWordAt = (text: string, index: number): boolean => {
+  if (index < 0 || index >= text.length) return false;
+  const cp = text.codePointAt(index)!;
+  return isWordChar(String.fromCodePoint(cp));
+};
 
 /** 代理对安全回退一个完整字符（避免 h 落在 emoji 代理对中间） */
 function prevCharIndex(text: string, cursor: number): number {
@@ -61,31 +66,40 @@ export function vimCurrentLine(text: string, cursor: number): { start: number; e
   return { start: lineStartOf(text, cursor), end: lineEndOf(text, cursor) };
 }
 
-/** 下一个词首（w）：先跳过当前词，再跳过空白/标点 */
+/** 下一个词首（w）：先跳过当前词，再跳过空白/标点（按完整码点移动） */
 function nextWordStart(text: string, cursor: number): number {
   let i = cursor;
-  if (i < text.length && isWordChar(text[i])) {
-    while (i < text.length && isWordChar(text[i])) i++;
+  if (i < text.length && isWordAt(text, i)) {
+    while (i < text.length && isWordAt(text, i)) i = nextCharIndex(text, i);
   }
-  while (i < text.length && !isWordChar(text[i])) i++;
+  while (i < text.length && !isWordAt(text, i)) i = nextCharIndex(text, i);
   return i;
 }
 
 /** 前一个词首（b） */
 function prevWordStart(text: string, cursor: number): number {
-  let i = cursor - 1;
-  while (i > 0 && !isWordChar(text[i])) i--;
-  while (i > 0 && isWordChar(text[i - 1])) i--;
+  let i = cursor > 0 ? prevCharIndex(text, cursor) : 0;
+  while (i > 0 && !isWordAt(text, i)) i = prevCharIndex(text, i);
+  while (i > 0) {
+    const prev = prevCharIndex(text, i);
+    if (!isWordAt(text, prev)) break;
+    i = prev;
+  }
   return Math.max(0, i);
 }
 
-/** 词尾（e）：先向前推进 1 位再移动到当前/下一个词的最后一个字符（避免停在词尾卡死） */
+/** 词尾（e）：先向前推进一个完整码点，再移动到当前/下一个词的最后一个字符 */
 function wordEnd(text: string, cursor: number): number {
   if (text.length === 0) return 0;
-  let i = Math.min(nextCharIndex(text, cursor), text.length - 1);
-  while (i < text.length && !isWordChar(text[i])) i++;
-  while (i + 1 < text.length && isWordChar(text[i + 1])) i++;
-  return Math.min(Math.max(0, i), text.length - 1);
+  let i = cursor >= text.length ? prevCharIndex(text, text.length) : nextCharIndex(text, cursor);
+  while (i < text.length && !isWordAt(text, i)) i = nextCharIndex(text, i);
+  if (i >= text.length) return prevCharIndex(text, text.length);
+  for (;;) {
+    const next = nextCharIndex(text, i);
+    if (next < text.length && isWordAt(text, next)) i = next;
+    else break;
+  }
+  return i;
 }
 
 /** 上下移动一行（保持列号，clamp 到行尾） */
@@ -201,7 +215,7 @@ export function applyVimNormal(
     case 'y':
       return base({ pending: key });
     case 'G':
-      return base({ cursor: text.length });
+      return base({ cursor: text.length === 0 ? 0 : prevCharIndex(text, text.length) });
     case 'i':
       return base({ insert: true });
     case 'a':

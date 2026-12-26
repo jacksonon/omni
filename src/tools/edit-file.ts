@@ -105,11 +105,8 @@ export const editFileTool: Tool = {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     await fs.writeFile(filePath, result, 'utf8');
 
-    // 统计改动行数（用于卡片摘要）
-    const { add, rem } = diffStats(original, result);
-    // diffStats 是行级 LCS 的精确增删数——对"oldStr 是 N 行 + newStr 是 M 行"
-    // 整段替换会显示为 +(M-K) −(N-K)（K=未变行），对用户认知偏大。
-    // 我们改用"语义化"统计：oldLines 与 newLines 长度差，对外更直观。
+    // 统计改动行数（用于卡片摘要）：oldLines 与 newLines 长度差对外更直观；
+    // 不再额外跑整文件 LCS（大文件上 O(n×m) 无意义开销）。
     const oldLines = oldStr ? oldStr.split('\n').length : 0;
     const newLines = newStr ? newStr.split('\n').length : 0;
     const isDelete = newStr === '';
@@ -159,45 +156,6 @@ function lineOf(text: string, pos: number): number {
     if (text[i] === '\n') n++;
   }
   return n;
-}
-
-/** 行级 LCS 增删统计（与 format.ts lineOps 等价，工具内自包含不引外部） */
-function diffStats(original: string, content: string): { add: number; rem: number } {
-  const a = original.split('\n');
-  const b = content.split('\n');
-  const n = a.length;
-  const m = b.length;
-  const dp: number[][] = Array.from({ length: n + 1 }, () => new Array<number>(m + 1).fill(0));
-  for (let i = n - 1; i >= 0; i--) {
-    for (let j = m - 1; j >= 0; j--) {
-      dp[i][j] = a[i] === b[j] ? dp[i + 1][j + 1] : Math.max(dp[i + 1][j], dp[i][j + 1]);
-    }
-  }
-  let add = 0,
-    rem = 0,
-    i = 0,
-    j = 0;
-  while (i < n && j < m) {
-    if (a[i] === b[j]) {
-      i++;
-      j++;
-    } else if (dp[i + 1][j] >= dp[i][j + 1]) {
-      rem++;
-      i++;
-    } else {
-      add++;
-      j++;
-    }
-  }
-  while (i < n) {
-    rem++;
-    i++;
-  }
-  while (j < m) {
-    add++;
-    j++;
-  }
-  return { add, rem };
 }
 
 /** 缩进容差匹配：把 text 与 oldStr 都按行 trim 后再匹配。返回首个匹配位置和长度。 */

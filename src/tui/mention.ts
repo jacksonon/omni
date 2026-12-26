@@ -96,17 +96,29 @@ function listTopLevelMentions(baseDir: string, dirPart: string): string[] {
  * （跨目录——不用一级一级选择下去）：对相对路径做模糊评分，目录优先 + 路径浅优先 +
  * 名称排序；跳过噪音目录、隐藏文件（查询以 . 开头才显示）、条目/深度上限。
  */
+const mentionResultCache = new Map<string, { at: number; result: string[] }>();
+const MENTION_CACHE_TTL_MS = 300;
+const MENTION_CACHE_MAX = 32;
+
 export function listMentionCandidates(cwd: string, query: string): string[] {
+  const cacheKey = `${cwd}\0${query}`;
+  const cached = mentionResultCache.get(cacheKey);
+  if (cached && Date.now() - cached.at < MENTION_CACHE_TTL_MS) return cached.result;
   const lastSlash = query.lastIndexOf('/');
   const dirPart = lastSlash >= 0 ? query.slice(0, lastSlash) : '';
   const q = query.slice(lastSlash + 1);
   const baseDir = dirPart ? path.resolve(cwd, dirPart) : cwd;
-  if (!q) return listTopLevelMentions(baseDir, dirPart); // 空查询：顶层浏览
+  if (!q) {
+    const top = listTopLevelMentions(baseDir, dirPart);
+    rememberMention(cacheKey, top);
+    return top; // 空查询：顶层浏览
+  }
   // 非空查询：baseDir 下递归模糊搜索（跨目录）
   const showHidden = q.startsWith('.');
   const hits: { rel: string; isDir: boolean; name: string; score: number }[] = [];
+  let visited = 0;
   const walk = (rel: string, depth: number): void => {
-    if (depth > MAX_MENTION_DEPTH || hits.length >= MAX_MENTION_WALK) return;
+    if (depth > MAX_MENTION_DEPTH || visited >= MAX_MENTION_WALK) return;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(rel ? path.join(baseDir, rel) : baseDir, { withFileTypes: true });
@@ -114,7 +126,7 @@ export function listMentionCandidates(cwd: string, query: string): string[] {
       return; // 目录不存在/无权限 → 跳过该分支
     }
     for (const d of entries) {
-      if (hits.length >= MAX_MENTION_WALK) return;
+      if (++visited > MAX_MENTION_WALK) return;
       const name = d.name;
       if (!showHidden && name.startsWith('.')) continue;
       const childRel = rel ? `${rel}/${name}` : name;
@@ -137,9 +149,19 @@ export function listMentionCandidates(cwd: string, query: string): string[] {
       a.rel.length - b.rel.length ||
       a.rel.localeCompare(b.rel)
   );
-  return hits
+  const result = hits
     .slice(0, MAX_MENTION_RESULTS)
     .map((h) => `${dirPart ? `${dirPart}/${h.rel}` : h.rel}${h.isDir ? '/' : ''}`);
+  rememberMention(cacheKey, result);
+  return result;
+}
+
+function rememberMention(key: string, result: string[]): void {
+  if (mentionResultCache.size >= MENTION_CACHE_MAX) {
+    const oldest = mentionResultCache.keys().next().value;
+    if (oldest !== undefined) mentionResultCache.delete(oldest);
+  }
+  mentionResultCache.set(key, { at: Date.now(), result });
 }
 
 /**

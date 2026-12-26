@@ -133,7 +133,10 @@ async function main() {
   } finally {
     eventAbort.abort();
     if(connection)await fetch(connection.serverUrl+'/_omni/shutdown',{method:'POST',headers:{authorization:`Bearer ${connection.token}`,'content-type':'application/json'},body:'{"force":true}'}).catch(()=>{});
-    mock.kill();rmSync(TEMP,{recursive:true,force:true});
+    mock.kill();
+    // 子服务收到 shutdown 后仍可能异步写最后一笔宠物状态/日志；重试清理避免临时目录竞态。
+    try { rmSync(TEMP, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); }
+    catch { await new Promise((r) => setTimeout(r, 300)); rmSync(TEMP, { recursive: true, force: true, maxRetries: 20, retryDelay: 100 }); }
   }
 }
 main().catch(error=>{console.error(error);process.exitCode=1;});

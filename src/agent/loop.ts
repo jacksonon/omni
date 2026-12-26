@@ -1,5 +1,6 @@
 import { StreamingRate } from '../output/token-rate.js';
 import { withLocalPet } from '../pet/presence.js';
+import { recordLlm, recordSession, recordTool, telemetryEnabled } from '../telemetry.js';
 /**
  * Agent 主循环（整个系统的核心）：
  *
@@ -40,7 +41,7 @@ import { appendInterruptedToolResults, buildAssistantMessage, parseArgs, repairT
 import type { RunOptions } from './types.js';
 import { appendWriteDiff, sessionIdFromPath } from './session.js';
 import { buildStreamParams, extractCachedTokens } from './loop-params.js';
-import { buildSystemPrompt, buildToolSchemas, PLAN_MODE_NOTE } from './loop-prompts.js';
+import { buildSystemPrompt, buildToolSchemas, PLAN_MODE_NOTE, READ_ONLY_TOOLS } from './loop-prompts.js';
 import { abortError, isAbortLike, isRetryableRequestError, messagesHaveImage, sleep, waitAbort } from './loop-runtime.js';
 
 // 从本文件抽出的纯函数/常量：保持对外导出路径不变（外部与测试按 './loop.js' 引用；
@@ -73,10 +74,14 @@ export async function runAgent(
   opts: RunOptions,
   output: Output
 ): Promise<void> {
-  await withRequestSession(
-    opts.sessionPath ? sessionIdFromPath(opts.sessionPath) : undefined,
-    () => withLocalPet(opts, output, messages, out => runAgentInner(client, model, messages, opts, out))
-  );
+  try {
+    await withRequestSession(
+      opts.sessionPath ? sessionIdFromPath(opts.sessionPath) : undefined,
+      () => withLocalPet(opts, output, messages, out => runAgentInner(client, model, messages, opts, out))
+    );
+  } finally {
+    if (telemetryEnabled()) recordSession(messages, 'completed', 0);
+  }
 }
 
 /**
@@ -97,7 +102,12 @@ async function runAgentInner(
   opts.events?.turnStart();
   // 计划模式（/plan）：只暴露只读工具 + 系统提示词追加只读说明（由 buildToolSchemas 过滤）
   const planMode = opts.planMode === true;
+  // 执行侧与 schema 使用同一份过滤结果：模型即使伪造/注入非只读 tool_call 也不能绕过计划模式。
+  const effectiveTools = planMode ? opts.tools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : opts.tools;
   const toolSchemas = buildToolSchemas(opts.tools, planMode);
+  // 工具配对序号（跨 step 递增，会话内唯一）：并行工具结果可能乱序到达，
+  // 前端按 toolSeq 把 tool.start/tool.result 配到同一张卡片（不能靠到达顺序）。
+  let toolSeq = 0;
   // architect/editor 模型路由（第六节 P1，对标 Aider 双模型）：/plan 用 architect
   // 强推理模型、执行模式用 editor 轻模型（缺省 = 当前模型）。
   // 1.0 P0-3 跨端点路由：按模型名从 runOpts.models 反查端点——architect/editor 配在
@@ -658,6 +668,15 @@ async function runAgentInner(
       : undefined;
     const durMs = (streamEndedAt ?? Date.now()) - llmT0;
     const genMs = firstTokenAt !== null && lastContentAt !== null ? Math.max(0, lastContentAt - firstTokenAt) : undefined;
+    recordLlm(
+      routedModelRuntime,
+      lastUsage
+        ? { prompt: lastUsage.prompt_tokens ?? 0, completion: lastUsage.completion_tokens ?? 0, cached: cachedTokens }
+        : undefined,
+      durMs,
+      firstTokenAt !== null ? firstTokenAt - llmT0 : null,
+      messages.length
+    );
 
     // 组装 assistant 消息并追加进历史（reasoning + reasoningMs + usage + model 一并持久化——
     // web/TUI/console 恢复后回放 thinking 块与 turn-footer 统计；firstTokenMs 落盘供 turn-footer 首 token 段）
@@ -714,9 +733,6 @@ async function runAgentInner(
     const calls = assistantMsg.tool_calls!;
     const toolsT0 = Date.now();
     const batchSignal = opts.abortSignal;
-    // 工具配对序号（跨 step 递增，会话内唯一）：并行工具结果可能乱序到达，
-    // 前端按 toolSeq 把 tool.start/tool.result 配到同一张卡片（不能靠到达顺序）
-    let toolSeq = 0;
     // **工具执行阶段可被 abort 立即结束**（用户反馈「esc 取消后再次发消息会先排队」）：
     // 工具本身不可中断（execute 无 signal），但取消/打断不必等它跑完——abort 后立即
     // 结束本轮（工具继续在后台执行完，副作用已发生，但结果不再回传等待——否则工具
@@ -726,15 +742,16 @@ async function runAgentInner(
       results = await waitAbort(
         Promise.all(
           calls.map(async (call) => {
-            const tool = opts.tools.find((t) => t.name === call.function.name);
+            const tool = effectiveTools.find((t) => t.name === call.function.name);
             if (!tool) {
-              return `错误：未知工具「${call.function.name}」。可用工具：${opts.tools.map((t) => t.name).join(', ')}`;
+              return `错误：未知工具「${call.function.name}」。可用工具：${effectiveTools.map((t) => t.name).join(', ')}`;
             }
             const parsed = parseArgs(call.function.arguments);
             if (!parsed.ok) {
               return `错误：工具参数不是合法 JSON：${call.function.arguments}`;
             }
             if (batchSignal?.aborted) return '已取消：工具调用所属回合已中断';
+            const callT0 = Date.now();
             const seq = ++toolSeq;
             output.onToolStep(step, maxSteps, tool.name, formatToolCall(tool.name, parsed.args), parsed.args, seq);
             // 轨迹：工具调用（callId = OpenAI 调用 id，与 tool/result 天然配对）
@@ -769,6 +786,7 @@ async function runAgentInner(
                 const toolCtx: import('../tools/types.js').ToolContext = {
                   cwd: process.cwd(),
                   toolSeq: seq,
+                  runOpts: opts,
                   ...(opts.sessionPath ? { sessionPath: opts.sessionPath } : {}),
                   ...(tool.name === 'run_command' && output.onCommandOutput
                     ? {
@@ -863,6 +881,7 @@ async function runAgentInner(
             );
             // 轨迹：工具结果（与 tool/call 按 callId 配对；耗时 = result - call）
             opts.events?.toolResult(call.id, !TOOL_ERROR_PREFIX.test(result), result.length);
+            recordTool(tool.name, Date.now() - callT0, !TOOL_ERROR_PREFIX.test(result));
             return result;
           })
         ),

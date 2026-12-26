@@ -41,7 +41,8 @@ export function miniComposerStatus(status: MiniComposerStatus, width: number): s
     segments.splice(1, 1);
   }
   if (segments.length === 2) {
-    const room = maxW - visualWidth(`  · ${segments[1]!.text}`) - 1;
+    // plain 前缀 `  ` 占 2 列，另有 ` · ` 分隔符；旧公式漏扣 2 列会导致末尾溢出一列。
+    const room = maxW - 2 - visualWidth(` · ${segments[1]!.text}`);
     segments[0]!.text = truncateToWidth(segments[0]!.text, Math.max(0, room));
   }
   const plain = `  ${segments.map(s => s.text).join(' · ')}`;

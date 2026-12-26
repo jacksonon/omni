@@ -774,6 +774,8 @@ export async function runInteractive(
     const prevPath = runOpts.sessionPath;
     messages.length = 0;
     messages.push(...loaded.messages);
+    // 恢复/切换到另一个会话：上一会话「本会话记住」的审批不可继续生效。
+    if (out instanceof MiniOutput) out.clearSessionApprovals();
     runOpts.sessionPath = file; // 继续追加到同一会话文件
     savedCount = persistableMessages(messages).length;
     // 轨迹记录器同步重开到新会话文件（读回其历史事件续 seq/turn；失败保留原内存事件）
@@ -842,17 +844,20 @@ export async function runInteractive(
       safePrompt();
       continue;
     }
+    // 排队的完整消息是独立一条：不要与其后/此前残留的续行缓冲拼接（否则排队消息被改写）；
+    // 残留续行保留给下一次手动输入。
+    const fromQueue = queuedSubmission !== undefined;
     // 反斜杠续行（codex 多行 composer 的行式终端版）：行尾 `\` 累积去斜杠行，
     // 提示符切 `… `；完整块拼成一条消息一次提交（`!`/`/` 判定走拼好后的全文）
-    if (hasLineContinuation(line)) {
+    if (!fromQueue && hasLineContinuation(line)) {
       contBuf.push(line);
       if (input.isTTY) (rl as unknown as { setPrompt(s: string): void }).setPrompt(contPrompt());
       safePrompt();
       continue;
     }
-    const wasCont = contBuf.length > 0;
+    const wasCont = !fromQueue && contBuf.length > 0;
     const rawParts = wasCont ? [...contBuf, line] : [line];
-    contBuf = [];
+    if (!fromQueue) contBuf = [];
     if (wasCont && input.isTTY) applyPrompt();
     // bang（`!`）保留反斜杠交 sh 原生续行；其余去标记拼接（见 joinContinued）
     const full = joinContinued(rawParts, isBangShellCommand(rawParts.join('\n')));

@@ -50,6 +50,7 @@ import {
   loadWriteDiffs,
   persistableMessages,
   removeEmptySession,
+  replaceSessionMessages,
   sessionIdFromPath,
   sessionsDir,
   updateSessionTitle,
@@ -167,19 +168,22 @@ function isSecureRequest(req: http.IncomingMessage): boolean {
   return Boolean((req.socket as { encrypted?: boolean }).encrypted);
 }
 
-/** 来源 IP（Cloudflare 隧道优先 cf-connecting-ip；LAN 直连退回 socket 地址） */
+/** 来源 IP（仅本机 cloudflared 等回环代理可采信 cf-connecting-ip；否则用 socket 地址防伪造） */
 function clientIp(req: http.IncomingMessage): string {
+  const remote = req.socket.remoteAddress ?? '';
+  const loopback = remote === '127.0.0.1' || remote === '::1' || remote === '::ffff:127.0.0.1';
   const cf = String(req.headers['cf-connecting-ip'] ?? '').trim();
-  if (cf) return cf;
-  return req.socket.remoteAddress ?? 'unknown';
+  if (cf && loopback) return cf;
+  return remote || 'unknown';
 }
 
 /** 跨站请求判定（Cookie 认证的写操作必须同源；Bearer/小程序无 Origin 不受影响） */
 function crossOrigin(req: http.IncomingMessage): boolean {
+  if (String(req.headers['sec-fetch-site'] ?? '').toLowerCase() === 'cross-site') return true;
   const origin = req.headers.origin;
   if (!origin) return false;
   try {
-    return new URL(origin).host !== (req.headers.host ?? '');
+    return new URL(origin).host.toLowerCase() !== String(req.headers.host ?? '').toLowerCase();
   } catch {
     return true;
   }
@@ -368,7 +372,22 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       undoStack: undo,
       tools: [...baseWrapped, ...mcpTools],
       sessionPath: s.file ?? undefined,
+      // 子代理状态必须每会话独立：不能继承共享 base 的注册表/停止表/后台结果队列。
+      subagentStops: new Map(),
+      subagentRegistry: undefined,
+      backgroundResults: [],
     }) as RunOptions;
+    // 每会话独立安全闸：/permission 只切换该会话 clone 的 tier，不能改共享 base 闸门
+    // 影响其它会话的子代理/任务（delegate 从 ToolContext.runOpts.safetyGate 读取）。
+    ro.safetyGate = new Safety({
+      tier: ro.permission ?? 'safe',
+      audit: ro.auditLog ?? true,
+      requestApproval: (req) => ro.requestApproval?.(req) ?? false,
+      summarize: formatToolCall,
+      dangerousPatterns: cfg.dangerousPatterns,
+      hooks: ro.hooks,
+      autoReview: ro.autoReview,
+    });
     sessionRuntimes.set(s.id, ro);
     return ro;
   }
@@ -421,21 +440,39 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
    * 消费排队的跨会话消息（第六节 P2 轻量多会话协调）：容量空闲时逐条执行
    * （目标会话载入 → 追加消息 → runAgent → 本轮新增落盘）。结果广播 meta 提示。
    */
+  let drainingSends = false;
   const drainQueuedSends = async (): Promise<void> => {
-    while (queuedSends.length > 0) {
-      const job = queuedSends[0]!;
-      if (runs.has(job.targetId)) break; // 目标会话正忙：等下一轮 drain
-      if (capacityError(job.targetId)) break; // 无空位：等
-      queuedSends.shift();
-      const target = sessions.get(job.targetId);
-      const file = target?.file ?? (await findSessionById(job.targetId));
-      if (!file) continue;
-      try {
-        await sendMessage(job.targetId, job.text, { quiet: true });
-        emitEvent('meta.add', { sessionId: job.targetId, text: `[跨会话消息已处理] ${job.text.slice(0, 50)}` });
-      } catch {
-        // 失败静默（排队任务不打断主流程）
+    if (drainingSends) return;
+    drainingSends = true;
+    try {
+      while (queuedSends.length > 0) {
+        const job = queuedSends[0]!;
+        if (runs.has(job.targetId)) break; // 目标会话正忙：等下一轮 drain
+        if (capacityError(job.targetId)) break; // 无空位：等
+        queuedSends.shift();
+        try {
+          const loaded = await ensureSession(job.targetId).catch(() => null);
+          if (!loaded) {
+            emitEvent('meta.add', { sessionId: job.targetId, text: `[跨会话消息投递失败] 会话不存在：${job.text.slice(0, 50)}` });
+            continue;
+          }
+          const res = await sendMessage(job.targetId, job.text, { quiet: true });
+          if (res.error) {
+            emitEvent('meta.add', { sessionId: job.targetId, text: `[跨会话消息投递失败] ${res.error}：${job.text.slice(0, 50)}` });
+          } else {
+            emitEvent('meta.add', { sessionId: job.targetId, text: `[跨会话消息已处理] ${job.text.slice(0, 50)}` });
+          }
+        } catch (err) {
+          emitEvent('meta.add', { sessionId: job.targetId, text: `[跨会话消息投递失败] ${err instanceof Error ? err.message : String(err)}` });
+        }
+        // sendMessage 同步启动后台 run；给 drains 下一轮容量判断留出状态。
+        if (runs.size > 0 && queuedSends.length > 0) {
+          // 后续同目标/容量满时下轮循环会 break；由 run.end 再触发 drain。
+          if (capacityError(queuedSends[0]!.targetId)) break;
+        }
       }
+    } finally {
+      drainingSends = false;
     }
   };
 
@@ -516,7 +553,8 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     text: string,
     o: { quiet?: boolean; attachments?: WebAttachment[]; shell?: boolean } = {}
   ): Promise<{ error?: string }> {
-    const s = sessions.get(sessionId);
+    // /send 等跨会话排队目标可能尚未在内存（服务重启后）；按需从磁盘载入。
+    const s = sessions.get(sessionId) ?? await ensureSession(sessionId).catch(() => null);
     if (!s) return { error: '会话不存在' };
     const capErr = capacityError(sessionId);
     if (capErr) return { error: capErr };
@@ -549,9 +587,10 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     // **共享** runOpts.subagentStops（key = 工具配对 seq）；这里把触发接到 REST 路由——
     // 只停指定子代理，不影响整轮运行/其它并行卡片
     ro.stopSubagent = (seq: number) => {
-      const stop = runOpts.subagentStops?.get(seq);
+      const stop = ro.subagentStops?.get(seq) ?? runOpts.subagentStops?.get(seq);
       if (stop) {
         stop();
+        ro.subagentStops?.delete(seq);
         runOpts.subagentStops?.delete(seq);
       }
     };
@@ -562,7 +601,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     ro.askUser = output.askUser.bind(output);
 
     // 广播运行状态（客户端据此按会话显示取消按钮 / 其它会话可继续发送）
-    void broadcast('status', await buildStatus(runOpts));
+    void broadcast('status', { ...(await buildStatus(ro)), sessionId });
 
     // Hooks：UserPromptSubmit——hook 返回 updatedPrompt 可改写 prompt
     let prompt = text;
@@ -613,7 +652,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         runs.delete(sessionId);
         cancelPending(sessionId);
         broadcast('run.end', { sessionId, reason });
-        void broadcast('status', await buildStatus(runOpts));
+        void broadcast('status', { ...(await buildStatus(ro)), sessionId });
         // 空闲容量：消费排队跨会话消息 / 收件箱任务
         void drainQueuedSends();
       }
@@ -816,6 +855,8 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
 
     if (cmd === '/clear') {
       if (!s) { add('（无当前会话）'); return { lines }; }
+      // 磁盘同步重写为仅 meta：否则重启或其它终端读文件会“复活”已清上下文/旧轨迹。
+      if (s.file) await replaceSessionMessages(s.file, []).catch(() => false);
       s.messages.length = 0;
       s.persisted = 0;
       commandOptions.hooks?.resetSessionStart();
@@ -1388,7 +1429,9 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       const target = cands.find((c) => c.id !== currentId);
       if (!target) { add(`会话「${m2[1]}」不存在（或即当前会话）`); return { lines }; }
       queuedSends.push({ targetId: target.id, text: m2[2].trim() });
-      add(`已排队：向会话 ${target.id} 发送「${m2[2].trim().slice(0, 50)}」（当前任务结束后自动执行，结果写入目标会话）。`);
+      add(`已排队：向会话 ${target.id} 发送「${m2[2].trim().slice(0, 50)}」（空闲/当前任务结束后自动执行，结果写入目标会话）。`);
+      // 空闲时立即调度执行（不再等到下一次 run.end 才 drain）。
+      void drainQueuedSends();
       return { lines };
     }
 
@@ -1536,7 +1579,14 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     if (cmd === '/compact') {
       const before = messages.length;
       await summarizeContext(client, model, messages, { summarizeAt: 1, summarizeWindow: 8 }, commandOptions.events);
-      add(messages.length < before ? `已压缩 ${before - messages.length} 条旧消息为摘要。` : '上下文还很短，无需压缩。');
+      if (messages.length < before) {
+        // 压缩结果落盘，否则重启后旧消息全部复活且可能与新消息重复。
+        if (s?.file) await replaceSessionMessages(s.file, messages).catch(() => false);
+        if (s) s.persisted = persistableMessages(messages).length;
+        add(`已压缩 ${before - messages.length} 条旧消息为摘要。`);
+      } else {
+        add('上下文还很短，无需压缩。');
+      }
       return { lines };
     }
 
@@ -1960,7 +2010,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : '';
     const qToken = url.searchParams.get('token') ?? '';
     if (token && qToken === token) {
-      res.setHeader('Set-Cookie', `omni_web_token=${encodeURIComponent(token)}; Path=/; SameSite=Lax`);
+      res.setHeader('Set-Cookie', `omni_web_token=${encodeURIComponent(token)}; Path=/; HttpOnly; SameSite=Strict${isSecureRequest(req) ? '; Secure' : ''}`);
     }
     const tokenCookie = readCookie(req, 'omni_web_token');
     const tokenValid = !!token && (bearer === token || qToken === token || tokenCookie === token);
@@ -1968,6 +2018,13 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     const sessionToken = bearer || readCookie(req, SESSION_COOKIE);
     const sessionValid = !!webAuth && webAuth.verifyToken(sessionToken);
     const authed = tokenValid || sessionValid;
+    // Cookie 认证（token-only 或账号会话）的写操作统一做同源校验，防跨站简单请求驱动 Agent。
+    const usingBearer = !!bearer && ((!!token && bearer === token) || sessionValid);
+    const usingCookie = !usingBearer && ((!!token && qToken !== token && tokenCookie === token) || sessionValid);
+    if (usingCookie && req.method !== 'GET' && req.method !== 'HEAD' && crossOrigin(req)) {
+      json(res, 403, { error: '跨站请求被拒绝' });
+      return;
+    }
     // 静态资源公开（登录页自身需要图标/样式；不含 index.html 与 API）
     const publicStatic =
       req.method === 'GET' &&
@@ -1988,7 +2045,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         }
         let body: Record<string, any>;
         try {
-          body = await readBody(req);
+          body = await readBody(req, 64 * 1024);
         } catch {
           json(res, 400, { error: '请求格式错误' });
           return;
@@ -2029,7 +2086,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         }
         let body: Record<string, any>;
         try {
-          body = await readBody(req);
+          body = await readBody(req, 64 * 1024);
         } catch {
           json(res, 400, { error: '请求格式错误' });
           return;
@@ -2130,8 +2187,9 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         for (;;) {
           const batch = eventsSince(since);
           if (batch.events.length > 0 || batch.reset) {
-            // 小批聚合：流式 token 不把长轮询打成每 chunk 一次请求
-            await new Promise((r) => setTimeout(r, 250));
+            // 短批聚合：流式 token 不把长轮询打成每 chunk 一次请求；高并发命令 burst
+            // 时也不会积压成超大 JSON 阻塞客户端事件循环。reset 直接返回（无需聚合）。
+            if (!batch.reset) await new Promise((r) => setTimeout(r, 40));
             if (aborted) return;
             json(res, 200, eventsSince(since));
             return;
@@ -2219,7 +2277,9 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       }
 
       if (p === '/api/status' && req.method === 'GET') {
-        json(res, 200, await buildStatus(runOpts));
+        const statusSid = url.searchParams.get('sessionId');
+        const statusOpts = statusSid ? await runtimeFor(await ensureSession(statusSid)) : runOpts;
+        json(res, 200, await buildStatus(statusOpts));
         return;
       }
 
@@ -2433,7 +2493,8 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           return;
         }
         if (p === sessionPath('delete') && req.method === 'DELETE') {
-          const s = sessions.get(sid);
+          // 服务重启后未打开过的会话只在磁盘上：先 ensureSession 载入再删。
+          const s = sessions.get(sid) ?? await ensureSession(sid).catch(() => null);
           if (!s) throw new NotFoundError(`会话不存在：${sid}`);
           if (runs.has(sid)) {
             json(res, 409, { error: '会话正在运行，请先取消' });
@@ -2445,6 +2506,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           }
           sessions.delete(sid);
           sessionRuntimes.delete(sid);
+          configuredRuntimes.delete(sid);
           broadcast('session.deleted', { sessionId: sid });
           json(res, 200, { ok: true });
           return;
@@ -2470,6 +2532,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
               baseURL: ep?.baseURL ?? cfg.baseURL,
               apiKey: cfg.apiKey,
               userAgent: ep?.userAgent ?? cfg.userAgent,
+              headers: ep?.headers,
             },
             cfg.apiKey
           );
@@ -2885,18 +2948,32 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           json(res, 400, { error: '命令必须以 / 开头' });
           return;
         }
-        if (runs.size > 0 && !body.background) {
-          json(res, 409, { error: '有会话正在运行——轻量命令可加 background:true 直发' });
-          return;
+        if (runs.size > 0) {
+          const tokens = cmd.split(/\s+/).filter(Boolean);
+          const head = tokens[0] ?? '';
+          const arg = tokens[1] ?? '';
+          // 运行中只放行真正只读的命令；/clear /compact /undo /model 等会改写会话/工具链。
+          const readOnly = new Set(['/status', '/pwd', '/usage', '/help', '/warnings', '/diff', '/trace']);
+          const allowed = readOnly.has(head)
+            || (head === '/context' && tokens.length === 1)
+            || (head === '/tasks' && (tokens.length === 1 || arg === 'show'))
+            || (['/mcp', '/skill', '/hooks', '/plugins'].includes(head) && (tokens.length === 1 || arg === 'list'))
+            || (head === '/settings' && (tokens.length === 1 || arg === 'help'));
+          if (!body.background || !allowed) {
+            json(res, 409, { error: '有会话正在运行——运行中仅允许只读命令（其它命令请等待完成）' });
+            return;
+          }
         }
         // 命令可带 sessionId（恢复/undo 等需要会话上下文的命令）；无则 null
         const sid = typeof body.sessionId === 'string' ? body.sessionId : null;
         const s = sid ? await ensureSession(sid) : null;
         try {
           const result = await runSlashCommand(cmd, s);
-          // 命令可能修改了运行时状态（如 /model /permission /plan）→ 广播最新状态
-          void broadcast('status', await buildStatus(runOpts));
-          json(res, 200, { ok: true, lines: result.lines, status: await buildStatus(s ? await runtimeFor(s) : runOpts) });
+          // 命令可能修改了会话 clone 的运行时状态（/model /permission /plan）→ 广播该会话状态
+          const statusOpts = s ? await runtimeFor(s) : runOpts;
+          const status = await buildStatus(statusOpts);
+          void broadcast('status', s ? { ...status, sessionId: s.id } : status);
+          json(res, 200, { ok: true, lines: result.lines, status });
         } catch (err) {
           json(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
@@ -2918,6 +2995,10 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       }
       const rwMatch = sid ? p.match(new RegExp(`^/api/sessions/${sid}/rewind$`)) : null;
       if (rwMatch && req.method === 'POST') {
+        if (runs.has(sid!)) {
+          json(res, 409, { error: '会话正在运行，请先取消后再回滚' });
+          return;
+        }
         const body = await readBody(req);
         const n = Number(body.index);
         const mode = body.mode === 'chat' || body.mode === 'both' ? body.mode : 'code';
@@ -2951,6 +3032,10 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       }
       const fkMatch = sid ? p.match(new RegExp(`^/api/sessions/${sid}/fork$`)) : null;
       if (fkMatch && req.method === 'POST') {
+        if (runs.has(sid!)) {
+          json(res, 409, { error: '会话正在运行，请先取消后再分叉' });
+          return;
+        }
         const body = await readBody(req);
         const n = Number(body.n);
         const s0 = await ensureSession(sid!);
@@ -3420,6 +3505,8 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     process.exit(0);
   });
 
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(port, host, () => resolve());

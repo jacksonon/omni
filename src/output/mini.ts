@@ -1575,9 +1575,11 @@ export class MiniOutput implements Output {
     if (!this.live.active) return;
     const width = termWidth();
     const title = t.userShell ? 'You ran' : t.verb;
+    // 前缀宽度随动词变化（Running/Searched the web 远长于 Ran）：按实际前缀扣列宽。
+    const headBudget = Math.max(8, cols() - visualWidth(t.running ? '⠋ Running ' : `• ${title} `) - 1);
     const head = t.running
-      ? `${dim(ACTIVITY_FRAMES[Math.floor(Date.now() / 100) % ACTIVITY_FRAMES.length]!)} ${bold('Running')} ${truncateToWidth(t.detail, width)}`
-      : `${green(bold('•'))} ${bold(title)} ${truncateToWidth(t.detail, width)}`;
+      ? `${dim(ACTIVITY_FRAMES[Math.floor(Date.now() / 100) % ACTIVITY_FRAMES.length]!)} ${bold('Running')} ${truncateToWidth(t.detail, headBudget)}`
+      : `${green(bold('•'))} ${bold(title)} ${truncateToWidth(t.detail, headBudget)}`;
     const lines = [head];
     for (const [i, l] of t.out.slice(-PREVIEW_LINES).entries()) {
       lines.push(`${i === 0 ? `${PREFIX}${dim('└ ')}` : '    '}${dim(truncateToWidth(oneLine(l), width))}`);
@@ -1615,7 +1617,9 @@ export class MiniOutput implements Output {
     };
     // bullet 是状态色：成功绿 / 失败红（codex exec_cell/render.rs），失败同时换 ✗ 起头
     const bullet = ok ? green(bold('•')) : red(bold('•'));
-    const head = `${bullet} ${bold(t.userShell ? 'You ran' : t.verb)} ${truncateToWidth(t.detail, width)}`;
+    const resultTitle = t.userShell ? 'You ran' : t.verb;
+    const resultHeadBudget = Math.max(8, cols() - visualWidth(`• ${resultTitle} `) - 1);
+    const head = `${bullet} ${bold(resultTitle)} ${truncateToWidth(t.detail, resultHeadBudget)}`;
     const lines: string[] = [head];
 
     const diff = diffStatLine(detail);
@@ -1712,7 +1716,14 @@ export class MiniOutput implements Output {
     const skipCompletionTip = this.workingTipShown;
     this.workingTipShown = false;
     this.workingTipMemo = null;
+    // 异常/取消路径可能没有 onAnswerEnd/onToolResult：无条件清 live 并收尾半截单元，
+    // 否则旧 Working/Running 行会残留并在下一轮按错误行数上移擦错内容。
     this.stopWorking();
+    this.live.clear();
+    if (!this.answerEnded) this.answer.end();
+    this.answer = this.newAnswerCell();
+    this.reasoning?.end();
+    this.reasoning = null;
     const start = this.turnStart;
     this.turnStart = null;
     let printedTail = false;
@@ -1905,14 +1916,15 @@ export class MiniOutput implements Output {
         const marked = multiple ? new Set<number>() : undefined;
         const selected = await this.pickMenu(input, [
           ...options.map(label => ({ label, value: label })),
-          { label: '自定义回答…', value: '__custom__' },
+          { label: '自定义回答…', value: '__custom__', markable: false },
         ], { placement: 'inline', title: question, selected: 0, marked, signal,
           hint: multiple ? '↑↓ 导航 · 空格勾选 · Enter 确认 · Esc 取消' : undefined });
         if (selected < 0) return null;
-        if (marked?.size) {
-          return parseAskAnswer([...marked].filter(i => i < options.length).map(i => i + 1).join(','), options);
-        }
+        // 自定义行优先：即使其它选项已勾选，选中自定义行仍应进入自由输入（且不可被标记）。
         if (selected < options.length) {
+          if (marked?.size) {
+            return parseAskAnswer([...marked].filter(i => i < options.length).map(i => i + 1).join(','), options);
+          }
           return parseAskAnswer(String(selected + 1), options);
         }
       }

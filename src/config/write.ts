@@ -6,13 +6,28 @@
  *   · 持久化：把新模型追加到配置文件 models 字段（纯 JSON 文件自动改写；
  *     带注释的 JSONC 不自动改，避免破坏注释，提示手动添加）。
  */
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import type { OmniConfig, WebAuthConfig } from './index.js';
 import { parseJsonc } from './jsonc.js';
 import { formatTokenCount } from './model-context.js';
 import type { McpServerConfig, ToolApprovalMode } from '../tools/mcp.js';
+
+/** 原子写配置：自动建目录、临时文件 0600 后 rename，避免半写损坏与密钥全局可读。 */
+function writeConfigJson(file: string, obj: Record<string, unknown>): void {
+  const dir = path.dirname(file);
+  mkdirSync(dir, { recursive: true });
+  const tmp = `${file}.${process.pid}.${Date.now().toString(36)}.tmp`;
+  try {
+    writeFileSync(tmp, `${JSON.stringify(obj, null, 2)}\n`, { mode: 0o600 });
+    renameSync(tmp, file);
+    try { chmodSync(file, 0o600); } catch { /* Windows 等忽略 */ }
+  } catch (err) {
+    try { if (existsSync(tmp)) unlinkSync(tmp); } catch { /* ignore */ }
+    throw err;
+  }
+}
 
 /** /model add 解析结果：ok=true 时携带模型名与端点字段（缺省字段不在结果里，调用方回退顶层） */
 export type ModelAddArgs =
@@ -143,7 +158,7 @@ export function persistModelToConfig(
   providers[name] = p;
   cfgObj.providers = providers;
   try {
-    writeFileSync(res.file, `${JSON.stringify(cfgObj, null, 2)}\n`);
+    writeConfigJson(res.file, cfgObj);
   } catch (err) {
     return {
       ok: false,
@@ -171,7 +186,7 @@ export function persistStatuslineToConfig(
   res.obj.statusline = order;
   if (align) res.obj.statuslineAlign = align; // 对齐方式随段配置一起落盘
   try {
-    writeFileSync(res.file, `${JSON.stringify(res.obj, null, 2)}\n`);
+    writeConfigJson(res.file, res.obj);
   } catch (err) {
     return {
       ok: false,
@@ -192,7 +207,7 @@ export function persistLanguageToConfig(lang: string, cfg: OmniConfig): PersistM
   }
   res.obj.language = lang;
   try {
-    writeFileSync(res.file, `${JSON.stringify(res.obj, null, 2)}\n`);
+    writeConfigJson(res.file, res.obj);
   } catch (err) {
     return {
       ok: false,
@@ -229,7 +244,7 @@ export function persistWebThemeToConfig(theme: 'light' | 'dark' | 'system', _cfg
   }
   obj.webTheme = theme;
   try {
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入全局配置失败：${(err as Error)?.message ?? err}` };
   }
@@ -250,7 +265,7 @@ export function persistWebConcurrencyToConfig(val: number, _cfg: OmniConfig): Pe
     return { ok: false, file: null, message: `全局配置格式异常，未自动修改——请手动添加 "webConcurrency": ${val}` };
   }
   obj.webConcurrency = val;
-  try { writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`); }
+  try { writeConfigJson(file, obj); }
   catch (err) { return { ok: false, file: null, message: `写入全局配置失败：${(err as Error)?.message ?? err}` }; }
   return { ok: true, file, message: `已保存并行会话上限 → ${file}` };
 }
@@ -312,7 +327,7 @@ function loadGlobalConfigObject(
 function persistGlobalJson(file: string, obj: Record<string, unknown>, fieldDesc: string): PersistModelResult {
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入全局配置失败：${(err as Error)?.message ?? err}（可手动配置${fieldDesc}）` };
   }
@@ -520,7 +535,7 @@ export function persistModelDefaultToConfig(model: string, cfg: OmniConfig): Per
   }
   res.obj.model = model;
   try {
-    writeFileSync(res.file, `${JSON.stringify(res.obj, null, 2)}\n`);
+    writeConfigJson(res.file, res.obj);
   } catch (err) {
     return {
       ok: false,
@@ -542,17 +557,59 @@ function locateProviderModel(
   modelName: string
 ): { provider: string; mid: string } | null {
   const providers = providersOf(obj);
+  // 模型名形如 `<provider>/<mid>`，mid 自身可含 `/`（如 provider/anthropic/claude-3.5）：
+  // 按 provider 名长度降序做最长前缀匹配，而不是 naive split('/')。
   if (modelName.includes('/')) {
-    const [p, m] = modelName.split('/');
-    const g = providers[p];
-    if (g && typeof g === 'object' && g.models && typeof g.models === 'object' && (g.models as Record<string, unknown>)[m]) {
-      return { provider: p, mid: m };
+    const names = Object.keys(providers).sort((a, b) => b.length - a.length);
+    for (const p of names) {
+      if (!modelName.startsWith(`${p}/`)) continue;
+      const m = modelName.slice(p.length + 1);
+      const g = providers[p];
+      if (g && typeof g === 'object' && g.models && typeof g.models === 'object' && (g.models as Record<string, unknown>)[m]) {
+        return { provider: p, mid: m };
+      }
     }
     return null;
   }
   for (const [p, g] of Object.entries(providers)) {
     if (g && typeof g === 'object' && g.models && typeof g.models === 'object') {
       if (modelName in (g.models as Record<string, unknown>)) return { provider: p, mid: modelName };
+    }
+  }
+  return null;
+}
+
+/** 在层叠配置涉及的所有配置文件中查找模型所在文件（高优先级优先；模型可能定义在全局文件）。 */
+function findModelConfigLocation(
+  cfg: OmniConfig,
+  modelName: string
+): { ok: true; file: string; obj: Record<string, unknown>; loc: { provider: string; mid: string } } | { ok: false; message: string } | null {
+  const files = [
+    ...new Set(
+      (cfg.sources ?? []).filter(
+        (s) => /\.(json|jsonc)$/i.test(s) && existsSync(s) && !s.startsWith('环境变量')
+      )
+    ),
+  ].reverse(); // 高优先级在前
+  for (const file of files) {
+    const text = readFileSync(file, 'utf8');
+    // 尝试严格 JSON；JSONC 不自动改写，但若模型确实定义于此则明确提示手动编辑。
+    try {
+      const parsed = JSON.parse(text) as unknown;
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) continue;
+      const obj = parsed as Record<string, unknown>;
+      const loc = locateProviderModel(obj, modelName);
+      if (loc) return { ok: true, file, obj, loc };
+    } catch {
+      try {
+        const parsed = parseJsonc(text) as unknown;
+        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+          const loc = locateProviderModel(parsed as Record<string, unknown>, modelName);
+          if (loc) {
+            return { ok: false, message: `「${file}」带注释（JSONC），未自动修改——请手动在该模型下添加 reasoningEffort/variant 字段` };
+          }
+        }
+      } catch { /* 非法 JSONC 跳过 */ }
     }
   }
   return null;
@@ -570,16 +627,28 @@ export function persistReasoningEffortToConfig(
   cfg: OmniConfig,
   modelName?: string
 ): PersistModelResult {
-  const res = loadConfigObject(cfg);
-  if (!res.ok) {
-    return {
-      ok: false,
-      file: null,
-      message: `${res.message}（reasoningEffort 字段手动添加${modelName ? `：providers 组内模型 reasoningEffort` : ''} = "${effort}"）`,
-    };
+  // per-model 写入模型真实所在文件（可能是全局配置，而当前最高优先级文件是项目配置）。
+  const found = modelName ? findModelConfigLocation(cfg, modelName) : null;
+  if (found && !found.ok) {
+    return { ok: false, file: null, message: `${found.message}（reasoningEffort = "${effort}"）` };
   }
-  const cfgObj = res.obj;
-  const loc = modelName ? locateProviderModel(cfgObj, modelName) : null;
+  let res: LoadConfigResult;
+  let cfgObj: Record<string, unknown>;
+  if (found) {
+    res = { ok: true, obj: found.obj, file: found.file };
+    cfgObj = found.obj;
+  } else {
+    res = loadConfigObject(cfg);
+    if (!res.ok) {
+      return {
+        ok: false,
+        file: null,
+        message: `${res.message}（reasoningEffort 字段手动添加${modelName ? `：providers 组内模型 reasoningEffort` : ''} = "${effort}"）`,
+      };
+    }
+    cfgObj = res.obj;
+  }
+  const loc = found ? found.loc : modelName ? locateProviderModel(cfgObj, modelName) : null;
   if (loc) {
     // per-model：模型在 providers 分组里 → 写组内模型专属级别
     const g = cfgObj.providers as Record<string, Record<string, unknown>>;
@@ -596,7 +665,7 @@ export function persistReasoningEffortToConfig(
     cfgObj.reasoningEffort = effort;
   }
   try {
-    writeFileSync(res.file, `${JSON.stringify(cfgObj, null, 2)}\n`);
+    writeConfigJson(res.file, cfgObj);
   } catch (err) {
     return {
       ok: false,
@@ -632,7 +701,7 @@ export function persistContextLimitToConfig(
   if (limit == null) delete cfgObj.contextLimit;
   else cfgObj.contextLimit = limit;
   try {
-    writeFileSync(res.file, `${JSON.stringify(cfgObj, null, 2)}\n`);
+    writeConfigJson(res.file, cfgObj);
   } catch (err) {
     return {
       ok: false,
@@ -660,16 +729,27 @@ export function persistVariantToConfig(
   cfg: OmniConfig,
   modelName?: string
 ): PersistModelResult {
-  const res = loadConfigObject(cfg);
-  if (!res.ok) {
-    return {
-      ok: false,
-      file: null,
-      message: `${res.message}（variant 字段手动添加${modelName ? `：providers 组内模型 variant` : ''}${variantId ? ` = "${variantId}"` : '（删除该字段）'}）`,
-    };
+  const found = modelName ? findModelConfigLocation(cfg, modelName) : null;
+  if (found && !found.ok) {
+    return { ok: false, file: null, message: `${found.message}${variantId ? `（variant = "${variantId}"）` : ''}` };
   }
-  const cfgObj = res.obj;
-  const loc = modelName ? locateProviderModel(cfgObj, modelName) : null;
+  let res: LoadConfigResult;
+  let cfgObj: Record<string, unknown>;
+  if (found) {
+    res = { ok: true, obj: found.obj, file: found.file };
+    cfgObj = found.obj;
+  } else {
+    res = loadConfigObject(cfg);
+    if (!res.ok) {
+      return {
+        ok: false,
+        file: null,
+        message: `${res.message}（variant 字段手动添加${modelName ? `：providers 组内模型 variant` : ''}${variantId ? ` = "${variantId}"` : '（删除该字段）'}）`,
+      };
+    }
+    cfgObj = res.obj;
+  }
+  const loc = found ? found.loc : modelName ? locateProviderModel(cfgObj, modelName) : null;
   if (!loc) {
     return {
       ok: false,
@@ -688,7 +768,7 @@ export function persistVariantToConfig(
   models[loc.mid] = entry;
   group.models = models;
   try {
-    writeFileSync(res.file, `${JSON.stringify(cfgObj, null, 2)}\n`);
+    writeConfigJson(res.file, cfgObj);
   } catch (err) {
     return { ok: false, file: null, message: `写入配置失败：${(err as Error)?.message ?? err}` };
   }
@@ -743,7 +823,7 @@ function globalConfigFile(): string {
   obj[field] = value;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入全局配置失败：${(err as Error)?.message ?? err}` };
   }
@@ -774,7 +854,7 @@ export function persistPluginListToGlobal(names: string[]): PersistModelResult {
   obj.plugins = list;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入全局配置失败：${(err as Error)?.message ?? err}` };
   }
@@ -787,21 +867,17 @@ export function persistPluginListToGlobal(names: string[]): PersistModelResult {
  */
 export function persistMcpServerToGlobal(name: string, serverCfg: McpServerConfig): PersistModelResult {
   const file = globalConfigFile();
-  let obj: Record<string, unknown>;
-  try {
-    const parsed: unknown = parseJsonc(readFileSync(file, 'utf8'));
-    obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? (parsed as Record<string, unknown>) : {};
-  } catch (err) {
-    return { ok: false, file, message: `全局配置不是纯 JSON（${(err as Error)?.message ?? '解析失败'}）——请手动把 ${name} 加进 mcpServers 字段。` };
-  }
-  if (!obj || typeof obj !== 'object') obj = {};
+  // 文件不存在（全新环境）→ 空对象开始，自动建目录；JSONC 仍拒绝自动改。
+  const load = loadGlobalConfigObject(file, ` mcpServers.${name} 字段`);
+  if (!load.ok) return { ok: false, file: null, message: load.message };
+  const obj = load.obj;
   const servers = (obj.mcpServers && typeof obj.mcpServers === 'object' && !Array.isArray(obj.mcpServers)
     ? (obj.mcpServers as Record<string, unknown>)
     : {}) as Record<string, unknown>;
   servers[name] = serverCfg;
   obj.mcpServers = servers;
   try {
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file, message: `写入全局配置失败：${(err as Error)?.message ?? err}` };
   }
@@ -849,7 +925,7 @@ export function removeWebWorkspaceFromConfig(dir: string): PersistModelResult & 
     else delete obj.webWorkspace;
   }
   try {
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入配置失败：${(err as Error)?.message ?? err}`, workspaces: list };
   }
@@ -891,7 +967,7 @@ export function persistWebWorkspaceToConfig(dir: string): PersistModelResult {
   obj.webWorkspaces = [dir, ...prev.filter((x) => x !== dir)].slice(0, 20);
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入配置失败：${(err as Error)?.message ?? err}（可手动添加 "webWorkspace": "${dir}"）` };
   }
@@ -989,7 +1065,7 @@ export function persistMcpServerToConfig(name: string, cfg: McpServerConfig, omn
   servers[name] = cfg;
   res.obj.mcpServers = servers;
   try {
-    writeFileSync(res.file, `${JSON.stringify(res.obj, null, 2)}\n`);
+    writeConfigJson(res.file, res.obj);
   } catch (err) {
     return {
       ok: false,
@@ -1025,7 +1101,7 @@ export function addMcpServerToConfig(
   table[name] = { ...entry };
   res.obj.mcpServers = table;
   try {
-    writeFileSync(res.file, `${JSON.stringify(res.obj, null, 2)}\n`);
+    writeConfigJson(res.file, res.obj);
   } catch (err) {
     return {
       ok: false,
@@ -1058,7 +1134,7 @@ export function removeMcpServerFromConfig(name: string, omniCfg: OmniConfig): Pe
   if (Object.keys(next).length > 0) res.obj.mcpServers = next;
   else delete res.obj.mcpServers;
   try {
-    writeFileSync(res.file, `${JSON.stringify(res.obj, null, 2)}\n`);
+    writeConfigJson(res.file, res.obj);
   } catch (err) {
     return {
       ok: false,
@@ -1099,7 +1175,7 @@ export function persistWebAuthToConfig(auth: WebAuthConfig | null): PersistModel
   else delete obj.webAuth;
   try {
     mkdirSync(path.dirname(file), { recursive: true });
-    writeFileSync(file, `${JSON.stringify(obj, null, 2)}\n`);
+    writeConfigJson(file, obj);
   } catch (err) {
     return { ok: false, file: null, message: `写入全局配置失败：${(err as Error)?.message ?? err}` };
   }

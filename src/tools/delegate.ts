@@ -156,24 +156,35 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
       let wtBranch: string | null = null;
       let wtNote = '';
       if (wantWorktree) {
-        const { execSync } = await import('node:child_process');
+        const { execFileSync } = await import('node:child_process');
         const baseCwd = process.cwd();
         try {
-          const repoRoot = execSync('git rev-parse --show-toplevel', { cwd: baseCwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
+          const repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
           if (!repoRoot) throw new Error('not a git repo');
           const branchArg = typeof args.worktree === 'string' ? args.worktree.trim() : '';
           const id0 = nextSubagentId();
           wtBranch = branchArg || `omni-wt-${id0}-${Date.now().toString(36)}`;
+          // 参数数组传参不走 shell；再用 git 自身校验分支名（拒绝非法 ref / 选项注入）。
+          if (!wtBranch || wtBranch.startsWith('-')) throw new Error(`非法分支名：${wtBranch}`);
+          execFileSync('git', ['check-ref-format', '--branch', wtBranch], { cwd: repoRoot, stdio: ['ignore', 'pipe', 'ignore'] });
           wtPath = path.join(repoRoot, '.omni', 'worktrees', `${wtBranch.replace(/[^\w.-]+/g, '-')}`);
           if (existsSync(wtPath)) throw new Error(`目标工作树已存在：${wtPath}`);
-          mkdirSync(path.dirname(wtPath), { recursive: true });          execSync(`git worktree add ${JSON.stringify(wtPath)} -b ${JSON.stringify(wtBranch)}`, {
+          mkdirSync(path.dirname(wtPath), { recursive: true });
+          execFileSync('git', ['worktree', 'add', wtPath, '-b', wtBranch], {
             cwd: repoRoot, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000,
           });
         } catch (err) {
           return `错误：worktree 创建失败——${err instanceof Error ? err.message : err}。可去掉 worktree 参数改为在工作区内委托。`;
         }
       }
-      const runOpts = opts.runOpts;
+      // Web 多会话运行时在 ToolContext 携带当前会话 runOpts：优先动态读取，
+      // 避免复用基础工具闭包时把子代理注册表/停止表/模型/审批串到其它会话。
+      const runOpts = toolCtx?.runOpts ?? opts.runOpts;
+      const modelRuntime = runOpts?.modelRuntime ?? opts.modelRuntime;
+      const gate = runOpts?.safetyGate ?? opts.gate;
+      const hooks = runOpts?.hooks ?? opts.hooks;
+      const auditLog = runOpts?.auditLog ?? opts.auditLog;
+      const requestApproval = runOpts?.requestApproval ?? opts.requestApproval;
       const depth = opts.depth ?? 0;
       // 实例 id（嵌套逐层传：父代理在 runSubagent 里拿自己的 id，这里生成的 id
       // 由子代理事件带出，parentId 用父代理 id）
@@ -196,7 +207,7 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
       // · 定义子代理 model → 用它（per-agent 固定模型）
       // · 否则按 planMode 路由：/plan 用 architect 强模型、执行用 editor 轻模型
       // · 缺省 = 当前运行时模型（/model 切换即时生效）
-      const current = opts.modelRuntime.model;
+      const current = modelRuntime.model;
       const routed =
         def?.model ??
         (runOpts && runOpts.planMode ? runOpts.architectModel : runOpts?.editorModel) ??
@@ -227,7 +238,12 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         // 子代理可用工具：剔除 delegate 后按深度注入新的 delegate（嵌套）——
         // parentId = 本实例 id：嵌套子代理的事件用它关联父级；
         // parentSeq = 本实例 seq：子代理再委托时沿用（嵌套事件归集到根卡片）
-        const subTools = buildSubTools(opts, depth, id, toolSeq);
+        const subTools = buildSubTools(
+          { ...opts, runOpts, modelRuntime, gate, hooks, auditLog, requestApproval, tools: runOpts?.tools ?? opts.tools },
+          depth,
+          id,
+          toolSeq
+        );
         const whitelist = def?.tools ? new Set(def.tools) : null;
         const tools = whitelist ? subTools.filter((t) => whitelist.has(t.name)) : subTools;
         const maxSteps = def?.maxSteps ?? opts.maxSteps ?? 10;
@@ -237,8 +253,9 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         if (def?.skills && def.skills.length > 0) {
           const { loadSkillContent } = await import('../agent/skill.js');
           const parts: string[] = [];
+          const skillCwd = wtPath ?? toolCtx?.cwd ?? process.cwd();
           for (const s of def.skills) {
-            const c = await loadSkillContent(s).catch(() => null);
+            const c = await loadSkillContent(s, skillCwd).catch(() => null);
             if (c) parts.push(`### ${s}\n${c}`);
           }
           if (parts.length > 0) skillsText = parts.join('\n\n');
@@ -274,14 +291,14 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         const { tools, maxSteps, skillsText } = await buildContext();
         const ctrl = new AbortController();
         record.controller = ctrl;
-        return resumeSubagent(opts.modelRuntime.client, routed, record, followUp, {
+        return resumeSubagent(modelRuntime.client, routed, record, followUp, {
           tools,
-          gate: opts.gate,
+          gate,
           maxSteps,
-          hooks: opts.hooks,
+          hooks,
           permission: def?.permission,
-          auditLog: opts.auditLog,
-          requestApproval: opts.requestApproval,
+          auditLog,
+          requestApproval,
           summarize: opts.summarize,
           skills: skillsText,
           name: record.name,
@@ -296,8 +313,8 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
           ...(effort ? { effort } : {}),
           ...(def?.name ? { agent: def.name } : {}),
           registry,
-          ...(opts.runOpts?.autoReview ? { autoReview: opts.runOpts.autoReview } : {}),
-          ...(opts.runOpts?.team ? { team: opts.runOpts.team } : {}),
+          ...(runOpts?.autoReview ? { autoReview: runOpts.autoReview } : {}),
+          ...(runOpts?.team ? { team: runOpts.team } : {}),
         });
       };
       registry.register({ record, resume });
@@ -305,14 +322,14 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         const { tools, maxSteps, skillsText } = await buildContext();
         // per-subagent 取消控制器已在上方注册（toolSeq 决议 + subCtrl）
         try {
-          const answer = await runSubagent(opts.modelRuntime.client, routed, task, {
+          const answer = await runSubagent(modelRuntime.client, routed, task, {
             tools,
-            gate: opts.gate,
+            gate,
             maxSteps,
-            hooks: opts.hooks,
+            hooks,
             permission: def?.permission,
-            auditLog: opts.auditLog,
-            requestApproval: opts.requestApproval,
+            auditLog,
+            requestApproval,
             summarize: opts.summarize,
             skills: skillsText,
             name: def?.name ?? 'delegate',
@@ -328,15 +345,15 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
             ...(def?.name ? { agent: def.name } : {}),
             record,
             registry,
-            ...(opts.runOpts?.autoReview ? { autoReview: opts.runOpts.autoReview } : {}),
-            ...(opts.runOpts?.team ? { team: opts.runOpts.team } : {}),
+            ...(runOpts?.autoReview ? { autoReview: runOpts.autoReview } : {}),
+            ...(runOpts?.team ? { team: runOpts.team } : {}),
           });
           // worktree 收尾：改动统计 + 保留/清理 + 合并提示
           if (wtPath) {
-            const { execSync } = await import('node:child_process');
+            const { execFileSync } = await import('node:child_process');
             let stat = '';
             try {
-              const st = execSync(`git -C ${JSON.stringify(wtPath)} status --porcelain`, { encoding: 'utf8', timeout: 10_000 });
+              const st = execFileSync('git', ['-C', wtPath, 'status', '--porcelain'], { encoding: 'utf8', timeout: 10_000 });
               const files = st.split('\n').filter((l) => l.trim());
               stat = `${files.length} 个文件改动`;
             } catch {
@@ -345,7 +362,7 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
             const doCleanup = args.cleanup === true;
             if (doCleanup) {
               try {
-                execSync(`git worktree remove --force ${JSON.stringify(wtPath)}`, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 });
+                execFileSync('git', ['worktree', 'remove', '--force', wtPath], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 30_000 });
                 wtNote = `（worktree 已清理；分支 ${wtBranch} 保留，可 git diff main..${wtBranch} 查看改动）`;
               } catch {
                 wtNote = `（清理失败——worktree 保留在 ${wtPath}）`;

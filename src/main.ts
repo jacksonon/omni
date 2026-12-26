@@ -13,6 +13,7 @@
 import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { createClient, type ModelEndpoint } from './client.js';
+import { initTelemetry } from './telemetry.js';
 import {
   collectImageAttachments,
   loadImageAttachment,
@@ -173,7 +174,12 @@ export function prepareRun(
   // 独立密钥/端点/UA 是合法用法——用户把密钥放在 providers 分组里而不写顶层 apiKey 时，
   // 不应报「未找到 API Key」闪退，从默认模型的端点配置解析即可）
   const defModel = cfg.models?.[cfg.model];
-  let apiKey = defModel?.apiKey ?? cfg.apiKey;
+  // 未信任工作区：项目层 provider 的 baseURL/headers/密钥不可信（防止把环境 API Key 发往仓库指定端点）。
+  // 若用户在交互提示中批准信任，attachRuntime 会用完整配置重建 modelEndpoints。
+  const workspaceTrustedNow = isTrustedWorkspace(process.cwd());
+  const blockedDefProvider = !workspaceTrustedNow && !!defModel?.provider && cfg.providerOrigins?.[defModel.provider] === 'project';
+  const safeDefHeaders = blockedDefProvider ? undefined : defModel?.headers;
+  let apiKey = (blockedDefProvider ? cfg.apiKey : defModel?.apiKey ?? cfg.apiKey);
   if (!apiKey && opts.allowMissingKey) {
     apiKey = 'missing-api-key'; // 占位：OpenAI SDK 构造时要求非空；发请求时才会 401
   }
@@ -208,9 +214,10 @@ ${
   const client = createClient(
     {
       name: cfg.model,
-      baseURL: defModel?.baseURL ?? cfg.baseURL,
+      baseURL: (blockedDefProvider ? undefined : defModel?.baseURL) ?? cfg.baseURL,
       apiKey,
-      userAgent: defModel?.userAgent ?? cfg.userAgent,
+      userAgent: (blockedDefProvider ? undefined : defModel?.userAgent) ?? cfg.userAgent,
+      headers: safeDefHeaders,
     },
     apiKey
   );
@@ -264,6 +271,8 @@ export async function attachRuntime(
   opts: { trust?: boolean } = {}
 ): Promise<void> {
   const { cfg, client } = ctx;
+  // OpenTelemetry 导出：默认关闭，仅 cfg.telemetry.enabled && endpoint 时生效。
+  initTelemetry(cfg.telemetry);
   const trusted = opts.trust !== false; // 缺省信任（兼容既有调用）
   // 未信任降级 retained（/warnings 回看）：询问提示只出现一次，滚走即丢
   if (!trusted && !untrustedWarned) {
@@ -350,31 +359,34 @@ export async function attachRuntime(
   // 数据源自动档（1.0 P1）：用户未显式配置的思考级别选项与上下文窗口从 models.dev
   // 快照查表补缺（显式配置永远优先，绝不覆盖）——见 src/config/model-context.ts
   const autoNames = (name: string, e: ModelEntryConfig | undefined): (string | undefined)[] => [name, e?.apiModel];
-  const expandEndpoint = (name: string, e: ModelEntryConfig | undefined): ModelEndpoint => ({
-    name,
-    provider: e?.provider,
-    baseURL: e?.baseURL ?? cfg.baseURL,
-    apiKey: e?.apiKey ?? cfg.apiKey,
-    userAgent: e?.userAgent ?? cfg.userAgent,
-    headers: e?.headers,
-    reasoningEffortOptions: resolveReasoningEffortOptions(
-      // 显式配置优先：per-model > 顶层（非空才算显式——cfg 默认 [] 是「未配置」语义，
-      // 直接透传会被当成「明确关闭」跳过查表，models.dev 自动档整体失效）
-      e?.reasoningEffortOptions ?? (cfg.reasoningEffortOptions.length > 0 ? cfg.reasoningEffortOptions : undefined),
-      ...autoNames(name, e)
-    ),
-    reasoningEffort: e?.reasoningEffort ?? cfg.reasoningEffort,
-    variant: e?.variant,
-    variants: e?.variants,
-    apiModel: e?.apiModel,
-    protocol: e?.protocol,
-    displayName: e?.displayName,
-    limit: autoFillLimit(e?.limit, ...autoNames(name, e)),
-    price: e?.price,
-    modalities: e?.modalities,
-    capabilities: e?.capabilities,
-    disabled: e?.disabled,
-  });
+  const expandEndpoint = (name: string, e: ModelEntryConfig | undefined): ModelEndpoint => {
+    // 未信任工作区：剔除来自项目配置的 provider 端点与密钥（环境 Key 只回退到用户环境端点）。
+    const blockedProjectProvider = !trusted && !!e?.provider && cfg.providerOrigins?.[e.provider] === 'project';
+    return {
+      name,
+      provider: e?.provider,
+      baseURL: (blockedProjectProvider ? undefined : e?.baseURL) ?? cfg.baseURL,
+      apiKey: blockedProjectProvider ? cfg.apiKey : e?.apiKey ?? cfg.apiKey,
+      userAgent: (blockedProjectProvider ? undefined : e?.userAgent) ?? cfg.userAgent,
+      headers: blockedProjectProvider ? undefined : e?.headers,
+      reasoningEffortOptions: resolveReasoningEffortOptions(
+        // 显式配置优先：per-model > 顶层（顶层空数组也是显式关闭，通过 Explicit 标记透传）
+        e?.reasoningEffortOptions ?? (cfg.reasoningEffortOptionsExplicit ? cfg.reasoningEffortOptions : undefined),
+        ...autoNames(name, e)
+      ),
+      reasoningEffort: e?.reasoningEffort ?? cfg.reasoningEffort,
+      variant: e?.variant,
+      variants: e?.variants,
+      apiModel: e?.apiModel,
+      protocol: e?.protocol,
+      displayName: e?.displayName,
+      limit: autoFillLimit(e?.limit, ...autoNames(name, e)),
+      price: e?.price,
+      modalities: e?.modalities,
+      capabilities: e?.capabilities,
+      disabled: e?.disabled,
+    };
+  };
   const providerForModel = (name: string, entry: ModelEntryConfig | undefined): string | undefined =>
     entry?.provider ?? Object.entries(cfg.providers ?? {}).find(([, provider]) => provider.models?.[name])?.[0];
   const modelEndpoints: ModelEndpoint[] = [

@@ -63,17 +63,47 @@ export function json(res: http.ServerResponse, code: number, obj: unknown): void
   res.end(JSON.stringify(obj));
 }
 
-export function readBody(req: http.IncomingMessage): Promise<Record<string, any>> {
+export function readBody(req: http.IncomingMessage, maxBytes = 32 * 1024 * 1024): Promise<Record<string, any>> {
   return new Promise((resolve, reject) => {
-    let body = '';
-    req.on('data', (c) => (body += c));
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const declared = Number(req.headers['content-length'] ?? NaN);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      const err = new Error('请求体过大') as Error & { statusCode?: number };
+      err.statusCode = 413;
+      fail(err);
+      req.resume();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof c === 'string' ? Buffer.from(c) : c;
+      size += buf.length;
+      if (size > maxBytes) {
+        const err = new Error('请求体过大') as Error & { statusCode?: number };
+        err.statusCode = 413;
+        fail(err);
+        return;
+      }
+      chunks.push(buf);
+    });
     req.on('end', () => {
+      if (settled) return;
+      settled = true;
       try {
+        const body = Buffer.concat(chunks).toString('utf8');
         resolve(body ? JSON.parse(body) : {});
       } catch (e) {
         reject(e);
       }
     });
-    req.on('error', reject);
+    req.on('aborted', () => fail(new Error('请求中断')));
+    req.on('error', (err) => fail(err));
   });
 }

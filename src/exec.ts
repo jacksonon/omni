@@ -41,7 +41,7 @@ import { forkSession } from './agent/session-fork.js';
 import { captureCommand, collectDiff, detectCheckCommand, reviewCode } from './agent/review.js';
 import type { RunOptions, ThinkingDisplay } from './agent/types.js';
 import type { ConfigOverrides } from './config/index.js';
-import { attachRuntime, prepareRun, type RunContext } from './main.js';
+import { attachRuntime, prepareRun, resolveWorkspaceTrust, type RunContext } from './main.js';
 import type { Output, TokenUsage } from './output/types.js';
 import { dim, parseColorMode, red, setColorOverride, yellow, type ColorMode } from './ui.js';
 import { VERSION } from './version.js';
@@ -144,8 +144,12 @@ export function parseExecArgs(args: string[]): ExecParseResult {
   const images: string[] = [];
   const positionals: string[] = [];
 
-  // 子命令形态：`omni exec resume <id> [prompt]` / `omni exec resume --last [prompt]`
-  if (args[0] === 'resume') {
+  // 子命令形态（只按原始首词分派一次，剩余 prompt 含 fork/review 字样不会被误判）：
+  //   `omni exec resume <id|--last> [prompt]`
+  //   `omni exec fork <id|--last> [--all] [prompt]`
+  //   `omni exec review [额外审查要求]`
+  const sub = args[0];
+  if (sub === 'resume') {
     if (args[1] === '--last') {
       resumeLast = true;
       args = args.slice(2);
@@ -156,10 +160,7 @@ export function parseExecArgs(args: string[]): ExecParseResult {
     }
     // 裸 `exec resume`（无 id/--last）：显式报错而非吞成新任务（与 fork 同口径）
     if (!resumeId && !resumeLast) throw new Error('缺少会话 id：omni exec resume <id|--last> [后续任务]');
-  }
-  // 子命令形态：`omni exec fork <id|--last> [--all] [prompt]`（codex exec fork 对等；
-  // 无 prompt = 仅分叉，stdout 新会话 id，可管道组合）
-  if (args[0] === 'fork') {
+  } else if (sub === 'fork') {
     if (args[1] === '--last') {
       forkLast = true;
       args = args.slice(2);
@@ -169,10 +170,7 @@ export function parseExecArgs(args: string[]): ExecParseResult {
       args = args.slice(forkId ? 2 : 1);
     }
     if (!forkId && !forkLast) throw new Error('缺少会话 id：omni exec fork <id|--last> [后续任务]');
-  }
-  // 子命令形态：`omni exec review [额外审查要求]`（codex exec review 对等；
-  // 剩余位置参数拼成额外要求，`-` 从 stdin 读）
-  if (args[0] === 'review') {
+  } else if (sub === 'review') {
     reviewMode = true;
     args = args.slice(1);
   }
@@ -205,19 +203,25 @@ export function parseExecArgs(args: string[]): ExecParseResult {
         break;
       case '--output-schema': {
         const raw = takeValue();
+        let parsed: unknown;
+        let parseErr: unknown;
         try {
-          const parsed = JSON.parse(raw);
-          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('schema 须为对象');
-          outputSchema = parsed;
+          parsed = JSON.parse(raw);
         } catch (e) {
-          if (raw.startsWith('{') || raw.startsWith('[')) throw new Error(`--output-schema 不是合法 JSON：${(e as Error).message}`);
+          parseErr = e;
+        }
+        if (parseErr !== undefined) {
           // 非内联 JSON → 视为文件路径（如 schema.json）
           try {
-            outputSchema = JSON.parse(readFileSync(raw, 'utf8'));
+            parsed = JSON.parse(readFileSync(raw, 'utf8'));
           } catch (fe) {
             throw new Error(`--output-schema 读取失败：${raw}（${(fe as Error).message}）`);
           }
         }
+        if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+          throw new Error('--output-schema 须为 JSON Schema 对象（内联 JSON 或文件内容均为 object）');
+        }
+        outputSchema = parsed as Record<string, unknown>;
         break;
       }
       case '--resume':
@@ -496,7 +500,12 @@ export function validateAgainstSchema(value: unknown, schema: Record<string, unk
   const errs: string[] = [];
   const types = Array.isArray(schema.type) ? schema.type : schema.type ? [schema.type] : [];
   const t = value === null ? 'null' : Array.isArray(value) ? 'array' : typeof value;
-  if (types.length > 0 && !types.includes(t)) {
+  const matchesType = (tp: unknown): boolean => {
+    if (tp === 'integer') return typeof value === 'number' && Number.isInteger(value);
+    if (tp === 'number') return typeof value === 'number';
+    return tp === t;
+  };
+  if (types.length > 0 && !types.some(matchesType)) {
     errs.push(`${path}: 期望类型 ${types.join('|')}，实际 ${t}`);
   }
   if (Array.isArray(schema.enum) && !schema.enum.some((v) => JSON.stringify(v) === JSON.stringify(value))) {
@@ -520,15 +529,15 @@ export function validateAgainstSchema(value: unknown, schema: Record<string, unk
   } else if (t === 'object') {
     const props = (schema.properties ?? {}) as Record<string, Record<string, unknown>>;
     for (const req of (schema.required as string[] | undefined) ?? []) {
-      if (!(req in (value as object))) errs.push(`${path}: 缺少必填字段 ${req}`);
+      if (!Object.hasOwn(value as object, req)) errs.push(`${path}: 缺少必填字段 ${req}`);
     }
     if (schema.additionalProperties === false) {
       for (const k of Object.keys(value as object)) {
-        if (!(k in props)) errs.push(`${path}: 不允许的字段 ${k}`);
+        if (!Object.hasOwn(props, k)) errs.push(`${path}: 不允许的字段 ${k}`);
       }
     }
     for (const [k, sub] of Object.entries(props)) {
-      if (k in (value as object)) errs.push(...validateAgainstSchema((value as Record<string, unknown>)[k], sub, `${path}.${k}`));
+      if (Object.hasOwn(value as object, k)) errs.push(...validateAgainstSchema((value as Record<string, unknown>)[k], sub, `${path}.${k}`));
     }
   } else if (t === 'array') {
     const arr = value as unknown[];
@@ -778,12 +787,13 @@ export async function runExecReview(
 ): Promise<number> {
   const { cfg, client } = ctx;
   const output = new ExecOutput(opts.quiet === true, false);
+  const trust = await resolveWorkspaceTrust(process.cwd(), output);
   const t0 = Date.now();
   output.log(dim('正在收集改动并运行 typecheck…'));
-  const checkCmd = detectCheckCommand();
+  const checkCmd = trust ? detectCheckCommand() : null;
   const check = checkCmd
     ? { command: checkCmd, output: (await captureCommand(checkCmd, 120_000)).output }
-    : { command: null as string | null, output: '（无脚本）' };
+    : { command: null as string | null, output: trust ? '（无脚本）' : '（未信任目录：已跳过项目检查脚本）' };
   // 审查范围（codex exec review --base/--commit 对等；缺省=未提交改动）：
   // ref 拼进 shell 前先做字符集限定（防命令注入；起始禁 `-` 防 git 选项注入）
   let diff: { ok: boolean; output: string };
@@ -1046,7 +1056,8 @@ export async function runExec(args: string[], overrides: ConfigOverrides, transp
   // --approve-for-me：启用 AI 自动审批（attachRuntime 读取 cfg.autoReview 构建审阅器）
   if (opts.approveForMe) cfg.autoReview = true;
   const output = new ExecOutput(opts.quiet === true, cfg.showThinking !== false);
-  await attachRuntime(ctx, output);
+  const trust = await resolveWorkspaceTrust(process.cwd(), output);
+  await attachRuntime(ctx, output, { trust });
   applyExecOpts(ctx.runOpts, opts);
   // --last：解析为当前目录最近一次会话 id（无会话 → 明确报错而非新建，避免续跑语义丢失）
   let resumeId = opts.resumeId;
@@ -1254,7 +1265,8 @@ async function runMcpTool(
   }
   const ctx = prepareRun(modelOverride);
   const output = new ExecOutput(true); // MCP 模式进度静默（结果经 JSON-RPC 返回）
-  await attachRuntime(ctx, output);
+  const trust = await resolveWorkspaceTrust(process.cwd(), output);
+  await attachRuntime(ctx, output, { trust });
   // omni_reply：max_turns 同样透传（resumeId 复用原会话）
   if (name === 'omni_reply') {
     const resumeId = typeof args.session_id === 'string' && args.session_id ? args.session_id : null;

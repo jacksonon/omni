@@ -178,6 +178,7 @@ interface Attempt {
 export class LoginRateLimiter {
   private readonly attempts = new Map<string, Attempt>();
   private readonly windowMs = 15 * 60_000;
+  private readonly maxEntries = 2048;
 
   /** 返回剩余锁定秒数；0 = 可尝试 */
   lockedFor(key: string): number {
@@ -194,6 +195,15 @@ export class LoginRateLimiter {
   /** 记录一次失败；第 5 次起锁定 60s，此后每次翻倍（封顶 15 分钟） */
   fail(key: string): number {
     const now = Date.now();
+    if (!this.attempts.has(key)) {
+      this.prune();
+      // 防伪造来源 IP 造成 Map 无限膨胀：超限时淘汰最早插入的条目。
+      while (this.attempts.size >= this.maxEntries) {
+        const oldest = this.attempts.keys().next().value;
+        if (oldest === undefined) break;
+        this.attempts.delete(oldest);
+      }
+    }
     const a = this.attempts.get(key) ?? { fails: 0, lockedUntil: 0, lastAt: now };
     a.fails += 1;
     a.lastAt = now;

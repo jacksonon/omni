@@ -22,6 +22,7 @@ import { parseWorkflowPlan, planBatches, ensureTeam } from './team.js';
 import type { SubagentDef } from './subagent-defs.js';
 import type { RunOptions, SubagentEvent } from './types.js';
 import type { EventRecorder } from './events.js';
+import { formatToolCall } from '../output/format.js';
 
 /**
  * worker 进度事件汇聚：UI 回调（Output.onSubagentEvent）+ 轨迹记录器（/trace 账本）——
@@ -33,7 +34,7 @@ function workerEvent(rec: EventRecorder | undefined, cb: ((ev: SubagentEvent) =>
     if (!rec) return;
     if (ev.type === 'start') rec.subagentStart(ev.id, ev.parentId, ev.depth, ev.name, ev.task ?? '');
     else if (ev.type === 'step') rec.subagentStep(ev.id, ev.depth, ev.step ?? 0, ev.maxSteps ?? 0);
-    else rec.subagentEnd(ev.id, ev.depth, ev.status === 'ok', ev.summary ?? '', ev.steps ?? 0, ev.durationMs ?? 0);
+    else if (ev.type === 'end') rec.subagentEnd(ev.id, ev.depth, ev.status === 'ok', ev.summary ?? '', ev.steps ?? 0, ev.durationMs ?? 0);
   };
 }
 
@@ -52,6 +53,11 @@ function registerWorker(
     gate: import('../safety/index.js').Safety;
     hooks?: RunOptions['hooks'];
     maxSteps?: number;
+    permission?: import('../safety/index.js').PermissionTier;
+    auditLog?: boolean;
+    requestApproval?: RunOptions['requestApproval'];
+    autoReview?: RunOptions['autoReview'];
+    team?: RunOptions['team'];
     onEvent: (ev: SubagentEvent) => void;
   }
 ): import('./subagent-registry.js').SubagentRegistry {
@@ -66,6 +72,10 @@ function registerWorker(
       gate: ctx.gate,
       maxSteps: ctx.maxSteps,
       hooks: ctx.hooks,
+      permission: ctx.permission,
+      auditLog: ctx.auditLog,
+      requestApproval: ctx.requestApproval,
+      summarize: formatToolCall,
       name: rec.name,
       onEvent: ctx.onEvent,
       id: rec.id,
@@ -74,6 +84,8 @@ function registerWorker(
       signal: c2.signal,
       model: ctx.model,
       ...(rec.effort ? { effort: rec.effort } : {}),
+      ...(ctx.autoReview ? { autoReview: ctx.autoReview } : {}),
+      ...(ctx.team ? { team: ctx.team } : {}),
       registry,
     });
   };
@@ -333,6 +345,11 @@ export async function runOrchestrate(
               gate,
               hooks,
               maxSteps: def?.maxSteps ?? runOpts.maxSubagentSteps,
+              permission: def?.permission,
+              auditLog: runOpts.auditLog,
+              requestApproval: runOpts.requestApproval,
+              autoReview: runOpts.autoReview,
+              team: runOpts.team,
               onEvent: onWorkerEvent,
             });
             try {
@@ -342,6 +359,9 @@ export async function runOrchestrate(
                 maxSteps: def?.maxSteps ?? runOpts.maxSubagentSteps,
                 hooks,
                 permission: def?.permission,
+                auditLog: runOpts.auditLog,
+                requestApproval: runOpts.requestApproval,
+                summarize: formatToolCall,
                 name: workerName,
                 onEvent: onWorkerEvent,
                 id,
@@ -427,6 +447,11 @@ export async function runOrchestrate(
           gate,
           hooks,
           maxSteps: job.def?.maxSteps ?? runOpts.maxSubagentSteps,
+          permission: job.def?.permission,
+          auditLog: runOpts.auditLog,
+          requestApproval: runOpts.requestApproval,
+          autoReview: runOpts.autoReview,
+          team: runOpts.team,
           onEvent: onWorkerEvent,
         });
         return runSubagent(opts.client, jobModel, job.prompt, {
@@ -435,6 +460,9 @@ export async function runOrchestrate(
           maxSteps: job.def?.maxSteps ?? runOpts.maxSubagentSteps,
           hooks,
           permission: job.def?.permission,
+          auditLog: runOpts.auditLog,
+          requestApproval: runOpts.requestApproval,
+          summarize: formatToolCall,
           skills: skillsText,
           name: workerName,
           onEvent: onWorkerEvent,
@@ -548,6 +576,10 @@ export async function runGoal(
       gate,
       hooks,
       maxSteps: runOpts.maxSubagentSteps,
+      auditLog: runOpts.auditLog,
+      requestApproval: runOpts.requestApproval,
+      autoReview: runOpts.autoReview,
+      team: runOpts.team,
       onEvent: onWorkerEvent,
     });
     const answer = await runSubagent(opts.client, workerModel, prompt, {
@@ -555,6 +587,9 @@ export async function runGoal(
       gate,
       maxSteps: runOpts.maxSubagentSteps,
       hooks,
+      auditLog: runOpts.auditLog,
+      requestApproval: runOpts.requestApproval,
+      summarize: formatToolCall,
       name: 'goal-worker',
       onEvent: onWorkerEvent,
       id,

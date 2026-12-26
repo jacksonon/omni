@@ -149,7 +149,9 @@ export function currentEventSeq(): number {
 /** 按 seq 取事件；返回最新 seq 供下一次轮询 */
 export function eventsSince(since: number): { seq: number; events: BufferedEvent[]; reset?: boolean } {
   const reset = since > lastEventSeq || (eventBuffer.length > 0 && since < eventBuffer[0]!.seq - 1);
-  return { seq: lastEventSeq, events: eventBuffer.filter((e) => e.seq > since), ...(reset ? { reset: true } : {}) };
+  // 需要 reset 时客户端会走快照恢复；不再回放缓冲中残留事件（避免巨大响应与快照重复）。
+  const events = reset ? [] : eventBuffer.filter((e) => e.seq > since);
+  return { seq: lastEventSeq, events, ...(reset ? { reset: true } : {}) };
 }
 
 /** 重连时返回尚未解决的交互；不序列化 resolve 闭包。 */

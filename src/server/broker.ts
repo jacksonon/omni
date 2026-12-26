@@ -61,6 +61,8 @@ export async function startBroker(options: { port?: number; token?: string; reco
   let closing = false;
   let publicPort = options.port ?? 3080;
   const base = (): string => `http://127.0.0.1:${publicPort}`;
+  /** 到 worker 的复用连接池：避免 burst 下频繁新建 TCP 连接触发连接重置。 */
+  const workerAgent = new http.Agent({ keepAlive: true, maxSockets: 64, maxFreeSockets: 64 });
 
   async function ensureWorker(cwdArg: string, overrides: ConfigOverrides = {}): Promise<Worker> {
     if (closing) throw new Error('服务正在停止');
@@ -68,7 +70,8 @@ export async function startBroker(options: { port?: number; token?: string; reco
     const id = workspaceId(cwd);
     const existing = workers.get(id);
     if (existing) return existing;
-    const started = (async (): Promise<Worker> => {
+    let started!: Promise<Worker>;
+    started = (async (): Promise<Worker> => {
       const port = await freePort();
       const workerToken = randomBytes(32).toString('hex');
       const log = openSync(path.join(runtimeDir(), `workspace-${id}.log`), 'a', 0o600);
@@ -84,7 +87,9 @@ export async function startBroker(options: { port?: number; token?: string; reco
       let exited = false;
       child.once('error', (error) => { spawnError = error; });
       child.once('exit', (code, signal) => {
-        exited = true; workers.delete(id);
+        exited = true;
+        // 仅清理仍指向本 worker 的槽：旧进程退出不得误删重试创建的新 worker。
+        if (workers.get(id) === started) workers.delete(id);
         if (!closing) console.error(`[omni-server] workspace ${id} exited code=${code} signal=${signal ?? 'none'}`);
       });
       const until = Date.now() + 35_000;
@@ -109,7 +114,7 @@ export async function startBroker(options: { port?: number; token?: string; reco
       throw new Error(`工作区后端启动超时；日志：workspace-${id}.log`);
     })();
     workers.set(id, started);
-    started.catch(() => workers.delete(id));
+    started.catch(() => { if (workers.get(id) === started) workers.delete(id); });
     return started;
   }
 
@@ -185,6 +190,7 @@ export async function startBroker(options: { port?: number; token?: string; reco
     return true;
   }
 
+  // 长连接保活大于客户端连接池空闲窗口，避免 burst 后 fetch 复用被服务端关闭的 socket 报 fetch failed。
   const server = http.createServer(async (req, res) => {
     try {
       const host = req.headers.host ?? '';
@@ -282,31 +288,56 @@ export async function startBroker(options: { port?: number; token?: string; reco
       const headers = { ...req.headers, authorization: `Bearer ${worker.token}`, 'accept-encoding': 'identity' };
       delete headers.cookie;
       // 子进程只信任内部 token；浏览器身份停留在 broker。
-      const upstream = http.request({ hostname: '127.0.0.1', port: worker.port, method: req.method,
-        path: scopedPath + url.search, headers }, (response) => {
-        const responseHeaders = { ...response.headers };
-        delete responseHeaders['set-cookie'];
-        responseHeaders['cache-control'] = 'no-store';
-        if (responseHeaders.location?.startsWith('/')) responseHeaders.location = `/w/${worker.id}${responseHeaders.location}`;
-        if (String(response.headers['content-type']).includes('text/html')) {
-          // 静态引用仍然按原页面书写；挂载到工作区前缀时只改站内绝对地址。
-          delete responseHeaders['content-length'];
-          const chunks: Buffer[] = [];
-          response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
-          response.on('end', () => {
-            const prefix = `/w/${worker.id}`;
-            const html = Buffer.concat(chunks).toString().replace(/((?:src|href|action)=["'])\/(?!\/)/g, `$1${prefix}/`);
-            res.writeHead(response.statusCode ?? 200, responseHeaders); res.end(html);
-          });
-        } else {
-          res.writeHead(response.statusCode ?? 200, responseHeaders); response.pipe(res);
-        }
-      });
-      upstream.once('error', () => { if (!res.headersSent) send(res, 502, { error: '工作区后端连接已中断' }); else res.end(); });
-      res.once('close', () => { if (!res.writableEnded) upstream.destroy(); });
-      req.pipe(upstream);
+      let currentUpstream: http.ClientRequest | null = null;
+      let settled = false;
+      res.once('close', () => { if (!res.writableEnded) currentUpstream?.destroy(); });
+      const forward = (attempt: number): void => {
+        const upstream = http.request({ hostname: '127.0.0.1', port: worker.port, method: req.method,
+          path: scopedPath + url.search, headers, agent: workerAgent }, (response) => {
+          settled = true;
+          const responseHeaders = { ...response.headers };
+          delete responseHeaders['set-cookie'];
+          responseHeaders['cache-control'] = 'no-store';
+          if (responseHeaders.location?.startsWith('/')) responseHeaders.location = `/w/${worker.id}${responseHeaders.location}`;
+          if (String(response.headers['content-type']).includes('text/html')) {
+            // 静态引用仍然按原页面书写；挂载到工作区前缀时只改站内绝对地址。
+            delete responseHeaders['content-length'];
+            const chunks: Buffer[] = [];
+            response.on('data', (chunk) => chunks.push(Buffer.from(chunk)));
+            response.on('end', () => {
+              const prefix = `/w/${worker.id}`;
+              const html = Buffer.concat(chunks).toString().replace(/((?:src|href|action)=["'])\/(?!\/)/g, `$1${prefix}/`);
+              res.writeHead(response.statusCode ?? 200, responseHeaders); res.end(html);
+            });
+          } else {
+            res.writeHead(response.statusCode ?? 200, responseHeaders); response.pipe(res);
+          }
+        });
+        currentUpstream = upstream;
+        upstream.once('error', (err) => {
+          if (settled) return;
+          const code = (err as NodeJS.ErrnoException).code ?? '';
+          // 高并发 burst 下偶发连接被重置：幂等 GET/HEAD 自动重试一次，避免浏览器长轮询/快照误报断线。
+          if (attempt === 0 && !res.headersSent && (req.method === 'GET' || req.method === 'HEAD')
+              && ['ECONNRESET', 'EPIPE'].includes(code)) {
+            setTimeout(() => { if (!res.destroyed) forward(1); }, 15);
+            return;
+          }
+          if (!res.headersSent) send(res, 502, { error: `工作区后端连接已中断${code ? `（${code}）` : ''}` }); else res.end();
+        });
+        if (req.method === 'GET' || req.method === 'HEAD') upstream.end();
+        else req.pipe(upstream);
+      };
+      forward(0);
     } catch (e) { if (!res.headersSent) send(res, 400, { error: e instanceof Error ? e.message : String(e) }); else res.end(); }
   });
+  server.keepAliveTimeout = 65_000;
+  server.headersTimeout = 66_000;
+  const originalClose = server.close.bind(server);
+  server.close = ((cb?: (err?: Error) => void) => {
+    workerAgent.destroy();
+    return originalClose(cb);
+  }) as typeof server.close;
   await new Promise<void>((resolve, reject) => {
     server.once('error', reject);
     server.listen(publicPort, '127.0.0.1', () => resolve());

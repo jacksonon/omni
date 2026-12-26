@@ -27,6 +27,7 @@ export function parseArgs(args: string[]): ParsedArgs {
   let help = false;
   let version = false;
   let lang: 'zh' | 'en' | null = null;
+  let execMode = false;
 
   for (let i = 0; i < args.length; i++) {
     const a = args[i];
@@ -34,6 +35,13 @@ export function parseArgs(args: string[]): ParsedArgs {
     const name = eq >= 0 ? a.slice(0, eq) : a;
     const inlineValue = eq >= 0 ? a.slice(eq + 1) : undefined;
     const takeValue = (): string | undefined => inlineValue ?? args[++i];
+    // exec 子命令拥有自己的 resume/continue/list-sessions 语义（parseExecArgs 解析）；
+    // 进入 exec 后不把冲突旗标吞进顶层 resumeId/continueSession，而是原样留给 runExec。
+    if (execMode && ['--resume', '-r', '-s', '--continue', '-c', '--list-sessions', '-l', '-lf', '-fl'].includes(name)) {
+      if (name === '-r' || name === '-s') taskArgs.push('--resume');
+      else taskArgs.push(a);
+      continue;
+    }
 
     switch (name) {
       case '--local':
@@ -140,6 +148,7 @@ export function parseArgs(args: string[]): ParsedArgs {
         // --lang=zh 粘连写法兼容（上方 eq 切分已处理 name，但 --lang 在 switch 前需取值；
         // 此处兜底：taskArgs 里形如 --lang=zh 的残留不應出現，忽略）
         taskArgs.push(a);
+        if (taskArgs.length === 1 && (a === 'exec' || a === 'e')) execMode = true;
     }
   }
   // -l 的 -f/--full/--all 修饰：仅在列表模式下从位置参数里提取（`omni -l -f`），

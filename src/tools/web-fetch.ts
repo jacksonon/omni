@@ -50,13 +50,29 @@ export function urlAllowed(url: string, allowed?: string[]): boolean {
   }
 }
 
-/** 抓取 URL → 纯文本（截断）；失败抛错由 execute 转结果 */
-async function fetchUrl(url: string): Promise<string> {
-  const resp = await fetch(url, {
-    headers: { 'user-agent': 'omni-web-fetch/0.1', accept: 'text/html,text/plain,*/*' },
-    redirect: 'follow',
-    signal: AbortSignal.timeout(20_000),
-  });
+/** 抓取 URL → 纯文本（截断）；逐跳校验重定向目标，失败抛错由 execute 转结果 */
+async function fetchUrl(url: string, allowedDomains?: string[]): Promise<string> {
+  const signal = AbortSignal.timeout(20_000);
+  let current = url;
+  let resp: Response | null = null;
+  for (let hop = 0; hop < 5; hop++) {
+    if (!/^https?:\/\//i.test(current)) throw new Error(`不支持的跳转协议：${current}`);
+    if (!urlAllowed(current, allowedDomains)) throw new Error(`重定向目标不在域名允许列表：${current}`);
+    resp = await fetch(current, {
+      headers: { 'user-agent': 'omni-web-fetch/0.1', accept: 'text/html,text/plain,*/*' },
+      redirect: 'manual',
+      signal,
+    });
+    if ([301, 302, 303, 307, 308].includes(resp.status)) {
+      const loc = resp.headers.get('location');
+      if (!loc) throw new Error(`HTTP ${resp.status}（缺少 Location）`);
+      current = new URL(loc, current).toString();
+      continue;
+    }
+    break;
+  }
+  if (!resp) throw new Error('重定向次数过多');
+  if ([301, 302, 303, 307, 308].includes(resp.status)) throw new Error('重定向次数过多');
   if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
   const raw = await resp.text();
   const text = htmlToText(raw);
@@ -86,7 +102,7 @@ export function createWebFetchTool(allowedDomains?: string[]): Tool {
         return `错误：域名不在允许列表（webFetchDomains 配置，当前允许：${allowedDomains?.join(', ') ?? '（全部）'}）`;
       }
       try {
-        const text = await fetchUrl(url);
+        const text = await fetchUrl(url, allowedDomains);
         return `### ${url}\n\n${text.slice(0, 4000)}`;
       } catch (err) {
         return `抓取失败：${err instanceof Error ? err.message : String(err)}`;

@@ -36,6 +36,8 @@ export interface ToolContext {
    * 只注入所属会话；缺省 undefined = 无会话归属（单任务/同归属）。
    */
   sessionPath?: string;
+  /** 本次工具调用所属的运行时（Web 多会话克隆需按会话隔离 delegate/子代理）。 */
+  runOpts?: import('../agent/types.js').RunOptions;
 }
 
 export interface Tool {

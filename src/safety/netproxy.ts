@@ -54,16 +54,31 @@ export interface AllowlistProxy {
 /** 启动白名单代理（监听 127.0.0.1 随机空闲端口）；listen 失败抛错由调用方降级 */
 export function startAllowlistProxy(allow: string[]): Promise<AllowlistProxy> {
   const server = http.createServer((req, res) => {
-    // 绝对形式 HTTP 请求（http_proxy 场景）
-    const hostHeader = (req.headers.host ?? '').split(':')[0] ?? '';
-    if (!hostAllowed(hostHeader, allow)) {
+    // HTTP 代理请求可能是绝对形式（http://host/path），也可能是 origin-form（Host 头）。
+    // 白名单必须以**真实目标**为准：解析 req.url 的 hostname，并拒绝 Host 头与目标不一致。
+    const rawHost = String(req.headers.host ?? '').trim();
+    let target: URL | null = null;
+    try {
+      if (/^https?:\/\//i.test(req.url ?? '')) {
+        target = new URL(req.url!);
+        if (target.protocol !== 'http:') throw new Error('unsupported scheme');
+        const headerHost = rawHost.split(':')[0]?.toLowerCase();
+        if (!headerHost || headerHost !== target.hostname.toLowerCase()) throw new Error('host mismatch');
+      } else if (rawHost) {
+        target = new URL(`http://${rawHost}${req.url ?? '/'}`);
+      }
+    } catch {
+      target = null;
+    }
+    const targetHost = target?.hostname ?? '';
+    if (!target || !hostAllowed(targetHost, allow)) {
       res.writeHead(403, { 'content-type': 'text/plain; charset=utf-8' });
-      res.end(`omni 沙箱：目标 ${hostHeader} 不在网络白名单内（config sandboxNetworkAllow）`);
+      res.end(`omni 沙箱：目标 ${targetHost || rawHost || '(invalid)'} 不在网络白名单内（config sandboxNetworkAllow）`);
       return;
     }
     try {
       const upstream = http.request(
-        req.url!,
+        target,
         { method: req.method, headers: req.headers },
         (up) => {
           res.writeHead(up.statusCode ?? 502, up.headers);

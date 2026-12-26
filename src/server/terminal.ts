@@ -23,9 +23,10 @@ async function routeSessionWorkspace(client: ServerClient, id: string): Promise<
   if (!target) return id;
   const status = await client.request<{ cwd: string }>('/api/status');
   if (target.project && target.project !== status.cwd) {
-    const result = await client.request<{ url?: string; cwd: string }>('/api/workspace', { dir: target.project });
-    if (result.url) {
-      const next = new URL(result.url, client.connection.url);
+    const result = await client.request<{ url?: string; redirectUrl?: string; cwd: string }>('/api/workspace', { dir: target.project });
+    const rawUrl = result.redirectUrl ?? result.url;
+    if (rawUrl) {
+      const next = new URL(rawUrl, client.connection.url);
       if (next.origin !== new URL(client.connection.url).origin) throw new Error('Server 返回跨来源工作区地址，已拒绝传递凭据');
       client.connection.url = next.href.replace(/\/$/, '');
     }
@@ -188,10 +189,11 @@ export async function runRemoteCommand(remote: ServerSession, command: string, o
     const local = ['127.0.0.1', 'localhost', '[::1]'].includes(new URL(remote.client.connection.url).hostname);
     const raw = args.join(' ');
     const dir = local ? path.resolve(String(remote.status.cwd ?? process.cwd()), raw) : raw;
-    const response = await remote.client.request<{ cwd: string; url?: string }>('/api/workspace', { dir });
+    const response = await remote.client.request<{ cwd: string; url?: string; redirectUrl?: string }>('/api/workspace', { dir });
     const nextConnection = { ...remote.client.connection };
-    if (response.url) {
-      const nextUrl = new URL(response.url, nextConnection.url);
+    const rawUrl = response.redirectUrl ?? response.url;
+    if (rawUrl) {
+      const nextUrl = new URL(rawUrl, nextConnection.url);
       if (nextUrl.origin !== new URL(nextConnection.url).origin) throw new Error('Server 返回跨来源工作区地址，已拒绝传递凭据');
       nextConnection.url = nextUrl.href.replace(/\/$/, '');
     }

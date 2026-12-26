@@ -115,6 +115,11 @@ export interface OmniConfig {
       modelCatalog?: Array<{ id: string; context?: number; effortOptions?: string[] }>;
     }
   >;
+  /** 内部来源标记（不落盘）：provider 名 → 配置层（global/project/custom/profile）。
+   *  未信任工作区据此拒绝项目层 provider 的 baseURL/密钥，防止环境 API Key 外泄。 */
+  providerOrigins?: Record<string, string>;
+  /** 内部标记：配置文件显式写了 reasoningEffortOptions（含空数组 = 明确关闭）。 */
+  reasoningEffortOptionsExplicit?: boolean;
   /** 最多预载文件数（默认 5） */
   preloadMaxFiles: number;
   /** 单文件预载字节上限（默认 30KB） */
@@ -409,12 +414,13 @@ function applyProfile(cfg: OmniConfig, profile: string, sources: string[]): void
   const chosen = cfg.profiles?.[profile];
   if (!chosen || typeof chosen !== 'object' || Array.isArray(chosen)) {
     const names = Object.keys(cfg.profiles ?? {});
-    console.error(`⚠️ 配置档案「${profile}」不存在。可用：${names.length > 0 ? names.join('、') : '（配置中无 profiles 定义）'}`);
-    return;
+    throw new Error(
+      `配置档案「${profile}」不存在。可用：${names.length > 0 ? names.join('、') : '（配置中无 profiles 定义）'}`
+    );
   }
   // 档案子对象复用 apply 的字段解析（同一套类型校验）；sources 记为 profile 来源
   const tmpSources: string[] = [];
-  apply(cfg, chosen as Record<string, unknown>, `profile:${profile}`, tmpSources);
+  apply(cfg, chosen as Record<string, unknown>, `profile:${profile}`, tmpSources, 'profile');
   addSource(sources, `profile:${profile}`);
 }
 
@@ -457,14 +463,14 @@ const DEFAULTS = {
 };
 
 function readJson(file: string): Record<string, unknown> | null {
+  let data: unknown;
   try {
-    const data = parseJsonc(readFileSync(file, 'utf8'));
-    if (data && typeof data === 'object' && !Array.isArray(data)) return data as Record<string, unknown>;
-    return null;
+    data = parseJsonc(readFileSync(file, 'utf8'));
   } catch (err) {
-    console.error(`⚠️ 配置文件解析失败（${file}）：${err instanceof Error ? err.message : err}`);
-    return null;
+    throw new Error(`配置文件解析失败（${file}）：${err instanceof Error ? err.message : err}`);
   }
+  if (data && typeof data === 'object' && !Array.isArray(data)) return data as Record<string, unknown>;
+  throw new Error(`配置文件顶层必须是对象（${file}）`);
 }
 
 function addSource(sources: string[], s: string): void {
@@ -561,7 +567,7 @@ export function resolveEnvRef(value: string | undefined): string | undefined {
   return real;
 }
 
-function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: string, sources: string[]): void {
+function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: string, sources: string[], origin: string = 'other'): void {
   if (!data) return;
   if (typeof data.model === 'string') cfg.model = data.model;
   // 端点/密钥只认 providers 分组：不再解析顶层扁平 baseURL/apiKey/userAgent 与扁平
@@ -665,11 +671,16 @@ function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: str
       }
       providers[name] = entry;
     }
-    if (Object.keys(providers).length > 0) cfg.providers = providers;
+    if (Object.keys(providers).length > 0) {
+      cfg.providers = providers;
+      cfg.providerOrigins = Object.fromEntries(Object.keys(providers).map((name) => [name, origin]));
+    }
   }
   if (Array.isArray(data.reasoningEffortOptions)) {
     const arr = (data.reasoningEffortOptions as unknown[]).filter((x): x is string => typeof x === 'string' && !!x.trim());
-    if (arr.length > 0) cfg.reasoningEffortOptions = arr;
+    // 显式空数组 = 明确关闭思考级别切换，必须能覆盖低层非空配置。
+    cfg.reasoningEffortOptions = arr;
+    cfg.reasoningEffortOptionsExplicit = true;
   }
   if (typeof data.preloadMaxFiles === 'number' && Number.isFinite(data.preloadMaxFiles)) {
     cfg.preloadMaxFiles = Math.max(0, Math.floor(data.preloadMaxFiles));
@@ -949,7 +960,7 @@ export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
   if (globalFile && overrides.ignoreUserConfig !== true) {
     const data = readJson(globalFile);
     if (strict) checkStrictKeys(data, globalFile);
-    apply(cfg, data, globalFile, sources);
+    apply(cfg, data, globalFile, sources, 'global');
   }
 
   // 2) 项目配置：cwd 向上找
@@ -957,7 +968,7 @@ export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
   if (projectFile) {
     const data = readJson(projectFile);
     if (strict) checkStrictKeys(data, projectFile);
-    apply(cfg, data, projectFile, sources);
+    apply(cfg, data, projectFile, sources, 'project');
   }
 
   // 3) 自定义配置：--config 优先于 OMNI_CONFIG
@@ -967,7 +978,9 @@ export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
     if (existsSync(p)) {
       const data = readJson(p);
       if (strict) checkStrictKeys(data, p);
-      apply(cfg, data, p, sources);
+      apply(cfg, data, p, sources, 'custom');
+    } else if (overrides.configPath) {
+      throw new Error(`配置文件不存在：${p}（--config 显式指定）`);
     } else {
       console.error(`⚠️ 自定义配置文件不存在：${p}`);
     }
@@ -1080,7 +1093,7 @@ export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
     for (const [pname, p] of Object.entries(cfg.providers)) {
       for (const [mid, m] of Object.entries(p.models ?? {})) {
         // 组级 price 与模型级 price 按字段合并（模型级优先，如组定 input、模型只覆盖 output）
-        const { price: modelPrice, ...mrest } = m;
+        const { price: modelPrice, apiKey: modelKeyRaw, ...mrest } = m;
         const merged: ModelEntryConfig = {
           ...(p.baseURL ? { baseURL: p.baseURL } : {}),
           ...(p.apiKey ? { apiKey: p.apiKey } : {}),
@@ -1088,6 +1101,12 @@ export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
           ...(p.headers ? { headers: p.headers } : {}),
           ...mrest,
         };
+        // 模型级 apiKey 也支持 {env:VAR} 整值引用；缺失时回退 provider 级（不发送字面量）。
+        if (modelKeyRaw) {
+          const resolved = resolveEnvRef(modelKeyRaw);
+          if (resolved !== undefined) merged.apiKey = resolved;
+          else delete merged.apiKey;
+        }
         if (p.price ?? modelPrice) merged.price = { ...p.price, ...modelPrice };
         const key = mid.includes('/') ? `${pname}/${mid}` : mid;
         merged.apiModel ??= mid; // 目录友好名 ≠ API 名：缺省 apiModel = 原始 modelID

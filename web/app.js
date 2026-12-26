@@ -3602,6 +3602,7 @@ async function selectSession(id, silent) {
   state._restoredMidRun = state.runningSessions.has(id);
   await renderSessionHistory(id);
   if (state.session !== id) return;
+  refreshStatus().catch(() => {});
   updateDetails();
   updateComposer();
   updateStatusText();
@@ -3713,7 +3714,8 @@ window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () 
 });
 
 function refreshStatus() {
-  return api('/api/status').then((s) => {
+  const q = state.session ? `?sessionId=${encodeURIComponent(state.session)}` : '';
+  return api('/api/status' + q).then((s) => {
     state.status = s;
     syncRunningSessions(s);
     state.planMode = !!s.planMode;
@@ -4039,10 +4041,13 @@ function startEventPolling() {
         failCount = 0;
         const j = await r.json();
         if (j.reset) {
-          lastEventSeq = typeof j.seq === 'number' ? j.seq : 0;
+          // 快照恢复会写入最新游标（snap.seq）；不能用 reset 响应的旧 j.seq 覆盖，
+          // 否则下一次 poll 会重放已应用事件造成重复渲染。
           await restoreServerSnapshot(true);
+          cursor = lastEventSeq ?? 0;
+        } else if (typeof j.seq === 'number') {
+          cursor = lastEventSeq = j.seq;
         }
-        if (typeof j.seq === 'number') cursor = lastEventSeq = j.seq;
         for (const e of (j.reset ? [] : (j.events || []))) {
           try { bus.emit(e.type, e.data); } catch { /* ignore malformed */ }
         }
@@ -4137,6 +4142,12 @@ const syncRunningSessions = (st) => {
   state.runningSessions = new Set(list);
 };
 bus.on('status', (s) => {
+  // 多会话并发：其它会话的状态广播只同步运行集合，不覆盖当前会话的模型/权限/计划。
+  if (s.sessionId && state.session && s.sessionId !== state.session) {
+    syncRunningSessions(s);
+    renderSessionList();
+    return;
+  }
   state.status = s;
   syncRunningSessions(s);
   state.planMode = !!s.planMode;

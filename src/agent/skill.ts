@@ -289,13 +289,14 @@ export function createSkillTool(runOpts: RunOptions): Tool {
       },
       required: ['name'],
     },
-    async execute(args) {
+    async execute(args, ctx) {
       const name = typeof args.name === 'string' ? args.name.trim() : '';
       if (!name) return '错误：缺少技能名 name';
-      const skills = await discoverSkills();
+      const cwd = ctx?.cwd ?? process.cwd();
+      const skills = await discoverSkills(cwd);
       const info = skills.find((s) => s.name === name);
       if (!info) return `错误：未找到技能「${name}」。可用技能见系统消息的技能清单（/skill 命令可查看全部）。`;
-      const content = await loadSkillContent(name);
+      const content = await loadSkillContent(name, cwd);
       if (!content) return `错误：未找到技能「${name}」。`;
 
       // context: fork —— 子代理上下文执行
@@ -306,8 +307,11 @@ export function createSkillTool(runOpts: RunOptions): Tool {
           return `[技能 ${name} 配置为子代理执行，但当前环境无子代理能力，降级为直接返回内容]\n\n${content}`;
         }
         const task = `请执行技能「${name}」，严格遵循以下指令：\n\n${content}`;
-        const agent = info.agent ?? 'general';
-        return delegateTool.execute({ task, agent, ...(info.background ? { background: true } : {}) });
+        const agent = info.agent?.trim();
+        return delegateTool.execute(
+          { task, ...(agent ? { agent } : {}), ...(info.background ? { background: true } : {}) },
+          ctx
+        );
       }
 
       // 普通模式：返回内容让模型自行执行
