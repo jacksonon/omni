@@ -68,9 +68,31 @@ export function formatToolCall(name: string, args: Record<string, unknown>): str
       s = `* Fetch ${url}`;
       break;
     }
+    case 'web_open': {
+      s = `* Open ${argStr(args, 'url')}`;
+      break;
+    }
+    case 'web_find': {
+      const url = argStr(args, 'url');
+      s = url ? `* Find ${argStr(args, 'pattern')} @ ${url}` : `* Find ${argStr(args, 'pattern')}`;
+      break;
+    }
+    case 'web_read_link': {
+      s = `* Read ${argStr(args, 'url')}`;
+      break;
+    }
     case 'web_search': {
       const query = argStr(args, 'query');
-      s = `* Search ${query}`;
+      const deep = args.deep === true || argStr(args, 'kind') === 'deep_search';
+      s = `${deep ? '* Deep search' : '* Search'} ${query}`;
+      break;
+    }
+    case 'deep_search':
+    case 'image_search':
+    case 'deep_image_search': {
+      const query = argStr(args, 'query');
+      const label = name === 'deep_search' ? 'Deep search' : name === 'image_search' ? 'Image search' : 'Deep image search';
+      s = `* ${label} ${query}`;
       break;
     }
     case 'skill': {

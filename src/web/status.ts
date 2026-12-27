@@ -4,13 +4,14 @@
  */
 import type OpenAI from 'openai';
 import { VERSION } from '../version.js';
+import { DEFAULT_THEME_NAME } from '../theme/catalog.js';
 import { STATUSLINE_DEFAULT } from '../tui/layout.js';
 import { resolveContextLimit } from '../config/model-context.js';
 import type { RunContext } from '../main.js';
-import { generateSessionTitle } from '../agent/title.js';
+import { cleanTitle, generateSessionTitle } from '../agent/title.js';
 import { updateSessionTitle } from '../agent/session.js';
 import type { EventRecorder } from '../agent/events.js';
-import { emitEvent, runs, type WebSession } from './state.js';
+import { WEB_NOTIFICATION_NAMESPACE,  emitEvent, runs, type WebSession } from './state.js';
 
 /** 兼容别名：全局是否至少有一个会话在跑 */
 export function anyRunning(): boolean {
@@ -29,6 +30,18 @@ export function lastRunReason(recorder?: EventRecorder): string {
 
 /** 生成会话标题（fire-and-forget）：首轮对话后异步调用，写入 meta + 广播。
  *  语言跟随配置 language（第十二节 P2 标题本地化）。 */
+/** 应用模型流内建议标题（DeepSeek message_delta.title）或自动生成标题：仅空标题会话生效 */
+export function applySuggestedTitle(s: WebSession, raw: string): boolean {
+  if (s.title) return false;
+  const title = cleanTitle(raw);
+  if (!title) return false;
+  s.title = title;
+  s.updated = Date.now();
+  if (s.file) void updateSessionTitle(s.file, title);
+  emitEvent('title', { sessionId: s.id, title });
+  return true;
+}
+
 export function maybeAutoTitle(s: WebSession, client: OpenAI, model: string, lang: 'zh' | 'en' = 'zh'): void {
   if (s.title) return;
   const hasAnswer = s.messages.some((m) => m.role === 'assistant' && typeof m.content === 'string' && m.content);
@@ -36,9 +49,7 @@ export function maybeAutoTitle(s: WebSession, client: OpenAI, model: string, lan
   void generateSessionTitle(client, model, s.messages, lang)
     .then((title) => {
       if (!title || s.title) return;
-      s.title = title;
-      if (s.file) void updateSessionTitle(s.file, title);
-      emitEvent('title', { sessionId: s.id, title });
+      applySuggestedTitle(s, title);
     })
     .catch(() => {
       // 标题是可选增强，任何异常静默忽略
@@ -106,15 +117,17 @@ export function buildProvidersStatus(runOpts: RunContext['runOpts']): unknown[] 
 }
 
 export async function buildStatus(runOpts: RunContext['runOpts']): Promise<Record<string, unknown>> {
-  const git = await getGitInfo(process.cwd());
+  const cwd = runOpts.cwd ?? process.cwd();
+  const git = await getGitInfo(cwd);
   return {
     version: VERSION,
-    cwd: process.cwd(),
+    cwd,
     model: runOpts.modelRuntime?.model ?? '',
     models: runOpts.models ?? [],
     providers: buildProvidersStatus(runOpts),
     permission: runOpts.permission ?? 'safe',
     planMode: runOpts.planMode ?? false,
+    webSearch: runOpts.webSearch ?? runOpts.cfg?.webSearch ?? true,
     reasoningEffort: runOpts.reasoningEffort ?? undefined,
     reasoningEffortOptions: runOpts.reasoningEffortOptions ?? undefined,
     activeVariant: runOpts.activeVariant ?? undefined,
@@ -122,6 +135,8 @@ export async function buildStatus(runOpts: RunContext['runOpts']): Promise<Recor
     contextLimit: resolveContextLimit(runOpts.cfg?.contextLimit, (runOpts.models ?? []).find((m) => m.name === runOpts.modelRuntime?.model)?.limit?.context),
     contextOverride: typeof runOpts.cfg?.contextLimit === 'number' && (runOpts.cfg?.contextLimit ?? 0) > 0,
     webTheme: runOpts.cfg?.webTheme ?? 'system',
+    themeName: runOpts.cfg?.theme?.name ?? DEFAULT_THEME_NAME,
+    themeMode: runOpts.cfg?.theme?.mode ?? runOpts.cfg?.webTheme ?? 'system',
     language: runOpts.cfg?.language ?? 'zh',
     // 输入区下方状态行段（设置 → 状态栏配置；同 CLI/TUI footer stats）
     statusline: Array.isArray(runOpts.cfg?.statusline) ? runOpts.cfg!.statusline : STATUSLINE_DEFAULT,
@@ -134,6 +149,7 @@ export async function buildStatus(runOpts: RunContext['runOpts']): Promise<Recor
     autoReview: runOpts.cfg?.autoReview === true,
     // 成本展示开关：Web 状态行/回合统计是否显示价格（默认开）
     showCost: runOpts.cfg?.showCost !== false,
+    notifNamespace: WEB_NOTIFICATION_NAMESPACE,
     tools: runOpts.tools?.map((t) => t.name) ?? [],
     // 已知工作区列表（设置面板一键切换用）
     workspaces: runOpts.cfg?.webWorkspaces ?? [],

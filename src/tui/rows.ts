@@ -27,6 +27,7 @@ import { visualWidth } from './width.js';
 import { isLightTheme, themeColor, themeFor, type TuiTheme } from './theme.js';
 import { SPINNER_FRAMES, type CmdPanel, type TuiLineKind, type TuiMenu, type TuiState, type ToolStatus } from './state.js';
 import { clampPaletteSelection, type PaletteEntry, type TuiPalette } from './palette.js';
+import { currentFindIndex, findTranscriptMatches, selectionLineRange } from './transcript.js';
 
 /** 行样式（对应 createTextAttributes 的字段） */
 export interface RowStyle {
@@ -165,6 +166,46 @@ export function markRowSelected(row: Row, aCol: number, bCol: number, theme: Tui
     if (cEnd > end) {
       out.push({ ...c, text: c.text.slice(selEnd - charIdx) });
     }
+    charIdx = cEnd;
+  }
+  return { ...row, chunks: out.filter((c) => c.text.length > 0) };
+}
+
+/**
+ * 对一行应用字符区间 [startChar, endChar) 高亮（find 匹配 / 整行区域选中用）。
+ * 返回克隆后的 Row（chunks 重建；不修改原行）。
+ */
+export function markRowChars(row: Row, start: number, end: number, theme: TuiTheme, fg: string, bg: string): Row {
+  if (start >= end) return row;
+  const text = row.text;
+  const s = Math.max(0, Math.min(start, text.length));
+  const e = Math.max(s, Math.min(end, text.length));
+  if (s >= e) return row;
+  const base: MdChunk[] = row.chunks ?? [{ text, ...row.style }];
+  const out: MdChunk[] = [];
+  let charIdx = 0;
+  for (const c of base) {
+    const cEnd = charIdx + c.text.length;
+    if (s >= cEnd || e <= charIdx) {
+      out.push(c);
+      charIdx = cEnd;
+      continue;
+    }
+    if (charIdx < s && s < cEnd) out.push({ ...c, text: c.text.slice(0, s - charIdx) });
+    const selStart = Math.max(s, charIdx);
+    const selEnd = Math.min(e, cEnd);
+    out.push({
+      ...c,
+      text: c.text.slice(selStart - charIdx, selEnd - charIdx),
+      fg,
+      bg,
+      bold: false,
+      dim: false,
+      italic: false,
+      underline: false,
+      strike: false,
+    });
+    if (cEnd > e) out.push({ ...c, text: c.text.slice(e - charIdx) });
     charIdx = cEnd;
   }
   return { ...row, chunks: out.filter((c) => c.text.length > 0) };
@@ -353,7 +394,8 @@ export function modelMenuRows(menu: TuiMenu, contentWidth: number, lang: TuiLang
     chunks: [{ text: flatPanelLine(text, contentWidth), fg, bg, bold }],
   });
   const count = menu.options.filter(option => !option.group).length;
-  const title = truncateToWidth(menu.title, Math.max(1, contentWidth - 8));
+  const queryLabel = menu.query ? `  /${menu.query}` : '';
+  const title = truncateToWidth(menu.title + queryLabel, Math.max(1, contentWidth - 8));
   const summary = tf(lang, 'menu.model.count', { n: count });
   const countText = contentWidth - visualWidth(title) - visualWidth(summary) >= 9 ? `  ${summary}` : '';
   const gap = ' '.repeat(Math.max(1, contentWidth - visualWidth(title + countText) - 5));
@@ -366,6 +408,10 @@ export function modelMenuRows(menu: TuiMenu, contentWidth: number, lang: TuiLang
       { text: `${countText}${gap}esc `, fg: theme.footerDim, bg: theme.suggestBg },
     ],
   }, line('')];
+  if (menu.options.length === 0) {
+    rows.push(line(t(lang, 'menu.model.noMatch'), theme.footerDim), line(''), line(t(lang, 'menu.model.hint'), theme.footerDim));
+    return rows;
+  }
   if (top > 0) rows.push(line(tf(lang, 'suggest.hint', { arrow: '↑', n: top }), theme.footerDim));
   for (let k = top; k < top + win; k++) {
     const option = menu.options[k]!;
@@ -374,7 +420,8 @@ export function modelMenuRows(menu: TuiMenu, contentWidth: number, lang: TuiLang
       continue;
     }
     const selected = k === menu.selectedIndex;
-    const marker = option.value === menu.currentValue ? `✓ ${t(lang, 'menu.model.current')}` : '';
+    const markerParts = [option.right ?? '', option.value === menu.currentValue ? `✓ ${t(lang, 'menu.model.current')}` : ''].filter(Boolean);
+    const marker = markerParts.join('  ');
     const available = Math.max(1, contentWidth - 5 - (marker ? visualWidth(marker) + 2 : 0));
     const label = truncateToWidth(option.label, available);
     const prefix = selected ? '› ' : '  ';
@@ -653,7 +700,7 @@ export function cmdPanelRows(panel: CmdPanel, contentWidth: number, footerTop: n
  * 键盘：仅 `y` 批准，`n`/`Enter`/`Esc` 均安全拒绝（fail-safe）。
  */
 export function approvalPanelRows(
-  approval: { tool: string; summary: string; reason: string },
+  approval: { tool: string; summary: string; reason: string; feedbackMode?: boolean; feedback?: string },
   contentWidth: number,
   lang: TuiLang = 'zh'
 ): Row[] {
@@ -683,11 +730,28 @@ export function approvalPanelRows(
   for (const line of cappedReason) {
     rows.push({ text: cardContentLine(line, inner), style: { dim: true } });
   }
-  rows.push({
-    text: cardContentLine(t(lang, 'approval.hint'), inner),
-    style: { bold: true },
-    approvalHint: true,
-  });
+  if (approval.feedbackMode) {
+    // 拒绝并说明（Codex "No, and tell Codex what to do differently" / OpenCode reject message）：
+    // 卡片内独立输入缓冲，Enter 提交反馈（空输入 = 普通拒绝），Esc 返回审批卡。
+    const prefix = t(lang, 'approval.feedbackPrefix');
+    const fbText = approval.feedback && approval.feedback.length > 0 ? approval.feedback : t(lang, 'approval.feedbackPlaceholder');
+    const avail = Math.max(4, wrapW - visualWidth(prefix) - 1);
+    rows.push({
+      text: cardContentLine(`${prefix}${fitCount(fbText, avail)}▏`, inner),
+      style: { fg: 'cyan', bold: true },
+    });
+    rows.push({
+      text: cardContentLine(t(lang, 'approval.feedbackHint'), inner),
+      style: { bold: true },
+      approvalHint: true,
+    });
+  } else {
+    rows.push({
+      text: cardContentLine(t(lang, 'approval.hint'), inner),
+      style: { bold: true },
+      approvalHint: true,
+    });
+  }
   rows.push({ text: cardBottomLine(inner), style: { fg: 'yellow' } });
   return rows;
 }
@@ -729,7 +793,12 @@ export function collectFileLinks(chunks: MdChunk[] | undefined): { col: number; 
 }
 
 /** 状态 → 全部内容行（未裁剪窗口），每行已按内容宽度折行（不截断） */
-export function buildBody(state: TuiState, width: number): Row[] {
+export interface RowSpan {
+  start: number;
+  end: number;
+}
+
+export function buildBody(state: TuiState, width: number, spans?: RowSpan[]): Row[] {
   const theme = themeFor(state);
   const body: Row[] = [];
   // 会话标题不显示在信息流里——首轮对话后由模型自动生成，改设为终端窗口/标签页标题
@@ -752,14 +821,21 @@ export function buildBody(state: TuiState, width: number): Row[] {
     for (let i = 0; i < rows; i++) body.push({ text: '', style: {} });
   };
   for (let li = 0; li < state.lines.length; li++) {
+    if (spans && li > 0) spans[li - 1]!.end = body.length;
     const line = state.lines[li];
     const group: 'thinking' | 'tool' | 'tokens' | 'other' =
       line.kind === 'thinking' ? 'thinking' : line.kind === 'tool' ? 'tool' : line.kind === 'tokens' ? 'tokens' : 'other';
     if (group !== prevGroup && body.length > 0 && !isRealBlank(body[body.length - 1])) {
       pushGap(1);
     }
+    if (spans) spans[li] = { start: body.length, end: body.length };
     prevGroup = group;
     if (line.kind === 'answer') {
+      // 原始输出模式（Codex toggle_raw_output 对等）：不渲染 Markdown 样式，直接换行输出源文本
+      if (state.rawMode) {
+        for (const r of wrapRow({ text: line.text, style: rowStyle('answer') }, width)) body.push(r);
+        continue;
+      }
       // 最终回答走行式 Markdown 渲染（加粗/行内代码/代码块/标题/引用/表格/列表/任务清单等）。
       // 传内容宽度：表格按此收缩列宽（超宽截断），每行不折行、对齐不被打断。
       // 亮色模式下把 markdown 的浅色常量（代码块/行内代码/引用/标题 cyan）映射为深色变体，
@@ -1134,7 +1210,61 @@ export function buildBody(state: TuiState, width: number): Row[] {
       }
     }
   }
+  if (spans && state.lines.length > 0) spans[state.lines.length - 1]!.end = body.length;
   return body;
+}
+
+/** 查找命中 / 键盘选区行高亮（逻辑行 → 渲染行映射由 buildBody spans 提供） */
+function applyTranscriptHighlights(
+  state: TuiState,
+  body: Row[],
+  spans: RowSpan[],
+  theme: TuiTheme
+): void {
+  if (state.kbSelect) {
+    const { start, end } = selectionLineRange(state.kbSelect);
+    for (let li = start; li <= end && li < spans.length; li++) {
+      const span = spans[li];
+      if (!span) continue;
+      for (let r = span.start; r < span.end && r < body.length; r++) {
+        const row = body[r]!;
+        if (!row.text) continue;
+        body[r] = markRowChars(row, 0, row.text.length, theme, theme.selFg, theme.selBg);
+      }
+    }
+  }
+  const find = state.find;
+  if (find && find.query.trim()) {
+    const matches = findTranscriptMatches(state.lines, find.query);
+    if (matches.length > 0) {
+      const cur = currentFindIndex(state, matches.length);
+      const currentLine = cur >= 0 ? matches[cur]!.lineIndex : -1;
+      const q = find.query.trim();
+      const seenLines = new Set<number>();
+      for (const m of matches) {
+        if (seenLines.has(m.lineIndex)) continue;
+        seenLines.add(m.lineIndex);
+        const span = spans[m.lineIndex];
+        if (!span) continue;
+        const re = new RegExp(q.replace(/[.*+?^${}()|[\]\\]/g, '\\$&'), 'giu');
+        const isCurrent = m.lineIndex === currentLine;
+        for (let r = span.start; r < span.end && r < body.length; r++) {
+          const row = body[r]!;
+          if (!row.text) continue;
+          re.lastIndex = 0;
+          const ranges: [number, number][] = [];
+          let mm: RegExpExecArray | null;
+          while ((mm = re.exec(row.text)) !== null) {
+            ranges.push([mm.index, mm.index + mm[0].length]);
+            if (mm[0].length === 0) re.lastIndex++;
+          }
+          for (const [a, b] of ranges) {
+            body[r] = markRowChars(body[r]!, a, b, theme, isCurrent ? theme.selFg : theme.cardDim, isCurrent ? theme.selBg : theme.cardBg);
+          }
+        }
+      }
+    }
+  }
 }
 
 /**
@@ -1211,7 +1341,9 @@ export function computeRows(
 ): Row[] {
   const { height, width } = size;
   const contentW = Math.max(1, (width ?? 80) - CONTENT_PAD);
-  const body = buildBody(state, contentW);
+  const spans: RowSpan[] = [];
+  const body = buildBody(state, contentW, spans);
+  applyTranscriptHighlights(state, body, spans, themeFor(state));
   // footer 高度预算：输入内容行数(1-5) + 间距 1 + 模型行 1 + 统计行 1（paddingY 0、gap 1，
   // 灰块低）+ 16px 圆角边框 2 行（rounded border 同色线）；极小高度时不强塞内容行（避免把灰色块挤出视口）
   const inputLines = opts?.withInput ? Math.min(5, Math.max(1, state.inputLines ?? 1)) : 0;
@@ -1237,6 +1369,24 @@ export function computeRows(
   // 根 Box paddingY(2) 固定；交互模式再占 状态栏间距(1) + 状态栏(1) + 灰色块(inputLines+4，含圆角边框与输入/模型间距 1) + 灰块外底行间距(1) + 灰块外底行(1) + 任务清单(todoRows) + 待发送区(pendingRows) + ask 面板(askRows) + delegate 面板(delegateRows)
   const cap = Math.max(0, (height ?? 24) - 2 - (opts?.withInput ? 2 + inputLines + 6 + pendingRows + todoRows + askRows + delegateRows : 2));
   const total = body.length;
+
+  // Find / 键盘选区跳转：把目标逻辑行滚动到可见窗口中部（一次性目标，消费后清空）
+  if (total > cap && cap >= 3) {
+    const findTarget = state.find?.scrollLine ?? null;
+    const selectTarget = state.kbSelect?.scrollLine ?? null;
+    if (findTarget != null) state.find!.scrollLine = null;
+    if (selectTarget != null) state.kbSelect!.scrollLine = null;
+    const targetLine = findTarget ?? selectTarget;
+    if (targetLine != null && targetLine >= 0 && targetLine < spans.length) {
+      const contentCap = cap - 1;
+      const maxTop = Math.max(0, total - contentCap);
+      const rowIdx = spans[targetLine]!.start;
+      state.scrollTop = Math.min(maxTop, Math.max(0, rowIdx - Math.floor(contentCap / 2)));
+    }
+  } else {
+    if (state.find?.scrollLine != null) state.find.scrollLine = null;
+    if (state.kbSelect?.scrollLine != null) state.kbSelect.scrollLine = null;
+  }
 
   // 消费滚动意图（按键/滚轮 → 一次性指令 → 这里换算成 scrollTop）
   if (state.scrollIntent) {

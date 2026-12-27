@@ -31,6 +31,15 @@ import {
   createResponsesStream,
   type ResponsesStream,
 } from './responses.js';
+import {
+  buildAnthropicRequest,
+  startAnthropicStream,
+  consumeAnthropicStream,
+  mapServerToolUseToOmni,
+  mapServerToolResultToOmni,
+  type AnthropicServerToolBlock,
+  type AnthropicServerToolUseBlock,
+} from './anthropic.js';
 import { formatToolCall, previewOutput, isExitCodeZeroLine, approvalDiffText } from '../output/format.js';
 import { estimateCost } from '../config/model-pricing.js';
 import type { Output, ToolResultDetail } from '../output/types.js';
@@ -42,6 +51,7 @@ import type { RunOptions } from './types.js';
 import { appendWriteDiff, sessionIdFromPath } from './session.js';
 import { buildStreamParams, extractCachedTokens } from './loop-params.js';
 import { buildSystemPrompt, buildToolSchemas, PLAN_MODE_NOTE, READ_ONLY_TOOLS } from './loop-prompts.js';
+import { parseWebSources } from '../output/web-sources.js';
 import { abortError, isAbortLike, isRetryableRequestError, messagesHaveImage, sleep, waitAbort } from './loop-runtime.js';
 
 // 从本文件抽出的纯函数/常量：保持对外导出路径不变（外部与测试按 './loop.js' 引用；
@@ -96,15 +106,22 @@ async function runAgentInner(
   output: Output
 ): Promise<void> {
   const maxSteps = opts.maxSteps ?? 50;
+  const runCwd = opts.cwd ?? process.cwd();
   // 轮数统计（footer）：每次回合（交互每轮用户提交 / 单次任务）计 1 轮
   output.onTurnStart?.();
   // 轨迹事件：轮开始（turn 号内部递增；loop 打断 continue 时同一轮号延续）
   opts.events?.turnStart();
   // 计划模式（/plan）：只暴露只读工具 + 系统提示词追加只读说明（由 buildToolSchemas 过滤）
   const planMode = opts.planMode === true;
+  // 智能搜索开关（DeepSeek Web「智能搜索」对等）：false 时工具定义与执行侧同时剔除 web_search
+  const webSearchEnabled = opts.webSearch ?? opts.cfg?.webSearch ?? true;
   // 执行侧与 schema 使用同一份过滤结果：模型即使伪造/注入非只读 tool_call 也不能绕过计划模式。
-  const effectiveTools = planMode ? opts.tools.filter((t) => READ_ONLY_TOOLS.has(t.name)) : opts.tools;
-  const toolSchemas = buildToolSchemas(opts.tools, planMode);
+  const effectiveTools = opts.tools.filter((t) => {
+    if (planMode && !READ_ONLY_TOOLS.has(t.name)) return false;
+    if (!webSearchEnabled && t.name === 'web_search') return false;
+    return true;
+  });
+  const toolSchemas = buildToolSchemas(effectiveTools, planMode);
   // 工具配对序号（跨 step 递增，会话内唯一）：并行工具结果可能乱序到达，
   // 前端按 toolSeq 把 tool.start/tool.result 配到同一张卡片（不能靠到达顺序）。
   let toolSeq = 0;
@@ -211,14 +228,18 @@ async function runAgentInner(
     // buildSystemPrompt 每轮调用 → persona 里的 model/cwd/权限档位始终是最新值
     //（/model、/permission 运行时切换即时生效）
     const systemPrompt =
-      buildSystemPrompt(model, process.cwd(), opts.permission) + sessionNote + (opts.systemNote ?? '');
+      buildSystemPrompt(model, runCwd, opts.permission) + sessionNote + (opts.systemNote ?? '');
     // 剥离非标准字段（reasoning——已持久化供 web 刷新恢复 thinking，但不能发给 API）；
     // 再修复 tool_calls ↔ tool 结果配对（中断/旧会话脏历史）——悬空配对会让网关 400，
     // 且一次污染后该会话每轮都失败，必须在发送前兜底自愈（非破坏性，不改 messages）
+    // 继续生成（DeepSeek chat-demo prefix 对等）：仅首步把已有回答前缀作为末尾 assistant 发给模型；
+    // 新流只包含续写内容，组装最终 assistant 时再拼接回前缀，历史仍是一条完整回复。
+    let continuationPrefixPending = opts.continuePrefix;
     const apiMessages = repairToolPairing(stripNonStandardFields(messages));
     const requestMessages: ChatCompletionMessageParam[] = [
       { role: 'system', content: planMode ? systemPrompt + PLAN_MODE_NOTE : systemPrompt },
       ...apiMessages,
+      ...(continuationPrefixPending ? [{ role: 'assistant' as const, content: continuationPrefixPending }] : []),
     ];
 
     // 1.0 跨端点路由：每步重算基础路由（/model、/plan 运行时切换即时生效）；
@@ -242,13 +263,16 @@ async function runAgentInner(
       return;
     }
 
-    // 本轮传输协议：显式 protocol=responses，或 muse-spark 等 Responses-only 模型默认 responses；
+    // 本轮传输协议：显式 protocol=anthropic（DeepSeek 扩展模式 Messages API / 服务端工具）；
+    // 显式 protocol=responses，或 muse-spark 等 Responses-only 模型默认 responses；
     // 一旦因协议 400 自动切过（responsesPreferred），本回合剩余步骤沿用 Responses。
-    let useResponses = responsesPreferred || shouldUseResponses(activeEndpoint, routedModelRuntime);
+    // 本轮传输协议（可变：fallback 可能切换到不同协议端点，stream 消费分支据此选择）
+    let useAnthropic = activeEndpoint?.protocol === 'anthropic';
+    let useResponses = !useAnthropic && (responsesPreferred || shouldUseResponses(activeEndpoint, routedModelRuntime));
 
     // 调试开关：OMNI_DEBUG=1 时打印发往 LLM 的请求体（用 stderr，避免污染流式输出）
     if (process.env.OMNI_DEBUG) {
-      console.error(`\n[OMNI_DEBUG] 第 ${step + 1} 轮请求 → POST {baseURL}/${useResponses ? 'responses' : 'chat/completions'}`);
+      console.error(`\n[OMNI_DEBUG] 第 ${step + 1} 轮请求 → POST ${useAnthropic ? '{baseURL}/anthropic/v1/messages' : `{baseURL}/${useResponses ? 'responses' : 'chat/completions'}`}`);
       console.error(`[OMNI_DEBUG] model=${routedModelRuntime} · messages=${requestMessages.length} 条（含 system）· tools=${toolSchemas.length} 个`);
       console.error(JSON.stringify({ model: routedModelRuntime, messages: requestMessages, tools: toolSchemas }, null, 2).slice(0, 6000));
     }
@@ -267,10 +291,30 @@ async function runAgentInner(
     let lastContentAt: number | null = null; // 最后一个非空内容 chunk 的到达时间（生成耗时 = lastContentAt - firstTokenAt）
     let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk> | null = null;
     let responsesStream: ResponsesStream | null = null;
+    let anthropicResponse: Response | null = null;
+    // DeepSeek server_tool_use 块（按出现顺序持久化到 assistant.serverTools，供历史渲染与
+    // 下一轮 read_link 签名回传；仅本步有效）
+    let anthropicServerBlocks: AnthropicServerToolBlock[] = [];
+    let anthropicCitations: Array<{ url: string; title?: string }> = [];
     /** fallback 回退链（P0）：主模型失败时按序尝试的 [client, model] 对（惰性构建一次） */
     let fallbacks: { client: OpenAI; model: string; endpoint?: ModelEndpoint }[] | null = null;
     try {
-      if (useResponses) {
+      if (useAnthropic) {
+        // DeepSeek Anthropic 兼容扩展模式：/anthropic/v1/messages + server_tool_use 服务端工具。
+        // 历史清洗保留 serverTools（read_link 调用/签名结果回传），其余协议照旧剥离。
+        const anthropicMessages: ChatCompletionMessageParam[] = [
+          { role: 'system', content: planMode ? systemPrompt + PLAN_MODE_NOTE : systemPrompt },
+          ...repairToolPairing(stripNonStandardFields(messages, ['serverTools'])),
+          ...(continuationPrefixPending ? [{ role: 'assistant' as const, content: continuationPrefixPending }] : []),
+        ];
+        const built = buildAnthropicRequest(activeEndpoint, routedModelRuntime, anthropicMessages, toolSchemas, {
+          serverTools: webSearchEnabled,
+          thinking: opts.reasoningEffort !== 'none' && opts.reasoningEffort !== 'off',
+          activeVariant: opts.activeVariant,
+          signal: opts.abortSignal,
+        });
+        anthropicResponse = await waitAbort(startAnthropicStream(built, opts.abortSignal), opts.abortSignal);
+      } else if (useResponses) {
         // Responses 协议：input + 扁平 tools + reasoning.effort + max_output_tokens，
         // 不带任何 Chat 专有字段（网关会 400 拒绝）。
         const flatTools = chatToolsToResponsesTools(toolSchemas);
@@ -380,15 +424,37 @@ async function runAgentInner(
             break;
           }
           try {
-            const fbBuilt = buildStreamParams(fb.endpoint, fb.model, requestMessages, toolSchemas, {
-              signal: opts.abortSignal,
-              reasoningEffort: opts.reasoningEffort,
-              activeVariant: opts.activeVariant,
-            });
-            stream = await waitAbort(
-              fb.client.chat.completions.create(fbBuilt.params as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming, fbBuilt.options),
-              opts.abortSignal
-            );
+            if (fb.endpoint?.protocol === 'anthropic') {
+              const fbMessages: ChatCompletionMessageParam[] = [
+                { role: 'system', content: planMode ? systemPrompt + PLAN_MODE_NOTE : systemPrompt },
+                ...repairToolPairing(stripNonStandardFields(messages, ['serverTools'])),
+                ...(continuationPrefixPending ? [{ role: 'assistant' as const, content: continuationPrefixPending }] : []),
+              ];
+              const fbBuilt = buildAnthropicRequest(fb.endpoint, fb.model, fbMessages, toolSchemas, {
+                serverTools: webSearchEnabled,
+                thinking: opts.reasoningEffort !== 'none' && opts.reasoningEffort !== 'off',
+                activeVariant: opts.activeVariant,
+                signal: opts.abortSignal,
+              });
+              anthropicResponse = await waitAbort(startAnthropicStream(fbBuilt, opts.abortSignal), opts.abortSignal);
+              stream = null;
+              responsesStream = null;
+              useAnthropic = true;
+              useResponses = false;
+            } else {
+              const fbBuilt = buildStreamParams(fb.endpoint, fb.model, requestMessages, toolSchemas, {
+                signal: opts.abortSignal,
+                reasoningEffort: opts.reasoningEffort,
+                activeVariant: opts.activeVariant,
+              });
+              stream = await waitAbort(
+                fb.client.chat.completions.create(fbBuilt.params as unknown as OpenAI.Chat.Completions.ChatCompletionCreateParamsStreaming, fbBuilt.options),
+                opts.abortSignal
+              );
+              anthropicResponse = null;
+              useAnthropic = false;
+              useResponses = false;
+            }
             activeClient = fb.client;
             routedModelRuntime = fb.model;
             activeEndpoint = fb.endpoint;
@@ -409,7 +475,7 @@ async function runAgentInner(
         }
       }
       // 全部备用端点都不可用 / 未配置 fallback：优雅结束本轮（原语义）
-      if (stream === null && responsesStream === null) {
+      if (stream === null && responsesStream === null && anthropicResponse === null) {
         output.onLlmLap?.(Date.now() - llmT0, null); // 失败也计入 LLM 墙钟（首 token 无）
         output.onRequestFailed(err);
         opts.events?.turnEnd('error', (err as Error)?.message); // 轨迹：请求失败结束本轮
@@ -441,7 +507,107 @@ async function runAgentInner(
     };
 
     try {
-      if (useResponses && responsesStream) {
+      if (useAnthropic && anthropicResponse) {
+        // Anthropic Messages SSE：文本/思考/客户端 tool_use 折叠为同构累积；服务端工具块
+        // （server_tool_use + web_search/web_fetch 结果）桥接为 tool.start/tool.result 事件。
+        let anthropicToolSeq = 1_000_000;
+        const serverPending = new Map<string, { seq: number; name: string }>();
+        const ensureStarted = (): void => {
+          if (!streamStarted) {
+            streamStarted = true;
+            output.onStreamStart();
+          }
+        };
+        const noteTiming = (deltaText: string): void => {
+          ensureStarted();
+          const now = Date.now();
+          firstTokenAt ??= now;
+          lastContentAt = now;
+          if (!deltaText) return;
+          const sample = streamRate.add(deltaText, now);
+          streamTokens = sample.tokens;
+          output.onStreamProgress?.({
+            liveGenMs: now - llmT0,
+            streamTokens,
+            tps: sample.tps,
+            firstTokenMs: firstTokenAt - llmT0,
+            estimated: true,
+          });
+        };
+        const anthropicResult = await consumeAnthropicStream(
+          anthropicResponse,
+          {
+            onThinking: (piece) => {
+              noteTiming(piece);
+              reasoning += piece;
+              thinking.write(piece);
+            },
+            onText: (piece) => {
+              noteTiming(piece);
+              finishThinking();
+              content += piece;
+              output.onAnswer(piece);
+            },
+            onToolCallDelta: (partial) => {
+              noteTiming(partial);
+              finishThinking();
+            },
+            onCitation: (citation) => {
+              if (typeof citation.url === 'string' && /^https?:\/\//i.test(citation.url)) {
+                output.onCitation?.({ url: citation.url, title: citation.title ?? undefined });
+              }
+            },
+            onServerToolUse: (block: AnthropicServerToolUseBlock) => {
+              finishThinking();
+              ensureStarted();
+              const now = Date.now();
+              firstTokenAt ??= now;
+              lastContentAt = now;
+              const mapped = mapServerToolUseToOmni(block);
+              const seq = ++anthropicToolSeq;
+              serverPending.set(block.id, { seq, name: mapped.name });
+              output.onToolStep(step, maxSteps, mapped.name, mapped.argsPreview, mapped.args, seq);
+            },
+            onServerToolResult: (block) => {
+              ensureStarted();
+              const now = Date.now();
+              firstTokenAt ??= now;
+              lastContentAt = now;
+              const pending = serverPending.get(block.tool_use_id);
+              const mapped = mapServerToolResultToOmni(block);
+              const seq = pending?.seq ?? ++anthropicToolSeq;
+              output.onToolResult(
+                mapped.ok,
+                mapped.chars,
+                mapped.preview,
+                mapped.sources && mapped.sources.length > 0 ? { sources: mapped.sources } : undefined,
+                seq,
+                mapped.preview.length
+              );
+            },
+          },
+          opts.abortSignal
+        );
+        for (const [k, v] of anthropicResult.toolCalls) toolCalls.set(k, v);
+        if (anthropicResult.toolCalls.size > 0) finishThinking();
+        if (anthropicResult.title && opts.onSuggestedTitle) {
+          try { opts.onSuggestedTitle(anthropicResult.title); } catch { /* 标题写入失败不影响对话 */ }
+        }
+        anthropicServerBlocks = anthropicResult.serverBlocks;
+        anthropicCitations = anthropicResult.citations
+          .filter((c) => typeof c.url === 'string' && /^https?:\/\//i.test(c.url))
+          .map((c) => ({ url: c.url, ...(typeof c.title === 'string' && c.title ? { title: c.title } : {}) }));
+        if (anthropicResult.usage) {
+          lastUsage = {
+            prompt_tokens: anthropicResult.usage.prompt,
+            completion_tokens: anthropicResult.usage.completion,
+            total_tokens: anthropicResult.usage.total,
+            prompt_tokens_details: { cached_tokens: anthropicResult.usage.cached },
+          } as unknown as OpenAI.Completions.CompletionUsage;
+          if (anthropicResult.usage.completion > 0) streamTokens = anthropicResult.usage.completion;
+        }
+        if (firstTokenAt === null) firstTokenAt = Date.now();
+      } else if (useResponses && responsesStream) {
         // Responses 协议流式消费：事件折叠为同构累积（content/reasoning/toolCalls/usage），
         // 下游（assistant 组装/工具执行）与 Chat 完全复用；取消语义同样抛给下方统一 catch。
         const accum = new ResponsesAccumulator();
@@ -651,7 +817,7 @@ async function runAgentInner(
 
     // 思考内容落盘 + 管道模式提示（提示仅当思考展示开启时输出，保持管道输出可控）
     if (reasoning) {
-      const saved = await saveThinking(reasoning);
+      const saved = await saveThinking(reasoning, runCwd);
       output.onThinkingSaved(reasoning.length, saved);
     }
 
@@ -680,13 +846,24 @@ async function runAgentInner(
 
     // 组装 assistant 消息并追加进历史（reasoning + reasoningMs + usage + model 一并持久化——
     // web/TUI/console 恢复后回放 thinking 块与 turn-footer 统计；firstTokenMs 落盘供 turn-footer 首 token 段）
-    const assistantMsg = buildAssistantMessage(content, toolCalls, reasoning, reasoningMs, {
+    const fullContent = continuationPrefixPending ? continuationPrefixPending + content : content;
+    continuationPrefixPending = undefined;
+    const assistantMsg = buildAssistantMessage(fullContent, toolCalls, reasoning, reasoningMs, {
       usage: usageMeta,
       model,
       durMs,
       genMs,
       firstTokenMs: firstTokenAt !== null ? firstTokenAt - llmT0 : null,
     });
+    // DeepSeek 服务端工具块随 assistant 持久化：Web 历史回放时间线 + 下一轮 read_link
+    // 调用/签名结果原样回传（历史检索结果不回传，对齐 chat-demo reply.ts）。
+    if (anthropicServerBlocks.length > 0) {
+      (assistantMsg as unknown as Record<string, unknown>).serverTools = anthropicServerBlocks;
+    }
+    // 引用来源随 assistant 持久化（Web 历史回放单一 prepass 注册表：服务端来源 + citation 仅出现 URL 同序编号）
+    if (anthropicCitations.length > 0) {
+      (assistantMsg as unknown as Record<string, unknown>).citations = anthropicCitations;
+    }
     messages.push(assistantMsg);
 
     // 轨迹：assistant 消息（正文 + 用量 + LLM 墙钟/首 token 延迟）
@@ -784,7 +961,7 @@ async function runAgentInner(
                 // toolSeq：本次调用的配对序号——delegate 工具透传进子代理事件，
                 // 子代理进度据此路由到正确卡片（并行多委托不互相覆盖）。
                 const toolCtx: import('../tools/types.js').ToolContext = {
-                  cwd: process.cwd(),
+                  cwd: runCwd,
                   toolSeq: seq,
                   runOpts: opts,
                   ...(opts.sessionPath ? { sessionPath: opts.sessionPath } : {}),
@@ -821,9 +998,9 @@ async function runAgentInner(
                 try {
                   const { detectCheckCommand: detect2 } = await import('../tools/diagnose.js');
                   const { captureCommand } = await import('./review.js');
-                  const checkCmd = detect2(process.cwd());
+                  const checkCmd = detect2(runCwd);
                   if (checkCmd) {
-                    const diag = await captureCommand(`npm run ${checkCmd.name} --silent`, 12_000);
+                    const diag = await captureCommand(`npm run ${checkCmd.name} --silent`, 12_000, runCwd);
                     if (diag.output && diag.output !== '（无输出）') {
                       result = `${result}\n\n[诊断（${checkCmd.name}）]\n${diag.output.slice(0, 2500)}`;
                     }
@@ -868,6 +1045,9 @@ async function runAgentInner(
                   newLines: newStr ? newStr.split('\n') : [],
                 },
               };
+            } else if (tool.name === 'web_search' || tool.name === 'web_fetch') {
+              const sources = parseWebSources(result, tool.name);
+              if (sources.length > 0) detail = { sources };
             }
             if (batchSignal?.aborted) return result;
             output.onToolOutput?.(result, seq);

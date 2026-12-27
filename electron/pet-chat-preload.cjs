@@ -10,6 +10,7 @@ contextBridge.exposeInMainWorld('omni', {
   closeWindow: () => invoke('hide'),
   pickDirectory: () => invoke('pick-directory'),
   setPetEnabled: enabled => invoke('pet-enable', enabled),
+  setBadge: count => invoke('set-badge', count),
   setBotSettings: settings => invoke('bot-settings', settings),
   expandBotWindow: () => invoke('expand'),
   compactBotWindow: () => invoke('compact'),

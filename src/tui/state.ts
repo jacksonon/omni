@@ -8,10 +8,12 @@ import type { PermissionTier } from '../safety/policy.js';
 import type { TokenUsage } from '../output/types.js';
 import type { WriteDiff } from '../output/format.js';
 import type { OmniMarkAxis } from './omni-mark.js';
-import type { TuiLang } from './i18n.js';
-import type { AskResult } from '../tools/ask.js';
+import { t, type TuiLang } from './i18n.js';
+import type { AskQuestion, AskResult } from '../tools/ask.js';
+import type { ApprovalResponse } from '../safety/index.js';
 import type { PaletteEntry, TuiPalette } from './palette.js';
 import type { CopyTarget } from '../agent/copy-targets.js';
+import { resolveKeymap, type ResolvedKeymap } from './keymap.js';
 
 /** spinner 动画帧（braille 点阵） */
 export const SPINNER_FRAMES = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
@@ -179,8 +181,37 @@ export type TuiToastType = 'info' | 'success' | 'error';
 export interface TuiToast {
   text: string;
   type: TuiToastType;
+  /** 通知分类（permission/question/done/error/subagent/info）——决定 toast 图标 */
+  category?: TuiNotificationCategory;
   /** 过期时间戳（Date.now()）：repaintTree 每帧检查，过期即清除；pushToast 另有定时器兜底 */
   expiresAt: number;
+}
+
+/** 通知分类（OpenCode attention / session-tabs unread 对等） */
+export type TuiNotificationCategory = 'permission' | 'question' | 'done' | 'error' | 'subagent' | 'info';
+
+export interface TuiNotification {
+  id: number;
+  category: TuiNotificationCategory;
+  text: string;
+  createdAt: number;
+  read: boolean;
+  refId?: string;
+}
+export const TUI_NOTIFICATION_MAX = 100;
+
+export const NOTIFICATION_CATEGORIES: TuiNotificationCategory[] = ['permission', 'question', 'done', 'error', 'subagent', 'info'];
+
+/** 通知分类图标（toast / /notifications 面板共用） */
+export function notificationCategoryIcon(category: TuiNotificationCategory): string {
+  switch (category) {
+    case 'permission': return '⚠';
+    case 'question': return '?';
+    case 'done': return '✓';
+    case 'error': return '✕';
+    case 'subagent': return '↳';
+    default: return '•';
+  }
 }
 
 /** toast 显示时长（毫秒） */
@@ -191,8 +222,8 @@ export const TOAST_MS = 2600;
  * TuiOutput 构造时注入）触发一次重绘清除。调用方自身的 paint（如拖选 up 分支、
  * 命令执行后）会立即渲染它。
  */
-export function pushToast(state: TuiState, text: string, type: TuiToastType = 'info'): void {
-  state.toast = { text, type, expiresAt: Date.now() + TOAST_MS };
+export function pushToast(state: TuiState, text: string, type: TuiToastType = 'info', opts: { category?: TuiNotificationCategory } = {}): void {
+  state.toast = { text, type, ...(opts.category ? { category: opts.category } : {}), expiresAt: Date.now() + TOAST_MS };
   const timer = setTimeout(() => {
     if (state.toast && state.toast.expiresAt <= Date.now()) {
       state.toast = null;
@@ -200,6 +231,90 @@ export function pushToast(state: TuiState, text: string, type: TuiToastType = 'i
     }
   }, TOAST_MS + 60);
   timer.unref?.();
+}
+
+
+/** 记录一条通知（不自动弹 toast）；超出上限丢最旧。 */
+export function pushNotification(
+  state: TuiState,
+  category: TuiNotificationCategory,
+  text: string,
+  opts: { refId?: string; read?: boolean; plain?: boolean } = {}
+): TuiNotification {
+  const note: TuiNotification = {
+    id: ++state.notificationSeq,
+    category,
+    text: opts.plain ? text : `${notificationCategoryIcon(category)} ${text}`,
+    createdAt: Date.now(),
+    read: opts.read === true,
+    ...(opts.refId ? { refId: opts.refId } : {}),
+  };
+  state.notifications.push(note);
+  if (state.notifications.length > TUI_NOTIFICATION_MAX) {
+    state.notifications.splice(0, state.notifications.length - TUI_NOTIFICATION_MAX);
+  }
+  state.schedulePaint?.();
+  return note;
+}
+
+/** 记录通知 + 弹出分类 toast（事件型通知统一入口） */
+export function pushNotificationEvent(
+  state: TuiState,
+  category: TuiNotificationCategory,
+  text: string,
+  opts: { type?: TuiToastType; toast?: boolean; refId?: string; read?: boolean } = {}
+): TuiNotification {
+  const note = pushNotification(state, category, text, { refId: opts.refId, read: opts.read });
+  if (opts.toast !== false) {
+    const type = opts.type ?? (category === 'error' ? 'error' : category === 'done' ? 'success' : 'info');
+    pushToast(state, text, type, { category });
+  }
+  return note;
+}
+
+export function markNotificationRead(state: TuiState, id: number | undefined): boolean {
+  if (id === undefined) return false;
+  const note = state.notifications.find((n) => n.id === id);
+  if (!note || note.read) return false;
+  note.read = true;
+  state.schedulePaint?.();
+  return true;
+}
+
+export function markNotificationsReadByRef(state: TuiState, refId: string): number {
+  let changed = 0;
+  for (const note of state.notifications) {
+    if (note.refId === refId && !note.read) { note.read = true; changed++; }
+  }
+  if (changed > 0) state.schedulePaint?.();
+  return changed;
+}
+
+export function markAllNotificationsRead(state: TuiState): number {
+  let changed = 0;
+  for (const note of state.notifications) {
+    if (!note.read) { note.read = true; changed++; }
+  }
+  if (changed > 0) state.schedulePaint?.();
+  return changed;
+}
+
+export function unreadNotificationCount(state: TuiState): number {
+  return state.notifications.reduce((n, item) => n + (item.read ? 0 : 1), 0);
+}
+
+export function clearNotifications(state: TuiState): void {
+  state.notifications.length = 0;
+  state.schedulePaint?.();
+}
+
+/** 通知单行（/notifications 面板）：未读 ● / 已读 ○ + [分类] + 文本 + 时间 */
+export function formatNotificationLine(note: TuiNotification, lang: TuiLang = 'zh'): string {
+  const marker = note.read ? '○' : '●';
+  const label = t(lang, `notify.category.${note.category}`);
+  const d = new Date(note.createdAt);
+  const time = `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`;
+  return `${marker} [${label}] ${note.text}  ${time}`;
 }
 
 /** 待发送消息类型：queue = 正常排队（Enter）；steer = 打断优先（Cmd/Ctrl/Option+Enter，插入最前） */
@@ -210,6 +325,10 @@ export interface PendingMessage {
   id: number;
   mode: PendingMode;
   text: string;
+  /** 随该条消息发送的图片路径（剪贴板 Ctrl+V / 初始 -i；排队时不丢） */
+  images?: string[];
+  /** 持久 inbox 条目 id（服务端 `/api/sessions/:id/inbox` 或本地侧车 JSONL；durable queue 同步键） */
+  inboxId?: string;
 }
 
 /** 内容区滚动意图（一次性，由 computeRows 在下次重绘时消费） */
@@ -243,6 +362,12 @@ export interface TuiMenu {
   window?: number;
   /** 共享 Server 菜单：确认/取消只返回选择，运行时切换由服务端执行。 */
   resolve?: (value: string | null) => void;
+  /** 可搜索菜单（模型面板）当前查询串（输入字符/退格即时重算 options） */
+  query?: string;
+  /** 可搜索菜单按查询重建 options（openModelMenu 注入；保持 state 解耦） */
+  rebuildOptions?: (query: string, state: TuiState) => TuiMenu['options'];
+  /** 模型面板 provider 过滤（Tab/Shift+Tab 循环：'' = 全部） */
+  providerFilter?: string;
 }
 
 /**
@@ -256,6 +381,10 @@ export interface TuiApproval {
   summary: string;
   /** 需要审批的原因（危险命令匹配 / 权限策略） */
   reason: string;
+  /** 拒绝并说明模式（按 d 进入；卡片内独立输入缓冲，Enter 提交反馈） */
+  feedbackMode?: boolean;
+  /** 拒绝说明输入缓冲（feedbackMode 时渲染） */
+  feedback?: string;
 }
 
 /**
@@ -264,7 +393,7 @@ export interface TuiApproval {
  * 卡片同队列模式（串行展示）。
  */
 export interface TuiAsk {
-  /** 问题（模型 ask_user 的 question） */
+  /** 问题（模型 ask_user 的 question；多问题时为当前题） */
   question: string;
   /** 候选选项（工具通常 2-6 个，远程会话选择可能更多；按窗口每行一个显示） */
   options: string[];
@@ -279,6 +408,18 @@ export interface TuiAsk {
   cursor: number;
   /** 长候选列表的可见窗口首项，由渲染随高亮项收敛。 */
   top?: number;
+  /** 多问题工作流：完整问题列表（缺省 = 单题兼容旧状态构造） */
+  questions?: AskQuestion[];
+  /** 当前题下标（0-based；缺省 0） */
+  index?: number;
+  /** 已收集答案（按题下标；最后一题提交时合并） */
+  answers?: string[][];
+  /** 当前题 header（极短标签） */
+  header?: string;
+  /** 当前题选项描述（与 options 对齐） */
+  optionDescriptions?: (string | undefined)[];
+  /** 是否批量模式（questions 数组输入：允许空答案推进；旧单题保持未选择不提交） */
+  batch?: boolean;
 }
 
 /**
@@ -303,6 +444,19 @@ export interface SessionStats {
   /** 纯生成耗时累计（lastContentAt - firstTokenAt，排除首 token 等待；速率单独使用配对样本） */
   genMs: number;
   cached: number;
+}
+
+export interface TuiFindState {
+  query: string;
+  index: number;
+  /** 下次渲染要滚动到的逻辑行（消费后清空） */
+  scrollLine?: number | null;
+}
+
+export interface TuiKbSelectState {
+  anchor: number;
+  focus: number;
+  scrollLine?: number | null;
 }
 
 /**
@@ -387,6 +541,25 @@ export interface TuiState {
    * 激活期间状态栏显示绑定键提示（shortcut.hint）。
    */
   shortcutPrefix: boolean;
+  /**
+   * 运行时 keymap（OpenCode keybinds 对等）：配置 keybinds/leader 解析后的绑定表；
+   * 缺省保留 Ctrl+X 前缀快捷键与 Ctrl+P 命令面板。interactive 启动时按 cfg 重建。
+   */
+  keymap: ResolvedKeymap;
+  /** `/keymap` 捕获态：等待用户按键的 actionId（null = 未捕获）；按键被捕获并写回配置 */
+  keymapCapture: string | null;
+  /** TUI 底部信息行（metaRow）自定义有序段（`tui.statusLine`）；null = 走原有固定布局 */
+  statusLine: string[] | null;
+  /** `/settings statusline` 面板工作副本（打开/切换/排序时修改，Enter 保存、Esc 丢弃） */
+  statusLineDraft: string[] | null;
+  /** 待持久化的状态行配置（interactive 消费写回 `tui.statusLine`） */
+  statusLineSave: string[] | null;
+  /** 模型面板收藏（`provider/model` 键；OpenCode model-preference 对等） */
+  favoriteModels: string[];
+  /** 模型面板最近使用（最新在前） */
+  recentModels: string[];
+  /** 待持久化的模型偏好（interactive 消费写回 favoriteModels/recentModels） */
+  modelPrefsSave: boolean;
   /** spinner 帧索引（-1 = 不显示） */
   spinnerIndex: number;
   /**
@@ -447,6 +620,8 @@ export interface TuiState {
    * 由 interactive 从 runOpts.models 初始化；/model 切换时 state.model 变更。
    */
   models: string[];
+  /** 可用模型端点元数据（provider/variants/reasoningEffortOptions；模型 Picker 分组/变体同选来源） */
+  modelEndpoints: import('../client.js').ModelEndpoint[];
   /**
    * 会话标题（首轮对话结束后由模型自动概括生成，设为**终端窗口/标签页标题**
    * （setTerminalTitle，OSC 0），不显示在信息流里；null = 尚未生成/生成失败）。
@@ -480,10 +655,15 @@ export interface TuiState {
    *  footer context 段在已知时显示 `上下文 {used}/{limit}`。 */
   contextLimit: number;
   /**
-   * 终端主题设置（system/light/dark，/theme 可切换）：
-   * system 时按 detectedTheme（终端实测）取色。
+   * 终端主题设置（system/light/dark）与命名主题（OpenCode theme.name/mode 对等）：
+   * system 时按 detectedTheme（终端实测）取色；themeName 决定命名色板叠加。
    */
   themeMode: TuiThemeMode;
+  themeName: string;
+  /** 主题面板确认后的持久化意图（interactive drain 写入 config.theme） */
+  themeSave: { name: string; mode: TuiThemeMode } | null;
+  /** 主题面板打开时的初始值（Esc 预览还原） */
+  themeMenuInitial: { name: string; mode: TuiThemeMode } | null;
   /** 终端实测主题（OpenTUI 按背景亮度检测，OSC 查询；system 模式用） */
   detectedTheme: 'dark' | 'light';
   /** 当前打开的命令面板（null = 无面板；打开时键盘事件由面板消费） */
@@ -493,6 +673,12 @@ export interface TuiState {
    * confirmMenu 确认时按 option.value 同步查找并写入剪贴板，关闭/确认后清空。
    */
   copyTargets: CopyTarget[] | null;
+  /** TUI 全文查找状态（OpenCode session.find 对等；null = 未打开） */
+  find: TuiFindState | null;
+  /** TUI 键盘选区状态（按逻辑行选择转录文本；null = 未进入选择模式） */
+  kbSelect: TuiKbSelectState | null;
+  /** 原始输出模式（Codex toggle_raw_output 对等：关闭 Markdown 渲染，显示源文本） */
+  rawMode: boolean;
   /** 剪贴板写入回调（默认 copyTextToClipboard；测试/探针可注入，避免触碰真实系统剪贴板） */
   copyText: ((text: string) => void) | null;
   /**
@@ -723,13 +909,16 @@ export interface TuiState {
    * TuiOutput 置 null）。放 state 上让 startTui（鼠标）与 interactive（按键）
    * 无需反向依赖 TuiOutput 即可完成审批。
    */
-  approvalResolve: ((allow: boolean) => void) | null;
+  approvalResolve: ((res: ApprovalResponse) => void) | null;
   /**
    * 右上角 toast（Alert notification）：非空 = 显示（短暂后自动消失）；
    * 由 pushToast 设置，repaintTree 每帧检查 expiresAt 过期清除。
    * 覆盖：拖选复制成功（✓ 已复制）、模型/思考级别切换、命令面板短结果、错误提示。
    */
   toast: TuiToast | null;
+  /** 通知中心（分类/未读；OpenCode attention/session-tabs unread 对等） */
+  notifications: TuiNotification[];
+  notificationSeq: number;
   /**
    * 触发一次重绘的回调（TuiOutput 构造时注入 schedulePaint；pushToast 的
    * 自动消失定时器用它清除 toast——无其它事件驱动时也能按时消失）。
@@ -747,6 +936,14 @@ export function createTuiState(): TuiState {
     scrollTop: null,
     scrollIntent: null,
     shortcutPrefix: false,
+    keymap: resolveKeymap(),
+    keymapCapture: null,
+    statusLine: null,
+    statusLineDraft: null,
+    statusLineSave: null,
+    favoriteModels: [],
+    recentModels: [],
+    modelPrefsSave: false,
     spinnerIndex: -1,
     bannerHue: 0,
     markSpinStartedAt: 0,
@@ -762,6 +959,7 @@ export function createTuiState(): TuiState {
     inputLines: 1,
     cwd: process.cwd(),
     models: [],
+    modelEndpoints: [],
 
     activeVariant: null,    sessionTitle: null,
     restoreHint: null,
@@ -775,9 +973,15 @@ export function createTuiState(): TuiState {
     lastPromptTokens: 0,
     contextLimit: 0,
     themeMode: 'system',
+    themeName: 'opencode',
+    themeSave: null,
+    themeMenuInitial: null,
     detectedTheme: 'dark',
     menu: null,
     copyTargets: null,
+    find: null,
+    kbSelect: null,
+    rawMode: false,
     copyText: null,
     palette: null,
     language: 'zh',
@@ -825,6 +1029,8 @@ export function createTuiState(): TuiState {
     delegateRuns: [],
     submitMode: 'queue',
     toast: null,
+    notifications: [],
+    notificationSeq: 0,
     schedulePaint: null,
   };
 }

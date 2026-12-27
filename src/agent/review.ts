@@ -31,11 +31,12 @@ export const REVIEW_SYSTEM_PROMPT =
 /** 执行命令并捕获输出（不继承 stdio——TUI 全屏下子进程输出会污染渲染） */
 export async function captureCommand(
   command: string,
-  timeoutMs = 60_000
+  timeoutMs = 60_000,
+  cwd?: string
 ): Promise<{ ok: boolean; output: string }> {
   try {
     const { stdout, stderr } = await execAsync(command, {
-      cwd: process.cwd(),
+      cwd: cwd ?? process.cwd(),
       timeout: timeoutMs,
       maxBuffer: 10 * 1024 * 1024,
     });
@@ -67,21 +68,23 @@ export function detectCheckCommand(cwd = process.cwd()): string | null {
  * 上限：最多 20 个文件 × 各前 200 行 × 单文件 100KB（超限/二进制注明跳过）；
  * 只读拼接（git ls-files --others + fs 读），不碰索引。
  */
-async function collectUntrackedContents(): Promise<string> {
-  const ls = await captureCommand('git ls-files --others --exclude-standard -z -- .');
+async function collectUntrackedContents(cwd?: string): Promise<string> {
+  const ls = await captureCommand('git ls-files --others --exclude-standard -z -- .', 60_000, cwd);
   if (!ls.ok || ls.output === '（无输出）') return '';
   const files = ls.output.split('\0').map((f) => f.trim()).filter(Boolean).slice(0, 20);
   if (files.length === 0) return '';
   const { readFileSync, statSync } = await import('node:fs');
+  const base = cwd ?? process.cwd();
   const blocks: string[] = [`未跟踪新文件（${files.length} 个）：`];
   for (const f of files) {
     try {
-      const st = statSync(f);
+      const abs = path.resolve(base, f);
+      const st = statSync(abs);
       if (!st.isFile() || st.size > 100 * 1024) {
         blocks.push(`--- ${f}（${st.isFile() ? '超 100KB 跳过' : '非普通文件跳过'}）`);
         continue;
       }
-      const buf = readFileSync(f);
+      const buf = readFileSync(abs);
       if (buf.includes(0)) {
         blocks.push(`--- ${f}（二进制跳过内容）`);
         continue;
@@ -108,13 +111,13 @@ async function collectUntrackedContents(): Promise<string> {
  * 错误文本会混进 ok 结果里被当成 diff 内容展示。
  */
 export async function collectDiff(
-  options: { stat?: boolean; full?: boolean; base?: string; includeUntracked?: boolean } = {}
+  options: { stat?: boolean; full?: boolean; base?: string; includeUntracked?: boolean; cwd?: string } = {}
 ): Promise<{ ok: boolean; output: string }> {
   // base 由调用方清洗后传入（分支名字符集限定，防 shell 注入；见 runExecReview）
   const ref = options.base ?? 'HEAD';
   const diffCmd = options.stat ? `git diff ${ref} --stat -- .` : `git diff ${ref} -- .`;
-  const diff = await captureCommand(diffCmd);
-  const status = await captureCommand('git status --short');
+  const diff = await captureCommand(diffCmd, 60_000, options.cwd);
+  const status = await captureCommand('git status --short', 60_000, options.cwd);
   // 两个都失败 → 大概率非 git 目录，如实报错（调用方提示）
   if (!diff.ok && !status.ok) return { ok: false, output: diff.output };
   // diff 命令本身失败（非 git / 无提交历史）但 status 成功：只用 status 部分，
@@ -126,7 +129,7 @@ export async function collectDiff(
     status.output !== '（无输出）' ? `git status:\n${status.output}` : '',
   ].filter(Boolean);
   if (options.includeUntracked) {
-    const extra = await collectUntrackedContents();
+    const extra = await collectUntrackedContents(options.cwd);
     if (extra) parts.push(extra);
   }
   if (parts.length === 0) return { ok: true, output: '（无改动）' };

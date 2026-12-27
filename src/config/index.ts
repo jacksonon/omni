@@ -30,6 +30,21 @@ export interface WebAuthConfig {
   sessionDays?: number;
 }
 
+/** 自定义命令配置（OpenCode ConfigCommand / Codex reusable prompt 对等） */
+export interface CustomCommandConfig {
+  template: string;
+  description?: string;
+  agent?: string;
+  model?: string | { providerID?: string; model?: string; provider?: string; variant?: string };
+  variant?: string;
+  subtask?: boolean;
+  subagent?: boolean;
+}
+
+/** OpenCode attention 音效事件名（subagent_done 用于子代理完成） */
+export type AttentionSoundName = 'default' | 'question' | 'permission' | 'error' | 'done' | 'subagent_done';
+export const ATTENTION_SOUND_NAMES: readonly AttentionSoundName[] = ['default', 'question', 'permission', 'error', 'done', 'subagent_done'];
+
 export interface OmniConfig {
   /** 默认（活动）模型名：从 providers 分组里选一个模型（或环境变量 OMNI_MODEL） */
   model: string;
@@ -155,11 +170,71 @@ export interface OmniConfig {
    */
   statuslineAlign?: 'left' | 'center' | 'right';
   /**
+   * 可配置快捷键（对标 OpenCode `keybinds`）：动作 id → 键串（逗号分隔多个绑定，
+   * 支持 `<leader>` 前缀、`false` / `"none"` 解绑；特殊 id `leader` 设置前缀键）。
+   * 缺省保留 Omni 原有 Ctrl+X 前缀快捷键与 Ctrl+P 命令面板。
+   */
+  keybinds?: Record<string, string | string[] | false>;
+  /** Leader 行为（对标 OpenCode `leader.timeout` 毫秒，默认 2000） */
+  leader?: { timeout?: number };
+  /**
+   * 终端标题开关（对标 OpenCode `terminal.title`；默认 true）。
+   * false = TUI/mini 不写 OSC 标题（用户自行管理终端标题）。
+   */
+  terminal?: { title?: boolean };
+  /**
+   * TUI 专属配置（全屏模式）：
+   * · statusLine：底部信息行（metaRow）有序段 id 列表，缺省走固定布局；
+   *   合法项见 `src/tui/statusline.ts`（directory/io/cache/context/cost/model/effort/mode/rate）；
+   *   空数组 = 隐藏底行；`/settings statusline` 面板可视化配置并持久化。
+   */
+  tui?: { statusLine?: string[] };
+  /**
+   * mini 模式配置（Codex 对等）：
+   * · statusLine：底部状态行有序项（Codex `tui.status_line` 命名：model、model-with-reasoning、
+   *   reasoning、current-dir、project-name、git-branch、context-window-size、context-used、
+   *   context-remaining、used-tokens、total-input-tokens、total-output-tokens、status/run-state、
+   *   permissions、version、plan-mode）；缺省保持既有默认布局；空数组隐藏状态行
+   * · terminalTitle：Codex `terminal_title` 有序项（app-name、project-name、current-dir、activity、
+   *   run-state、thread-title、model-with-reasoning、reasoning、context-remaining、context-used、
+   *   git-branch 等），或 false 关闭标题管理
+   */
+  mini?: { statusLine?: string[]; terminalTitle?: string[] | boolean };
+  /**
+   * Attention 通知（OpenCode attention + Codex notification_method/condition 对等）：
+   * · notifications：是否在 TUI 触发桌面通知（默认 false，opt-in）
+   * · method：终端通知协议 auto（按 TERM_PROGRAM 选 osc9，其它 bel）/ osc9 / osc777 / bel
+   * · condition：unfocused（默认，仅终端失焦时，需终端 focus 事件）/ always
+   * · sound：是否播放提示音（默认 false，opt-in；OpenCode attention.sound 对等）
+   * · volume：提示音音量 0..1（默认 0.5，OpenCode attention.volume 对等）
+   * · sounds：按事件类型覆盖提示音文件（default/question/permission/error/done/subagent_done；
+   *   缺省走终端 BEL；配置文件后 macOS 用 afplay / Linux paplay / Windows SoundPlayer 播放）
+   */
+  attention?: {
+    notifications?: boolean;
+    method?: 'auto' | 'osc9' | 'osc777' | 'bel';
+    condition?: 'unfocused' | 'always';
+    sound?: boolean;
+    volume?: number;
+    sounds?: Partial<Record<AttentionSoundName, string>>;
+  };
+  /** TUI 模型面板收藏（`provider/model` 键，OpenCode model-preference 对等） */
+  favoriteModels?: string[];
+  /** TUI 模型面板最近使用（最新在前，最多 10 个） */
+  recentModels?: string[];
+  /**
    * TUI 界面语言：'zh' 中文（默认） / 'en' 英文。
    * /settings 语言面板切换并持久化；界面 chrome（菜单/状态栏/footer/待发送/审批卡等）
    * 即时切换，命令面板的具体输出内容（/status 列表等）暂保持中文。
    */
   language: 'zh' | 'en';
+  /**
+   * 跨端主题（OpenCode theme.name/mode 对等）：name 为命名主题（内置 opencode/tokyonight/
+   * gruvbox/catppuccin/nord/dracula 或 themes 目录自定义 JSON），mode 为 system/light/dark。
+   * TUI `/settings theme` 面板搜索高亮即预览、Enter 持久化、Esc 还原；Web 通过 `/api/themes`
+   * 共享同一目录与 /api/status.themeName 同步选择；webTheme 字段保留为 Web 模式覆盖兼容。
+   */
+  theme?: { name?: string; mode?: 'system' | 'light' | 'dark' };
   /**
    * Web/Electron 界面主题：'light' 亮色 / 'dark' 暗色 / 'system' 跟随系统（默认）。
    * 设置面板「主题」tab 切换并持久化到配置文件；前端按此设置 html 的 theme-light/theme-dark
@@ -227,6 +302,12 @@ export interface OmniConfig {
   webFetchDomains?: string[];
   /** WebSearch 工具 API key（Brave Search；缺省回退环境变量 BRAVE_API_KEY） */
   webSearchApiKey?: string;
+  /**
+   * 智能搜索开关（DeepSeek Web「智能搜索」对等；默认 true 保持既有行为）：
+   * false 时主循环不向模型暴露 web_search 工具（工具定义与执行侧同时过滤）；
+   * Web 输入区开关通过 /api/settings 切换并持久化到本字段。
+   */
+  webSearch?: boolean;
   /**
    * Web / Electron 上次使用的工作目录（`omni web` 与桌面应用启动时自动应用，
    * 界面「设置 → 工作目录」切换时持久化到这里）。优先级：OMNI_WEB_WORKSPACE
@@ -312,6 +393,10 @@ export interface OmniConfig {
    * mcpServers 合并进配置（只增不改）。空/缺省 = 不启用任何插件。
    */
   plugins?: string[];
+  /** 自定义斜杠命令（OpenCode `commands` 对等；Markdown 文件命令与插件命令也会合并） */
+  commands?: Record<string, CustomCommandConfig>;
+  /** 旧版自定义命令字段（兼容 `command`；与 commands 合并，commands 优先） */
+  command?: Record<string, CustomCommandConfig>;
   /**
    * AI 自动审批（2026-09 补课，对标 Codex --approve-for-me）：需要审批的操作先经
    * 一次轻量模型审阅（approve 放行 / deny 回传模型），审阅失败回退人工审批。
@@ -369,8 +454,8 @@ export interface ModelEntryConfig {
   >;
   /** 发给 API 的真实模型名（目录友好名 ≠ API 名） */
   apiModel?: string;
-  /** 传输协议：completions（默认）/ responses（muse-spark 等 Responses-only 模型走 /responses） */
-  protocol?: 'completions' | 'responses';
+  /** 传输协议：completions（默认）/ responses（muse-spark 等 Responses-only 模型走 /responses）/ anthropic（/anthropic/v1/messages，DeepSeek 扩展模式服务端工具） */
+  protocol?: 'completions' | 'responses' | 'anthropic';
   displayName?: string;
   limit?: { context?: number; output?: number };
   modalities?: { input?: string[]; output?: string[] };
@@ -451,6 +536,7 @@ const DEFAULTS = {
   statusline: ['speed', 'cache', 'tokens', 'context'],
   statuslineAlign: 'center' as 'left' | 'center' | 'right',
   language: 'zh' as 'zh' | 'en',
+  theme: { name: 'opencode', mode: 'system' } as { name?: string; mode?: 'system' | 'light' | 'dark' },
   webTheme: 'system' as 'light' | 'dark' | 'system',
   sandbox: 'off' as SandboxMode,
   // 1.0 新增默认值：Web 并发上限 / 诊断闭环关 / 压缩占比 0.7
@@ -460,6 +546,7 @@ const DEFAULTS = {
   // 2026-09 补课/PLG/DYN 默认值
   redactSecrets: true,
   maxConcurrentSubagents: 4,
+  webSearch: true,
 };
 
 function readJson(file: string): Record<string, unknown> | null {
@@ -656,7 +743,7 @@ function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: str
             ...(typeof e.variant === 'string' && e.variant.trim() ? { variant: e.variant.trim() } : {}),
             ...parseVariantsField(e.variants),
             ...(typeof e.apiModel === 'string' && e.apiModel.trim() ? { apiModel: e.apiModel.trim() } : {}),
-            ...(e.protocol === 'responses' || e.protocol === 'completions' ? { protocol: e.protocol } : {}),
+            ...(e.protocol === 'responses' || e.protocol === 'completions' || e.protocol === 'anthropic' ? { protocol: e.protocol } : {}),
             ...(typeof e.displayName === 'string' && e.displayName.trim()
               ? { displayName: e.displayName.trim() }
               : {}),
@@ -708,6 +795,7 @@ function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: str
   if (typeof data.webSearchApiKey === 'string' && data.webSearchApiKey.trim()) {
     cfg.webSearchApiKey = data.webSearchApiKey.trim();
   }
+  if (typeof data.webSearch === 'boolean') cfg.webSearch = data.webSearch;
   // 危险命令扩展正则：只收合法字符串（非法正则会在 dangerousCommand 里兜底忽略）
   if (Array.isArray(data.dangerousPatterns)) {
     const arr = (data.dangerousPatterns as unknown[]).filter(
@@ -792,6 +880,35 @@ function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: str
       ),
     ];
   }
+  const parseCommandMap = (raw: unknown): Record<string, CustomCommandConfig> | undefined => {
+    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return undefined;
+    const out: Record<string, CustomCommandConfig> = {};
+    for (const [rawName, rawEntry] of Object.entries(raw as Record<string, unknown>)) {
+      const name = rawName.replace(/^\//, '').trim();
+      if (!name || !rawEntry || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) continue;
+      const entry = rawEntry as Record<string, unknown>;
+      if (typeof entry.template !== 'string' || !entry.template.trim()) continue;
+      const model = typeof entry.model === 'string'
+        ? entry.model
+        : (entry.model && typeof entry.model === 'object' && !Array.isArray(entry.model)
+            ? entry.model as CustomCommandConfig['model']
+            : undefined);
+      out[name] = {
+        template: entry.template,
+        ...(typeof entry.description === 'string' ? { description: entry.description } : {}),
+        ...(typeof entry.agent === 'string' && entry.agent ? { agent: entry.agent } : {}),
+        ...(model !== undefined ? { model } : {}),
+        ...(typeof entry.variant === 'string' && entry.variant ? { variant: entry.variant } : {}),
+        ...(entry.subtask === true ? { subtask: true } : {}),
+        ...(entry.subagent === true ? { subagent: true } : {}),
+      };
+    }
+    return Object.keys(out).length > 0 ? out : undefined;
+  };
+  const parsedCommands = parseCommandMap(data.commands);
+  const parsedLegacyCommand = parseCommandMap(data.command);
+  if (parsedCommands) cfg.commands = parsedCommands;
+  if (parsedLegacyCommand) cfg.command = parsedLegacyCommand;
   if (data.telemetry && typeof data.telemetry === 'object' && !Array.isArray(data.telemetry)) {
     const t = data.telemetry as Record<string, unknown>;
     cfg.telemetry = {
@@ -813,8 +930,91 @@ function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: str
   if (data.statuslineAlign === 'left' || data.statuslineAlign === 'right' || data.statuslineAlign === 'center') {
     cfg.statuslineAlign = data.statuslineAlign;
   }
+  // 可配置 keymap（OpenCode keybinds）：只接受字符串/字符串数组/false，非法值丢弃
+  if (data.keybinds && typeof data.keybinds === 'object' && !Array.isArray(data.keybinds)) {
+    const merged: Record<string, string | string[] | false> = { ...(cfg.keybinds ?? {}) };
+    for (const [action, value] of Object.entries(data.keybinds as Record<string, unknown>)) {
+      if (!action) continue;
+      if (value === false || value === 'none') {
+        merged[action] = false;
+      } else if (typeof value === 'string') {
+        if (value.trim()) merged[action] = value.trim();
+      } else if (Array.isArray(value)) {
+        const arr = value.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim());
+        merged[action] = arr.length > 0 ? arr : false;
+      }
+    }
+    cfg.keybinds = merged;
+  }
+  if (data.leader && typeof data.leader === 'object' && !Array.isArray(data.leader)) {
+    const timeout = Number((data.leader as Record<string, unknown>).timeout);
+    if (Number.isFinite(timeout) && timeout > 0) cfg.leader = { timeout: Math.floor(timeout) };
+  }
+  if (data.terminal && typeof data.terminal === 'object' && !Array.isArray(data.terminal)) {
+    const title = (data.terminal as Record<string, unknown>).title;
+    if (typeof title === 'boolean') cfg.terminal = { ...(cfg.terminal ?? {}), title };
+  }
+  if (data.tui && typeof data.tui === 'object' && !Array.isArray(data.tui)) {
+    const statusLine = (data.tui as Record<string, unknown>).statusLine;
+    if (Array.isArray(statusLine)) {
+      cfg.tui = {
+        ...(cfg.tui ?? {}),
+        statusLine: statusLine.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()),
+      };
+    }
+  }
+  if (data.attention && typeof data.attention === 'object' && !Array.isArray(data.attention)) {
+    const a = data.attention as Record<string, unknown>;
+    const attention: NonNullable<OmniConfig['attention']> = { ...(cfg.attention ?? {}) };
+    if (typeof a.notifications === 'boolean') attention.notifications = a.notifications;
+    if (a.method === 'auto' || a.method === 'osc9' || a.method === 'osc777' || a.method === 'bel') attention.method = a.method;
+    if (a.condition === 'unfocused' || a.condition === 'always') attention.condition = a.condition;
+    if (typeof a.sound === 'boolean') attention.sound = a.sound;
+    if (typeof a.volume === 'number' && Number.isFinite(a.volume)) attention.volume = Math.min(1, Math.max(0, a.volume));
+    if (a.sounds && typeof a.sounds === 'object' && !Array.isArray(a.sounds)) {
+      const sounds: Partial<Record<AttentionSoundName, string>> = { ...(attention.sounds ?? {}) };
+      for (const name of ATTENTION_SOUND_NAMES) {
+        const value = (a.sounds as Record<string, unknown>)[name];
+        if (typeof value === 'string' && value.trim()) sounds[name] = value.trim();
+      }
+      if (Object.keys(sounds).length > 0) attention.sounds = sounds;
+    }
+    if (Object.keys(attention).length > 0) cfg.attention = attention;
+  }
+  if (data.mini && typeof data.mini === 'object' && !Array.isArray(data.mini)) {
+    const mini = data.mini as Record<string, unknown>;
+    const next = { ...(cfg.mini ?? {}) };
+    if (Array.isArray(mini.statusLine)) {
+      next.statusLine = mini.statusLine
+        .filter((x): x is string => typeof x === 'string' && !!x.trim())
+        .map((x) => x.trim());
+    }
+    if (mini.terminalTitle === false) next.terminalTitle = false;
+    else if (Array.isArray(mini.terminalTitle)) {
+      next.terminalTitle = mini.terminalTitle
+        .filter((x): x is string => typeof x === 'string' && !!x.trim())
+        .map((x) => x.trim());
+    }
+    cfg.mini = next;
+  }
+  for (const field of ['favoriteModels', 'recentModels'] as const) {
+    const raw = data[field];
+    if (!Array.isArray(raw)) continue;
+    const list = [...new Set(raw.filter((x): x is string => typeof x === 'string' && !!x.trim()).map((x) => x.trim()))].slice(0, field === 'recentModels' ? 10 : 50);
+    cfg[field] = list;
+  }
   // 界面语言：只认 zh/en，其余回退默认中文
   if (data.language === 'zh' || data.language === 'en') cfg.language = data.language;
+  // 跨端主题：兼容字符串简写（theme: "tokyonight"）与对象 { name, mode }
+  if (typeof data.theme === 'string' && data.theme.trim()) {
+    cfg.theme = { ...(cfg.theme ?? {}), name: data.theme.trim().slice(0, 80) };
+  } else if (data.theme && typeof data.theme === 'object' && !Array.isArray(data.theme)) {
+    const th = data.theme as Record<string, unknown>;
+    const next = { ...(cfg.theme ?? {}) };
+    if (typeof th.name === 'string' && th.name.trim()) next.name = th.name.trim().slice(0, 80);
+    if (th.mode === 'system' || th.mode === 'light' || th.mode === 'dark') next.mode = th.mode;
+    cfg.theme = next;
+  }
   // Web 主题：只认 light/dark/system
   if (data.webTheme === 'light' || data.webTheme === 'dark' || data.webTheme === 'system') {
     cfg.webTheme = data.webTheme;
@@ -924,16 +1124,16 @@ function apply(cfg: OmniConfig, data: Record<string, unknown> | null, label: str
  * （只认 providers 分组/环境变量），strict 下点名正是为了抓住这类静默失效。 */
 const KNOWN_CONFIG_KEYS: ReadonlySet<string> = new Set([
   '$schema',
-  'agentsFile', 'allowSubagents', 'architect', 'auditLog', 'autoCommit', 'autoMemory',
-  'autoReview', 'compatibility', 'contextCompressRatio', 'contextLimit', 'dangerousPatterns',
-  'diagnoseAfterEdit', 'editor', 'fallbackModels', 'globalAgentsFile', 'hooks', 'language',
-  'maxConcurrentSubagents', 'maxSteps', 'maxSubagentDepth', 'maxSubagentSteps', 'mcpServers',
+  'agentsFile', 'allowSubagents', 'attention', 'architect', 'auditLog', 'autoCommit', 'autoMemory',
+  'autoReview', 'command', 'commands', 'compatibility', 'contextCompressRatio', 'contextLimit', 'dangerousPatterns',
+  'diagnoseAfterEdit', 'editor', 'fallbackModels', 'favoriteModels', 'globalAgentsFile', 'hooks', 'keybinds', 'language', 'leader',
+  'maxConcurrentSubagents', 'maxSteps', 'maxSubagentDepth', 'maxSubagentSteps', 'mcpServers', 'mini',
   'model', 'permission', 'plugins', 'preloadFiles', 'preloadMaxBytes', 'preloadMaxFiles',
-  'profiles', 'providers', 'reasoningEffort', 'reasoningEffortOptions', 'redactSecrets',
+  'profiles', 'providers', 'recentModels', 'reasoningEffort', 'reasoningEffortOptions', 'redactSecrets',
   'repoMap', 'repoMapMaxSymbols', 'sandbox', 'sandboxFailClosed', 'sandboxMaskEnv',
   'sandboxNetworkAllow', 'sandboxWritePaths', 'showCost', 'showThinking', 'skills', 'statusline',
-  'statuslineAlign', 'summarizeAt', 'summarizeWindow', 'telemetry', 'vimMode',
-  'webAuth', 'webConcurrency', 'webFetchDomains', 'webSearchApiKey', 'webTheme', 'webWorkspace',
+  'statuslineAlign', 'summarizeAt', 'summarizeWindow', 'telemetry', 'terminal', 'theme', 'tui', 'vimMode',
+  'webAuth', 'webConcurrency', 'webFetchDomains', 'webSearch', 'webSearchApiKey', 'webTheme', 'webWorkspace',
   'webWorkspaces',
 ]);
 
@@ -948,7 +1148,7 @@ function checkStrictKeys(data: Record<string, unknown> | null, file: string): vo
   }
 }
 
-export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
+export function loadConfig(overrides: ConfigOverrides = {}, cwd?: string): OmniConfig {
   const cfg: OmniConfig = { ...DEFAULTS, sources: [] };
   const sources = cfg.sources;
 
@@ -964,7 +1164,7 @@ export function loadConfig(overrides: ConfigOverrides = {}): OmniConfig {
   }
 
   // 2) 项目配置：cwd 向上找
-  const projectFile = findProjectConfig(process.cwd());
+  const projectFile = findProjectConfig(cwd ?? process.cwd());
   if (projectFile) {
     const data = readJson(projectFile);
     if (strict) checkStrictKeys(data, projectFile);

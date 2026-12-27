@@ -18,6 +18,8 @@
 import readline from 'node:readline';
 
 const rl = readline.createInterface({ input: process.stdin });
+let mismatchPollPending = true;
+let mismatchPushPending = true;
 
 function send(obj) {
   process.stdout.write(JSON.stringify(obj) + '\n');
@@ -96,11 +98,136 @@ rl.on('line', (line) => {
           tools: {},
           resources: { listChanged: false },
           prompts: {},
+          extensions: { 'io.modelcontextprotocol/events': { listChanged: false } },
         },
         serverInfo: { name: 'mock-mcp', version: '0.1.0' },
         instructions: 'mock MCP 服务器约束：所有文件操作须经该服务器、不可直接修改系统文件。',
       },
     });
+    return;
+  }
+  if (msg.method === 'events/list') {
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        events: [
+          { name: 'job.polled', description: 'mock 轮询事件', delivery: ['poll'], inputSchema: { type: 'object' }, payloadSchema: { type: 'object', required: ['status'], properties: { status: { type: 'string' }, count: { type: 'integer' } } } },
+          { name: 'job.push', description: 'mock 推送事件', delivery: ['push'], inputSchema: { type: 'object' }, payloadSchema: { type: 'object', required: ['status'], properties: { status: { type: 'string' } } } },
+          { name: 'job.header', description: 'mock header 镜像事件', delivery: ['poll'], inputSchema: { type: 'object', properties: { topic: { type: 'string', 'x-mcp-header': 'X-Mcp-Topic' } }, required: ['topic'] }, payloadSchema: { type: 'object' } },
+          { name: 'job.silent', description: 'mock 静默事件流（心跳看门狗测试）', delivery: ['push'], inputSchema: { type: 'object' }, payloadSchema: { type: 'object' } },
+          { name: 'job.heartbeat', description: 'mock 心跳续订流（持续 heartbeat 刷新看门狗）', delivery: ['push'], inputSchema: { type: 'object' }, payloadSchema: { type: 'object' } },
+          { name: 'job.replay', description: 'mock truncated/hasMore 分批回放', delivery: ['poll'], inputSchema: { type: 'object' }, payloadSchema: { type: 'object' } },
+          { name: 'job.mismatch', description: 'mock poll 镜像头不匹配（首次 -32020，重列后重试成功）', delivery: ['poll'], inputSchema: { type: 'object', properties: { topic: { type: 'string', 'x-mcp-header': 'X-Mcp-Topic' } } }, payloadSchema: { type: 'object' } },
+          { name: 'job.mismatchpush', description: 'mock stream 镜像头不匹配（首次 -32020，重列后重试成功）', delivery: ['push'], inputSchema: { type: 'object' }, payloadSchema: { type: 'object' } },
+        ],
+      },
+    });
+    return;
+  }
+  if (msg.method === 'events/poll') {
+    const cursor = msg.params?.cursor;
+    const name = msg.params?.name || 'job.polled';
+    if (name === 'job.mismatch') {
+      if (mismatchPollPending) {
+        mismatchPollPending = false;
+        send({ jsonrpc: '2.0', id: msg.id, error: { code: -32020, message: 'MCP 镜像头与最新 schema 不匹配' } });
+        return;
+      }
+      const second = cursor !== 'mm-c1';
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: {
+          events: second ? [{ eventId: 'mcp-mm-evt-1', name, timestamp: new Date().toISOString(), data: { status: 'retried' } }] : [],
+          cursor: 'mm-c1',
+          truncated: false,
+          hasMore: false,
+          nextPollMs: 3000,
+        },
+      });
+      return;
+    }
+    if (name === 'job.replay') {
+      const second = cursor === 'replay-c1';
+      send({
+        jsonrpc: '2.0',
+        id: msg.id,
+        result: second
+          ? { events: [{ eventId: 'replay-evt-2', name, timestamp: new Date().toISOString(), data: { seq: 2 } }], cursor: 'replay-c2', truncated: false, hasMore: false, nextPollMs: 3000 }
+          : { events: [{ eventId: 'replay-evt-1', name, timestamp: new Date().toISOString(), data: { seq: 1 } }], cursor: 'replay-c1', truncated: true, hasMore: true, nextPollMs: 3000 },
+      });
+      return;
+    }
+    const first = cursor !== 'mock-cursor-1';
+    send({
+      jsonrpc: '2.0',
+      id: msg.id,
+      result: {
+        events: first
+          ? [{ eventId: 'mcp-poll-evt-1', name, timestamp: new Date().toISOString(), data: { status: 'done', count: 1 } }]
+          : [],
+        cursor: 'mock-cursor-1',
+        truncated: false,
+        hasMore: false,
+        nextPollMs: 3000,
+      },
+    });
+    return;
+  }
+  if (msg.method === 'events/stream') {
+    const id = msg.id;
+    const meta = { 'io.modelcontextprotocol/subscriptionId': id };
+    const params = msg.params ?? {};
+    const cursor = typeof params.cursor === 'string' ? params.cursor : null;
+    if (params.name === 'job.mismatchpush') {
+      if (mismatchPushPending) {
+        mismatchPushPending = false;
+        send({ jsonrpc: '2.0', id, error: { code: -32020, message: 'MCP 镜像头与最新 schema 不匹配' } });
+        return;
+      }
+      send({ jsonrpc: '2.0', method: 'notifications/events/active', params: { cursor, truncated: false, heartbeatMs: 30000, _meta: meta } });
+      send({
+        jsonrpc: '2.0',
+        method: 'notifications/events/event',
+        params: { eventId: 'mcp-mmpush-evt-1', name: 'job.mismatchpush', timestamp: new Date().toISOString(), data: { status: 'retried' }, cursor: 'mmp-c1', _meta: meta },
+      });
+      send({ jsonrpc: '2.0', id, result: { resultType: 'complete' } });
+      return;
+    }
+    if (params.name === 'job.silent') {
+      // 只发 active（短心跳 50ms），不发 event/heartbeat/result：等待客户端看门狗超时中止
+      send({ jsonrpc: '2.0', method: 'notifications/events/active', params: { cursor, truncated: false, heartbeatMs: 50, _meta: meta } });
+      return;
+    }
+    if (params.name === 'job.heartbeat') {
+      // active(heartbeatMs=50) + 每 25ms 一次 heartbeat（持续刷新看门狗）→ event → result
+      send({ jsonrpc: '2.0', method: 'notifications/events/active', params: { cursor, truncated: false, heartbeatMs: 50, _meta: meta } });
+      let count = 0;
+      const timer = setInterval(() => {
+        count++;
+        send({ jsonrpc: '2.0', method: 'notifications/events/heartbeat', params: { cursor: 'hb-' + count, _meta: meta } });
+        if (count >= 4) {
+          clearInterval(timer);
+          send({
+            jsonrpc: '2.0',
+            method: 'notifications/events/event',
+            params: { eventId: 'mcp-hb-evt-1', name: 'job.heartbeat', timestamp: new Date().toISOString(), data: { status: 'alive' }, cursor: 'hb-done', _meta: meta },
+          });
+          send({ jsonrpc: '2.0', id, result: { resultType: 'complete' } });
+        }
+      }, 25);
+      return;
+    }
+    send({ jsonrpc: '2.0', method: 'notifications/events/active', params: { cursor, truncated: false, heartbeatMs: 30000, _meta: meta } });
+    if (cursor !== 'c1') {
+      send({
+        jsonrpc: '2.0',
+        method: 'notifications/events/event',
+        params: { eventId: 'mcp-push-evt-1', name: params.name || 'job.push', timestamp: new Date().toISOString(), data: { status: 'pushed' }, cursor: 'c1', _meta: meta },
+      });
+    }
+    send({ jsonrpc: '2.0', id, result: { resultType: 'complete' } });
     return;
   }
   if (msg.method === 'tools/list') {
@@ -119,6 +246,18 @@ rl.on('line', (line) => {
       isError = true;
     }
     send({ jsonrpc: '2.0', id: msg.id, result: { content: [{ type: 'text', text }], isError } });
+    if (name === 'ping') {
+      // 通知流（Automations event trigger 自动订阅验证）：工具调用后推送 MCP notifications/message
+      send({
+        jsonrpc: '2.0',
+        method: 'notifications/message',
+        params: {
+          level: 'info',
+          logger: 'mock-mcp',
+          data: { eventId: 'mcp-evt-ping-1', timestamp: 1798300000000, text: 'pong-event' },
+        },
+      });
+    }
     return;
   }
   if (msg.method === 'resources/list') {

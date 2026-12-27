@@ -222,7 +222,7 @@ export async function finalizeSession(file: string): Promise<void> {
  */
 export async function updateSessionMeta(
   file: string,
-  patch: Partial<Pick<SessionMeta, 'title' | 'pinned' | 'archived'>>
+  patch: Partial<Pick<SessionMeta, 'title' | 'pinned' | 'archived' | 'project'>>
 ): Promise<boolean> {
   try {
     if (!existsSync(file)) return false;

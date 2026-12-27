@@ -89,6 +89,7 @@
     "icons:generate": "bun run scripts/generate-brand-icons.ts",
     "web:sync": "npm run web:vendor && npm run web:mark && node scripts/web-sync.mjs",
     "probe:web": "tsx scripts/probe-web.ts",
+    "probe:web:browser": "node scripts/probe-web-browser.mjs",
     "probe:web:auth": "tsx scripts/probe-web-auth.ts",
     "probe:bot": "tsx scripts/probe-bot.ts",
     "probe:desktop-capture": "tsx scripts/probe-desktop-capture.ts",
@@ -123,11 +124,13 @@
     "node": ">=18"
   },
   "dependencies": {
+    "acorn": "^8.19.2",
     "markstream-core": "^2.0.6",
     "openai": "^4.0.0",
     "qrcode-terminal": "^0.12.0",
     "stream-diffs": "^0.0.2",
-    "stream-markdown-parser": "^1.2.12"
+    "stream-markdown-parser": "^1.2.12",
+    "sucrase": "^3.35.1"
   },
   "devDependencies": {
     "@electron/notarize": "^2.5.0",

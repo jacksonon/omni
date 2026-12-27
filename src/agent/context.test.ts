@@ -5,7 +5,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
-import { findSummarizeSplit } from './context.js';
+import { findSummarizeSplit, stripContextScaffold } from './context.js';
 
 type Msg = ChatCompletionMessageParam;
 
@@ -80,4 +80,26 @@ test('findSummarizeSplit：任意 keepTail 都不会切开配对', () => {
 test('findSummarizeSplit：无工具的普通回合保持原有切分（不误回退）', () => {
   const messages = [system(), user(), assistantText(), user(), assistantText()];
   assert.equal(findSummarizeSplit(messages, 2), 3);
+});
+
+test('stripContextScaffold：移除旧 cwd 的项目记忆/预载/repo map/技能脚手架，保留普通会话与工具消息', () => {
+  const messages = [
+    system('[项目记忆 · AGENTS.md]\nOLD-MEMORY'),
+    system('[全局记忆主题（任务命中自动加载）]\nOLD-TOPIC'),
+    system('[已按任务预载相关文件]\nOLD-PRELOAD'),
+    system('[项目结构地图，供快速了解项目结构]\nOLD-MAP'),
+    system('[已发现技能]\nOLD-SKILL'),
+    system('[MCP server instructions]\nMCP-KEEP?'),
+    system('普通 system 保留'),
+    user('hi'),
+    assistantCall('c1'),
+    toolMsg('c1'),
+    assistantText('done'),
+  ];
+  const out = stripContextScaffold(messages);
+  assert.equal(out.length, 5);
+  assert.ok(out.some((m) => m.role === 'system' && m.content === '普通 system 保留'));
+  assert.ok(!out.some((m) => typeof m.content === 'string' && m.content.includes('MCP-KEEP?')));
+  assert.ok(out.some((m) => m.role === 'assistant' && m.content === 'done'));
+  assert.ok(!out.some((m) => typeof m.content === 'string' && m.content.includes('OLD-')));
 });

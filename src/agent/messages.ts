@@ -184,20 +184,22 @@ export function repairToolPairing(
   return repaired ? out : messages;
 }
 
-const NON_STANDARD_FIELDS = ['reasoning', 'reasoningMs', 'usage', 'model', 'durMs', 'genMs', 'firstTokenMs'];
+const NON_STANDARD_FIELDS = ['reasoning', 'reasoningMs', 'usage', 'model', 'durMs', 'genMs', 'firstTokenMs', 'serverTools', 'citations'];
 
-/** 从消息中剥离非标准字段（reasoning / reasoningMs / usage / model 等），返回新数组（不修改原数组）。
- *  用于 API 发送前清洗——避免非标准字段被网关拒绝。 */
+/** 从消息中剥离非标准字段（reasoning / reasoningMs / usage / model / serverTools 等），返回新数组（不修改原数组）。
+ *  用于 API 发送前清洗——避免非标准字段被网关拒绝；`preserve` 指定保留字段（Anthropic 协议回传 read_link 块）。 */
 export function stripNonStandardFields(
-  messages: ChatCompletionMessageParam[]
+  messages: ChatCompletionMessageParam[],
+  preserve: string[] = []
 ): ChatCompletionMessageParam[] {
   return messages.map((m) => {
     if (m.role !== 'assistant') return m;
     const rec = m as unknown as Record<string, unknown>;
-    const hasField = NON_STANDARD_FIELDS.some((f) => f in rec);
+    const stripFields = NON_STANDARD_FIELDS.filter((f) => !preserve.includes(f));
+    const hasField = stripFields.some((f) => f in rec);
     if (!hasField) return m;
     const clone = { ...m };
-    for (const f of NON_STANDARD_FIELDS) {
+    for (const f of stripFields) {
       delete (clone as unknown as Record<string, unknown>)[f];
     }
     return clone;

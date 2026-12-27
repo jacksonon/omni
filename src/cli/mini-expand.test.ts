@@ -1,7 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
 import { stripVTControlCharacters } from 'node:util';
-import { MiniHistory, miniExpandedRows, openMiniExpansion } from './mini-expand.js';
+import { MiniHistory, findMiniMatches, highlightMiniRow, miniExpandedRows, openMiniExpansion } from './mini-expand.js';
 import { visualWidth } from '../tui/width.js';
 
 test('mini 展开：长行保留全文与缩进，ANSI 不占宽，不执行内容中的控制序列', () => {
@@ -55,6 +56,93 @@ test('openMiniExpansion：带 \\x1b[K 结尾的灰底页脚行不再追加 \\x1b
   assert.ok(all.includes('\x1b[48;2;52;52;58m› draft\x1b[K\x1b[0m'), '保留 \\x1b[K 填充灰底，仅追加 \\x1b[0m');
   assert.ok(!all.includes('› draft\x1b[K\x1b[0m\x1b[K'), '禁止在 \\x1b[K 后再次用默认背景 \\x1b[K 覆盖');
   assert.ok(all.includes('plain row\x1b[0m\x1b[K'), '未自清行的普通文本仍补 \\x1b[0m\\x1b[K');
+});
+
+test('mini 查找纯函数：大小写不敏感多匹配/CJK/高亮不改变可见文本与宽度', () => {
+  const rows = ['alpha needle one', 'beta', 'NEEDLE two needle', '中文关键词结束'];
+  const matches = findMiniMatches(rows, 'needle');
+  assert.deepEqual(matches, [
+    { row: 0, start: 6, end: 12 },
+    { row: 2, start: 0, end: 6 },
+    { row: 2, start: 11, end: 17 },
+  ]);
+  assert.deepEqual(findMiniMatches(rows, '关键词'), [{ row: 3, start: 2, end: 5 }]);
+  assert.deepEqual(findMiniMatches(rows, ''), []);
+  assert.deepEqual(findMiniMatches(rows, 'absent'), []);
+  const rowMatches = matches.filter((m) => m.row === 2);
+  const current = highlightMiniRow(rows[2]!, rowMatches, 1);
+  const other = highlightMiniRow(rows[2]!, rowMatches, 1);
+  assert.equal(stripVTControlCharacters(current), rows[2]);
+  assert.equal(visualWidth(stripVTControlCharacters(current)), visualWidth(rows[2]!));
+  assert.ok(other.includes('\x1b[4mNEEDLE\x1b[24m'), '非当前匹配下划线');
+  assert.ok(other.includes('\x1b[7mneedle\x1b[27m'), '当前匹配反色');
+  assert.equal(highlightMiniRow('plain', [], -1), 'plain');
+});
+
+test('openMiniExpansion：F3 查找输入增量匹配/Ctrl+N 下一个/Enter 阅读态/Esc 清除；Alt+R 切换 raw', async () => {
+  const frames: string[] = [];
+  const stdin = new EventEmitter() as unknown as {
+    emit(event: string, ...args: unknown[]): boolean;
+  };
+  const stdout = {
+    columns: 72,
+    rows: 8,
+    write: (chunk: string | Uint8Array) => {
+      frames.push(typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8'));
+      return true;
+    },
+    on: () => {},
+    off: () => {},
+    cork: () => {},
+    uncork: () => {},
+  };
+  const flush = async (): Promise<void> => { await new Promise((r) => setTimeout(r, 55)); };
+  let closed = 0;
+  let close: (() => void) | null = null;
+  try {
+    close = openMiniExpansion({
+      rows: () => ['\x1b[32malpha needle one\x1b[0m', 'beta', 'NEEDLE two needle'],
+      footer: () => ['footer'],
+      stdout: stdout as never,
+      stdin: stdin as never,
+      onClose: () => { closed += 1; },
+    });
+    const emit = (text: string, key: Record<string, unknown> = {}) => stdin.emit('keypress', text, key);
+    emit('', { name: 'f3' });
+    for (const ch of 'needle') emit(ch, { name: ch });
+    await flush();
+    const searchFrame = frames[frames.length - 1]!;
+    assert.ok(searchFrame.includes('Find: needle'), searchFrame);
+    assert.ok(searchFrame.includes('1/3'), searchFrame);
+    assert.ok(searchFrame.includes('enter accept'), searchFrame);
+    assert.ok(searchFrame.includes('\x1b[7m'), '当前匹配应反色高亮');
+    emit('', { name: 'n', ctrl: true }); await flush();
+    assert.ok(frames[frames.length - 1]!.includes('2/3'), frames[frames.length - 1]);
+    assert.ok(stripVTControlCharacters(frames[frames.length - 1]!).includes('NEEDLE two needle'));
+    emit('\r', { name: 'return' }); await flush();
+    const reading = frames[frames.length - 1]!;
+    assert.ok(reading.includes('F3 edit') && reading.includes('ctrl+n/p next/prev'), reading);
+    emit('', { name: 'escape' }); await flush();
+    assert.ok(!frames[frames.length - 1]!.includes('Find:'), 'Esc 先清除查找');
+    emit('', { name: 'r', meta: true }); await flush();
+    const rawFrame = frames[frames.length - 1]!;
+    assert.ok(rawFrame.includes('[raw]'), rawFrame);
+    assert.ok(rawFrame.includes('alpha needle one'));
+    assert.ok(!rawFrame.includes('\x1b[32m'), 'raw 模式去除原始 SGR 样式');
+    emit('', { name: 'r', meta: true }); await flush();
+    assert.ok(!frames[frames.length - 1]!.includes('[raw]'));
+    emit('', { name: 'f3' });
+    for (const ch of 'beta') emit(ch, { name: ch });
+    await flush();
+    assert.ok(frames[frames.length - 1]!.includes('1/1'));
+    emit('', { name: 'escape' }); await flush();
+    emit('', { name: 'escape' });
+    assert.equal(closed, 1);
+    const all = frames.join('');
+    assert.ok(all.includes('\x1b[?1049h') && all.includes('\x1b[?1049l'));
+  } finally {
+    close?.();
+  }
 });
 
 test('openMiniExpansion：Ctrl+C 与 q 直接收起视图且不转发给原监听器；miniExpandedRows 跨换行保留 dim 样式', () => {

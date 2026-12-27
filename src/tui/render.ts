@@ -66,8 +66,11 @@ import { ACCENT_BAR, CONTENT_PAD, contextPercent, displayOffsetToCharIndex, esti
 import { effortColor, hslToHex, isLightTheme, modeCycleColor, themeColor, themeFor, type TuiTheme } from './theme.js';
 import { SPINNER_FRAMES, pushLine, pushToast, type CmdSuggestion, type MentionSuggestion, type TuiState } from './state.js';
 import { movePaletteSelection } from './palette.js';
+import { buildCustomStatusLine } from './statusline.js';
+import { findBarText, selectionBarText } from './transcript.js';
 import { editPending } from './pending.js';
 import { inlineMathToText } from './markdown.js';
+import { buildAskResult } from '../tools/ask.js';
 import { visualWidth } from './width.js';
 import {
   abovePadCarrier,
@@ -131,6 +134,8 @@ export interface TuiSession {
    * 跳出主循环、落盘 autoMemory/session 后由入口统一 stop；未注册时回退直接退出）。
    */
   onExit?(cb: () => void): () => void;
+  /** 订阅终端焦点变化（OpenTUI renderer focus/blur 事件；终端 attention 通知用） */
+  onFocusChange?(cb: (focused: boolean) => void): () => void;
 }
 
 /** 按键事件（KeyEvent 的结构化子集，含阻止派发能力） */
@@ -167,6 +172,8 @@ export interface TuiTree {
   metaRow: BoxRenderable | null;
   /** 灰块外底行左侧：文件夹全路径（分支）——精简无图标；回答中也保持显示（loading 已移入模型行） */
   metaLeft: TextRenderable | null;
+  /** 自定义状态行（`tui.statusLine` 配置时使用；缺省隐藏，见 src/tui/statusline.ts） */
+  metaCustom?: TextRenderable | null;
   /** 灰块外底行弹性间隔（把右侧段推到行尾，与输入区右对齐） */
   metaSpacer: BoxRenderable | null;
   /** 灰块外底行右侧：上下文用量（迷你条 + `18.3K/128K (19%)`；无用量时隐藏） */
@@ -291,6 +298,7 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
   let footerLoad: TextRenderable | null = null;
   let metaRow: BoxRenderable | null = null;
   let metaLeft: TextRenderable | null = null;
+  let metaCustom: TextRenderable | null = null;
   let metaSpacer: BoxRenderable | null = null;
   let metaCtx: TextRenderable | null = null;
   /** 输入/输出 · 缓存（灰块外底行右侧、上下文用量左侧；随 metaRow 创建） */
@@ -436,6 +444,10 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
     metaLeft = new TextRenderable(ctx, { content: '', wrapMode: 'none' });
     metaLeft.fg = parseColor(theme.footerDim);
     metaRow.add(metaLeft);
+    metaCustom = new TextRenderable(ctx, { content: '', wrapMode: 'none' });
+    metaCustom.fg = parseColor(theme.footerDim);
+    metaCustom.visible = false;
+    metaRow.add(metaCustom);
     metaSpacer = new BoxRenderable(ctx, { flexDirection: 'row', flexGrow: 1 });
     metaRow.add(metaSpacer);
     // 输入/输出（`输入 X · 输出 Y`）+ 缓存（`缓存 N%`）：**在上下文用量左侧**——
@@ -692,6 +704,7 @@ export function mountTree(ctx: RenderContext, state: TuiState, opts?: { withInpu
     footerBox,
     metaRow,
     metaLeft,
+    metaCustom,
     metaSpacer,
     metaCtx,
     blueLine,
@@ -1204,6 +1217,42 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     ? { streamTokens: state.liveTokens, liveGenMs: state.liveGenMs }
     : null);
   const avgText = avg > 0 ? `· ${state.liveTokens > 0 && state.liveGenMs >= 300 ? '~' : ''}${avg} tok/s` : '';
+  // 可配置底部状态行（`tui.statusLine`）：自定义有序段渲染；未配置时走上面的固定布局。
+  if (tree.metaRow) {
+    if (state.statusLine !== null) {
+      const custom = buildCustomStatusLine(
+        state.statusLine,
+        {
+          directory: folderFull,
+          directoryShort: folderBase,
+          io: ioText,
+          cache: cacheText,
+          context: ctxText,
+          cost: costText,
+          model: modelText,
+          effort: state.reasoningEffort ?? '',
+          mode: state.planMode ? 'Plan' : 'Build',
+          rate: avg > 0 ? `${avg} tok/s` : '',
+        },
+        (width ?? 80) - 8
+      );
+      if (tree.metaCustom) {
+        tree.metaCustom.content = custom;
+        tree.metaCustom.fg = parseColor(theme.footerDim);
+        tree.metaCustom.visible = custom !== '';
+      }
+      for (const node of [tree.metaLeft, tree.footerIO, tree.footerCache, tree.metaCtx, tree.footerCost]) {
+        if (node) {
+          node.visible = false;
+          node.content = '';
+        }
+      }
+      if (custom === '') tree.metaRow.visible = false;
+    } else if (tree.metaCustom) {
+      tree.metaCustom.visible = false;
+      tree.metaCustom.content = '';
+    }
+  }
   // loading 段：`· ⠹ esc interrupt`（spinner 帧 accentBlue，其余 dim；整段仅会话进行中显示）
   const loadHint = t(state.language, 'footer.escInterrupt');
   const loadSpinner = SPINNER_FRAMES[Math.max(0, state.loadingIndex) % SPINNER_FRAMES.length];
@@ -1530,6 +1579,18 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
   // 单任务模式仅需 4 行——状态栏 2 + 内边距 2）
   tree.status.visible = hero ? state.shortcutPrefix : opts?.withInput ? height >= 11 : height >= 4;
   tree.status.content = state.status;
+  // OpenCode FindBar / 键盘选区提示：占用状态栏行（不遮输入框，按键由状态机消费）
+  if (state.find) {
+    tree.status.visible = true;
+    tree.status.content = findBarText(state);
+    tree.status.fg = parseColor(theme.accentBlue);
+  } else if (state.kbSelect) {
+    tree.status.visible = true;
+    tree.status.content = selectionBarText(state);
+    tree.status.fg = parseColor(theme.accentBlue);
+  } else if (state.rawMode && state.status) {
+    tree.status.content = `[RAW] ${state.status}`;
+  }
 
   // 联想/提及浮层（输入区同款风格）：扁平无边框 + 输入区同底色 + 左侧深灰竖线 ▍ +
   // 与输入区同宽（像输入区的上延）+ 标题行（Commands/esc）+
@@ -1870,7 +1931,8 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
     } else {
       // 文案自带 ✓/✕ 前缀（拖选复制 pushToast 的「✓ 已复制」）→ 剥掉，由图标格统一着色
       const text = toast.text.replace(/^[✓✕]\s*/, '');
-      const icon = toast.type === 'success' ? '✓' : toast.type === 'error' ? '✕' : '';
+      const categoryIcon: Record<string, string> = { permission: '⚠', question: '?', done: '✓', error: '✕', subagent: '↳', info: 'ℹ' };
+      const icon = toast.category ? (categoryIcon[toast.category] ?? '') : (toast.type === 'success' ? '✓' : toast.type === 'error' ? '✕' : '');
       const avail = Math.max(8, (width ?? 80) - 4); // 视口 - 右缘 1 - 根 padding 1 - 余量
       const iconW = icon ? visualWidth(icon) + 1 : 0; // 图标 + gap 1 列
       const textW = visualWidth(text);
@@ -1881,7 +1943,13 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       tree.toastIcon.content = icon;
       tree.toastIcon.visible = icon !== '';
       // 成功绿（diffAdd）/ 错误红（diffRem，深浅主题均为高对比红色语义）
-      tree.toastIcon.fg = parseColor(toast.type === 'success' ? theme.diffAdd : theme.diffRem);
+      const iconColor = toast.category === 'done' ? theme.diffAdd
+        : toast.category === 'error' ? theme.diffRem
+        : toast.category === 'permission' ? theme.diffRem
+        : toast.category === 'question' ? theme.accentBlue
+        : toast.category === 'subagent' ? theme.diffAdd
+        : toast.type === 'success' ? theme.diffAdd : toast.type === 'error' ? theme.diffRem : theme.footerDim;
+      tree.toastIcon.fg = parseColor(iconColor);
       tree.toastCell.visible = true;
       tree.toastCell.content = textW > avail - iconW ? text.slice(0, Math.max(0, fitCount(text, avail - iconW - 1))) + '…' : text;
       tree.toastCell.fg = parseColor(theme.footerDim);
@@ -1966,8 +2034,11 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       aRows.push({ text: ' ', style: {} }); // 顶部留白 1 行（同命令面板——空文本高度 0，单空格占位）
       const modeTag = a.multiple ? t(lang, 'ask.multiple') : t(lang, 'ask.single');
       const modeSuffix = `（${modeTag}）`;
+      const qCount = a.questions?.length ?? 1;
+      const qIdx = a.index ?? 0;
+      const progressPrefix = qCount > 1 ? `[${qIdx + 1}/${qCount}${a.header ? ` · ${a.header}` : ''}] ` : '';
       aRows.push({
-        text: `? ${fitAsk(a.question, Math.max(6, askInnerW - 2 - visualWidth(modeSuffix)))}${modeSuffix}`,
+        text: `? ${progressPrefix}${fitAsk(a.question, Math.max(6, askInnerW - 2 - visualWidth(modeSuffix) - visualWidth(progressPrefix)))}${modeSuffix}`,
         style: { fg: 'cyan', bold: true },
       });
       const optCols = Math.max(10, askInnerW - 6);
@@ -1977,7 +2048,9 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
       for (let i = window.top; i < window.end; i++) {
         const on = a.selected.has(i);
         const cur = a.cursor === i;
-        const label = `${i < 26 ? String.fromCharCode(65 + i) : i + 1}) ${fitAsk(a.options[i]!, Math.max(4, optCols - 4))}`;
+        const desc = a.optionDescriptions?.[i];
+        const rawOption = `${i < 26 ? String.fromCharCode(65 + i) : i + 1}) ${a.options[i]!}${desc ? ` — ${desc}` : ''}`;
+        const label = fitAsk(rawOption, Math.max(4, optCols - 4));
         optionRows.set(aRows.length, i);
         aRows.push({
           text: `${cur ? '›' : ' '} [${on ? 'x' : ' '}] ${label}`,
@@ -1996,8 +2069,9 @@ export function repaintTree(ctx: RenderContext, tree: TuiTree, state: TuiState, 
         text: `${customPrefix}${customText}${curCustom ? '▏' : ''}`,
         style: curCustom ? { fg: theme.accentBlue, bold: true } : customOn ? { bold: true } : { dim: true },
       });
-      aRows.push({ text: `✓ ${t(lang, 'ask.confirm')}（Enter）`, style: { fg: 'green', bold: true } });
-      aRows.push({ text: t(lang, 'ask.hint'), style: { dim: true } });
+      const confirmLabel = qCount > 1 && qIdx < qCount - 1 ? t(lang, 'ask.next') : t(lang, 'ask.confirm');
+      aRows.push({ text: `✓ ${confirmLabel}（Enter）`, style: { fg: 'green', bold: true } });
+      aRows.push({ text: t(lang, qCount > 1 ? 'ask.hintMulti' : 'ask.hint'), style: { dim: true } });
       // 每行按视觉宽截断后再右补齐铺满面板宽（CJK/英文长提示均不溢出）
       for (const r of aRows) r.text = padRowToWidth(fitAsk(r.text, askInnerW), askInnerW);
       for (let i = 0; i < tree.askCells.length; i++) {
@@ -2257,14 +2331,31 @@ export function handleTuiMouseEvent(
   // ⑥ 内容行按下建立拖选起点，松开无位移时触发文件链接 / 思考 / token / 工具卡片点击。
   if (e.type === 'down' && e.button === 0 && typeof e.y === 'number') {
     if (hitTestApproval(state, tree.approvalRect, e.y)) {
-      if (tree.approvalHintY !== null && e.y === tree.approvalHintY && typeof e.x === 'number') {
-        const hint = t(state.language, 'approval.hint');
-        const nIdx = hint.indexOf('[n]');
+      if (tree.approvalHintY !== null && e.y === tree.approvalHintY && typeof e.x === 'number' && tree.approvalHintY !== null) {
+        const hint = t(state.language, state.approval?.feedbackMode ? 'approval.feedbackHint' : 'approval.hint');
         // 根 paddingX(1) + 审批卡左侧边框与留白 '│ '(2) = 内容起始列 3
         const contentLeft = 3;
-        const splitX = nIdx >= 0 ? contentLeft + visualWidth(hint.slice(0, nIdx)) : Math.floor(width / 2);
-        if (e.x >= contentLeft && e.x < width - 1) {
-          state.approvalResolve?.(e.x < splitX);
+        if (!state.approval?.feedbackMode && e.x >= contentLeft && e.x < width - 1) {
+          const pos = (token: string): number => {
+            const idx = hint.indexOf(token);
+            return idx >= 0 ? contentLeft + visualWidth(hint.slice(0, idx)) : -1;
+          };
+          const yX = pos('[y]');
+          const aX = pos('[a]');
+          const nX = pos('[n]');
+          const dX = pos('[d]');
+          if (yX >= 0 && e.x >= yX && (aX < 0 || e.x < aX)) {
+            state.approvalResolve?.(true);
+          } else if (aX >= 0 && e.x >= aX && (nX < 0 || e.x < nX)) {
+            state.approvalResolve?.({ allow: true, remember: true });
+          } else if (nX >= 0 && e.x >= nX && (dX < 0 || e.x < dX)) {
+            state.approvalResolve?.(false);
+          } else if (dX >= 0 && e.x >= dX) {
+            if (state.approval) { state.approval.feedbackMode = true; state.approval.feedback = ''; }
+          } else if (nX >= 0) {
+            // 提示行左侧空位：沿用旧半区语义（[n] 左侧 = 允许本次，右侧 = 拒绝）
+            state.approvalResolve?.(e.x < nX);
+          }
         }
       }
       void paint();
@@ -2384,6 +2475,14 @@ export function onAskKeyPress(
   const ask = state.ask;
   if (!ask) return;
   const n = key.name ?? '';
+  // 多问题工作流：← 上一题（保留草稿），→ 下一题（同 Enter 推进/提交）
+  if ((n === 'left' || n === 'right') && ask.questions && ask.questions.length > 1) {
+    if (n === 'left') moveAskQuestion(state, -1);
+    else submitAsk(state);
+    key.preventDefault();
+    paint();
+    return;
+  }
   // ↑/↓：移动高亮光标（0..options.length，末位 = 自定义行）
   if (n === 'up' || n === 'down') {
     ask.cursor = n === 'up' ? Math.max(0, ask.cursor - 1) : Math.min(ask.options.length, ask.cursor + 1);
@@ -2449,18 +2548,80 @@ export function onAskKeyPress(
   key.preventDefault(); // 其余控制键也不进入主输入框或自定义文本。
 }
 
-/**
- * 组装并提交 ask 面板结果（Enter / 确认行点击共用）：勾选选项（按序）+ 自定义内容
- *（有内容）→ resolve；无任何勾选/内容时不提交（面板保持，提示用户先选择）。
- */
-export function submitAsk(state: TuiState): void {
-  const ask = state.ask;
-  if (!ask) return;
+/** 当前题已勾选/自定义的答案（按选项顺序 + 自定义文本） */
+function currentAskPicked(ask: NonNullable<TuiState['ask']>): { picked: string[]; custom: string } {
   const picked: string[] = [];
   for (const i of [...ask.selected].sort((a, b) => a - b)) picked.push(ask.options[i]!);
   const custom = ask.custom.trim();
   if (custom) picked.push(custom);
-  if (picked.length === 0) return; // 未选择任何内容 → 不提交（Enter 无操作）
+  return { picked, custom };
+}
+
+/** 把当前题字段切换为 questions[idx]（保留已收集 answers） */
+function loadAskQuestion(state: TuiState, idx: number, restoreAnswer?: string[]): void {
+  const ask = state.ask;
+  if (!ask?.questions) return;
+  const q = ask.questions[idx]!;
+  ask.index = idx;
+  ask.question = q.question;
+  ask.options = q.options.map((o) => o.label);
+  ask.optionDescriptions = q.options.map((o) => o.description);
+  ask.multiple = q.multiple;
+  ask.header = q.header;
+  ask.selected = new Set();
+  ask.custom = '';
+  ask.cursor = 0;
+  ask.top = 0;
+  if (restoreAnswer && restoreAnswer.length) {
+    const labelToIdx = new Map(ask.options.map((label, i) => [label, i]));
+    const extras: string[] = [];
+    for (const item of restoreAnswer) {
+      const i = labelToIdx.get(item);
+      if (i !== undefined) ask.selected.add(i);
+      else extras.push(item);
+    }
+    if (extras.length) ask.custom = extras.join('、');
+  }
+}
+
+/**
+ * 多问题工作流：切到上一题（先保存当前题草稿）或下一题。
+ */
+export function moveAskQuestion(state: TuiState, delta: -1 | 1): void {
+  const ask = state.ask;
+  if (!ask?.questions || ask.questions.length <= 1) return;
+  const idx = ask.index ?? 0;
+  const nextIdx = idx + delta;
+  if (nextIdx < 0 || nextIdx >= ask.questions.length) return;
+  const answers = (ask.answers ?? ask.questions.map(() => [])).map((a) => a.slice());
+  answers[idx] = currentAskPicked(ask).picked;
+  ask.answers = answers;
+  loadAskQuestion(state, nextIdx, answers[nextIdx]);
+}
+
+/**
+ * 组装并提交 ask 面板结果（Enter / 确认行点击共用）：
+ *  · 多问题：保存当前题答案；非最后一题推进到下一题（进度 1/N）；最后一题合并 answers 矩阵 resolve。
+ *  · 单题（旧版）：勾选选项（按序）+ 自定义内容 → resolve；无任何勾选/内容不提交。
+ */
+export function submitAsk(state: TuiState): void {
+  const ask = state.ask;
+  if (!ask) return;
+  const { picked, custom } = currentAskPicked(ask);
+  if (picked.length === 0 && !ask.batch) return; // 旧单题未选择任何内容 → 不提交
+  const questions = ask.questions && (ask.questions.length > 1 || ask.batch) ? ask.questions : null;
+  if (questions) {
+    const idx = ask.index ?? 0;
+    const answers = (ask.answers ?? questions.map(() => [])).map((a) => a.slice());
+    answers[idx] = picked;
+    ask.answers = answers;
+    if (idx < questions.length - 1) {
+      loadAskQuestion(state, idx + 1, answers[idx + 1]);
+      return;
+    }
+    state.askResolve?.(buildAskResult(questions, answers));
+    return;
+  }
   state.askResolve?.({
     choice: picked.join('、'),
     custom: custom.length > 0,
@@ -2470,23 +2631,73 @@ export function submitAsk(state: TuiState): void {
 
 /**
  * 工具审批卡片按键（安全护栏，导出供测试与 startTui 共用）：
- * 仅 `y` 批准，`n` / `Enter` / `Esc` 均安全拒绝（fail-safe，与 `[y] 批准 [n] 拒绝（Enter/Esc 同）` 一致）。
+ *  · y = 允许本次；a = 本会话记住（同工具+同摘要自动放行）；n/Enter/Esc = 拒绝；
+ *  · d = 拒绝并说明（卡片内独立输入缓冲，Enter 提交 feedback，Esc 返回审批卡）。
+ * 无按键时默认拒绝策略保持 fail-safe。
  */
 export function onApprovalKeyPress(key: TuiKey, state: TuiState, paint: () => void): void {
-  if (!state.approval) return;
-  if (key.name === 'y' && !key.ctrl && !key.meta && !key.super) {
+  const approval = state.approval;
+  if (!approval) return;
+  const n = key.name ?? '';
+  if (approval.feedbackMode) {
+    // 反馈输入模式：全部按键由卡片消费，不进主输入框
+    if (n === 'return' || n === 'kpenter' || n === 'linefeed') {
+      const fb = (approval.feedback || '').trim();
+      state.approvalKeyJustConsumed = true;
+      state.approvalResolve?.(fb ? { allow: false, feedback: fb } : false);
+      key.preventDefault();
+      paint();
+      return;
+    }
+    if (n === 'escape' || n === 'esc') {
+      state.approvalKeyJustConsumed = true;
+      approval.feedbackMode = false;
+      approval.feedback = '';
+      key.preventDefault();
+      paint();
+      return;
+    }
+    if (n === 'backspace' || n === 'delete') {
+      approval.feedback = [...(approval.feedback || '')].slice(0, -1).join('');
+      key.preventDefault();
+      paint();
+      return;
+    }
+    if (n === 'space') {
+      approval.feedback = (approval.feedback || '') + ' ';
+      key.preventDefault();
+      paint();
+      return;
+    }
+    const seq = key.sequence ?? '';
+    if (seq.length > 0 && !/[\u0000-\u001f\u007f-\u009f]/u.test(seq) && !key.ctrl && !key.meta && !key.super && !key.option) {
+      approval.feedback = (approval.feedback || '') + seq;
+    }
+    key.preventDefault();
+    paint();
+    return;
+  }
+  if (n === 'y' && !key.ctrl && !key.meta && !key.super) {
     state.approvalResolve?.(true);
+  } else if (n === 'a' && !key.ctrl && !key.meta && !key.super) {
+    state.approvalResolve?.({ allow: true, remember: true });
+  } else if (n === 'd' && !key.ctrl && !key.meta && !key.super) {
+    approval.feedbackMode = true;
+    approval.feedback = '';
+    key.preventDefault();
+    paint();
+    return;
   } else if (
-    key.name === 'n' ||
-    key.name === 'return' ||
-    key.name === 'kpenter' ||
-    key.name === 'linefeed' ||
-    key.name === 'escape' ||
-    key.name === 'esc'
+    n === 'n' ||
+    n === 'return' ||
+    n === 'kpenter' ||
+    n === 'linefeed' ||
+    n === 'escape' ||
+    n === 'esc'
   ) {
     // Esc 记录「已被审批消费」：interactive 的 Esc=取消运行分支据此跳过取消
     // （拒绝审批 ≠ 取消对话；审批 handler 先于 interactive 订阅执行）
-    state.approvalKeyJustConsumed = key.name === 'escape' || key.name === 'esc';
+    state.approvalKeyJustConsumed = n === 'escape' || n === 'esc';
     state.approvalResolve?.(false);
   }
   key.preventDefault(); // 消费按键不进入输入框（并行审批串行排队）
@@ -2727,6 +2938,25 @@ export async function startTui(state: TuiState, opts?: { withInput?: boolean }):
       renderer.keyInput.on('keypress', handler);
       const unsub = () => {
         renderer.keyInput.off('keypress', handler);
+      };
+      keyUnsubs.add(unsub);
+      return () => {
+        keyUnsubs.delete(unsub);
+        unsub();
+      };
+    },
+    onFocusChange: (cb) => {
+      const onFocus = () => cb(true);
+      const onBlur = () => cb(false);
+      const r = renderer as unknown as {
+        on(ev: string, fn: () => void): void;
+        off(ev: string, fn: () => void): void;
+      };
+      r.on('focus', onFocus);
+      r.on('blur', onBlur);
+      const unsub = () => {
+        r.off('focus', onFocus);
+        r.off('blur', onBlur);
       };
       keyUnsubs.add(unsub);
       return () => {

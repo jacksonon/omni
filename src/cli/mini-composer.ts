@@ -17,24 +17,139 @@ export interface MiniComposerStatus {
   estimated?: boolean;
   running: boolean;
   plan: boolean;
+  /** mini 状态行扩展数据（Codex status_line 项数据源；由 interactive provider 注入） */
+  cwd?: string;
+  gitBranch?: string | null;
+  permission?: string;
+  version?: string;
+  inputTokens?: number;
+  outputTokens?: number;
+  costUsd?: number;
+  sessionId?: string;
+  taskProgress?: string;
+  /** 配置 `mini.statusLine` 有序项（缺省 DEFAULT_MINI_STATUS_ITEMS；空数组隐藏状态行） */
+  statusLineItems?: string[];
 }
+
+/** Codex `status_line` 对等项（id 与 Codex 序列化名一致；`status`/`plan-mode` 为 Omni 扩展） */
+export const MINI_STATUS_ITEMS: { id: string; label: string; labelEn: string }[] = [
+  { id: 'model-with-reasoning', label: '模型 + 思考级别', labelEn: 'Model with reasoning' },
+  { id: 'model', label: '模型名', labelEn: 'Model name' },
+  { id: 'reasoning', label: '思考级别', labelEn: 'Reasoning' },
+  { id: 'context-window-size', label: '上下文窗口大小', labelEn: 'Context window size' },
+  { id: 'context-remaining', label: '上下文剩余百分比', labelEn: 'Context remaining' },
+  { id: 'context-used', label: '上下文已用百分比', labelEn: 'Context used' },
+  { id: 'used-tokens', label: '会话总 token', labelEn: 'Used tokens' },
+  { id: 'total-input-tokens', label: '输入 token', labelEn: 'Total input tokens' },
+  { id: 'total-output-tokens', label: '输出 token', labelEn: 'Total output tokens' },
+  { id: 'current-dir', label: '当前目录', labelEn: 'Current directory' },
+  { id: 'project-name', label: '项目名', labelEn: 'Project name' },
+  { id: 'git-branch', label: 'Git 分支', labelEn: 'Git branch' },
+  { id: 'status', label: '运行状态', labelEn: 'Run state' },
+  { id: 'permissions', label: '权限档位', labelEn: 'Permissions' },
+  { id: 'version', label: '版本号', labelEn: 'Version' },
+  { id: 'estimated-thread-cost', label: '会话成本估算', labelEn: 'Estimated cost' },
+  { id: 'session-id', label: '会话 ID', labelEn: 'Session ID' },
+  { id: 'task-progress', label: '任务进度', labelEn: 'Task progress' },
+  { id: 'plan-mode', label: '计划模式标记', labelEn: 'Plan mode' },
+];
+
+/** 缺省项 = 原 mini 固定状态行（model+effort · window · Context left · Plan · Working/Ready） */
+export const DEFAULT_MINI_STATUS_ITEMS = [
+  'model-with-reasoning',
+  'context-window-size',
+  'context-remaining',
+  'plan-mode',
+  'run-state',
+];
 
 type StatusSegKind = 'model' | 'muted' | 'warn' | 'danger' | 'plan' | 'working' | 'ready';
 
+/** 纯函数：按 statusLineItems 生成 Codex 风格状态段（空文本项隐藏） */
+export function miniStatusSegments(status: MiniComposerStatus): Array<{ text: string; kind: StatusSegKind }> {
+  const items = status.statusLineItems ?? DEFAULT_MINI_STATUS_ITEMS;
+  const segments: Array<{ text: string; kind: StatusSegKind }> = [];
+  const add = (text: string, kind: StatusSegKind): void => {
+    if (text) segments.push({ text, kind });
+  };
+  for (const raw of items) {
+    const id = raw === 'run-state' ? 'status' : raw;
+    switch (id) {
+      case 'model':
+        add(status.model, 'model');
+        break;
+      case 'model-with-reasoning':
+        add(status.model + (status.effort ? ` ${status.effort}` : ''), 'model');
+        break;
+      case 'reasoning':
+        add(status.effort ?? '', 'muted');
+        break;
+      case 'context-window-size':
+        add(status.contextLimit ? `${formatTokenCount(status.contextLimit)} window` : '', 'muted');
+        break;
+      case 'context-remaining':
+        if (status.contextLimit && status.contextUsed !== undefined) {
+          const left = Math.max(0, Math.min(100, Math.round((1 - status.contextUsed / status.contextLimit) * 100)));
+          add(`Context ${status.estimated ? '~' : ''}${left}% left`, left < 10 ? 'danger' : left < 25 ? 'warn' : 'muted');
+        }
+        break;
+      case 'context-used':
+        if (status.contextLimit && status.contextUsed !== undefined) {
+          const used = Math.max(0, Math.min(100, Math.round((status.contextUsed / status.contextLimit) * 100)));
+          add(`Context ${status.estimated ? '~' : ''}${used}% used`, used >= 90 ? 'danger' : used >= 75 ? 'warn' : 'muted');
+        }
+        break;
+      case 'used-tokens': {
+        const total = (status.inputTokens ?? 0) + (status.outputTokens ?? 0);
+        add(total > 0 ? `${formatTokenCount(total)} tokens` : '', 'muted');
+        break;
+      }
+      case 'total-input-tokens':
+        add((status.inputTokens ?? 0) > 0 ? `In ${formatTokenCount(status.inputTokens!)}` : '', 'muted');
+        break;
+      case 'total-output-tokens':
+        add((status.outputTokens ?? 0) > 0 ? `Out ${formatTokenCount(status.outputTokens!)}` : '', 'muted');
+        break;
+      case 'current-dir':
+        add(status.cwd ?? '', 'muted');
+        break;
+      case 'project-name':
+        add(status.cwd ? status.cwd.split('/').filter(Boolean).pop() ?? '/' : '', 'muted');
+        break;
+      case 'git-branch':
+        add(status.gitBranch ?? '', 'muted');
+        break;
+      case 'status':
+        add(status.running ? 'Working' : 'Ready', status.running ? 'working' : 'ready');
+        break;
+      case 'permissions':
+        add(status.permission ?? '', 'muted');
+        break;
+      case 'version':
+        add(status.version ? `v${status.version}` : '', 'muted');
+        break;
+      case 'estimated-thread-cost':
+        add((status.costUsd ?? 0) > 0 ? `$${status.costUsd!.toFixed(4)}` : '', 'muted');
+        break;
+      case 'session-id':
+        add(status.sessionId ?? '', 'muted');
+        break;
+      case 'task-progress':
+        add(status.taskProgress ?? '', 'muted');
+        break;
+      case 'plan-mode':
+        if (status.plan) add('Plan', 'plan');
+        break;
+      default:
+        break;
+    }
+  }
+  return segments;
+}
+
 export function miniComposerStatus(status: MiniComposerStatus, width: number): string {
-  const segments: Array<{ text: string; kind: StatusSegKind }> = [
-    { text: status.model + (status.effort ? ` ${status.effort}` : ''), kind: 'model' },
-  ];
-  if (status.contextLimit) {
-    segments.push({ text: `${formatTokenCount(status.contextLimit)} window`, kind: 'muted' });
-  }
-  if (status.contextLimit && status.contextUsed !== undefined) {
-    const left = Math.max(0, Math.min(100, Math.round((1 - status.contextUsed / status.contextLimit) * 100)));
-    const kind: StatusSegKind = left < 10 ? 'danger' : left < 25 ? 'warn' : 'muted';
-    segments.push({ text: `Context ${status.estimated ? '~' : ''}${left}% left`, kind });
-  }
-  if (status.plan) segments.push({ text: 'Plan', kind: 'plan' });
-  segments.push({ text: status.running ? 'Working' : 'Ready', kind: status.running ? 'working' : 'ready' });
+  const segments = miniStatusSegments(status);
+  if (segments.length === 0) return '';
   const maxW = Math.max(1, width - 1);
   // 窄屏优先保留模型与运行状态，超长模型名按显示列裁剪（全部在纯文本阶段完成，避免截断 ANSI）。
   while (segments.length > 2 && visualWidth(`  ${segments.map(s => s.text).join(' · ')}`) > maxW) {

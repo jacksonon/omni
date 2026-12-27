@@ -230,22 +230,24 @@ export function createWebSearchTool(apiKey?: string, opts?: { preferDdg?: boolea
     description:
       '搜索标题/URL/摘要。编程优先路由：查 npm 包→npm registry、GitHub 仓库→GitHub API（均免 key），' +
       '通用网页→DuckDuckGo（或已配的 Brave key）。适用于查最新信息、文档、包、仓库、报错等。' +
-      '返回的每条含 URL，需完整内容再用 web_fetch 抓取。',
+      '返回的每条含 URL，需完整内容再用 web_fetch 抓取。deep=true 为深度搜索模式（默认返回 8 条结果，前端显示为深度搜索时间线「搜索到 N 个网页」）。',
     parameters: {
       type: 'object',
       properties: {
         query: { type: 'string', description: '搜索关键词（查包用包名，如 "lodash"；查仓库用仓库名/意图）' },
-        count: { type: 'number', description: `返回结果条数（默认 ${WEB_SEARCH_DEFAULT_COUNT}，最大 ${WEB_SEARCH_MAX_COUNT}）` },
+        count: { type: 'number', description: `返回结果条数（默认 ${WEB_SEARCH_DEFAULT_COUNT}，深度搜索默认 8，最大 ${WEB_SEARCH_MAX_COUNT}）` },
         site: { type: 'string', description: '限定站点/源：填 "github" 强制走 GitHub、"npmjs" 或 "npm" 强制走 npm；否则自动路由' },
+        deep: { type: 'boolean', description: '深度搜索模式（DeepSeek deep_search 对等）：默认返回更多结果，前端标记为 deep_search 时间线步骤' },
       },
       required: ['query'],
     },
     async execute(args) {
       const query = typeof args.query === 'string' ? args.query.trim() : '';
       if (!query) return '错误：缺少搜索关键词 query';
+      const deep = args.deep === true;
       const count = Math.min(
         WEB_SEARCH_MAX_COUNT,
-        Math.max(1, Math.floor(Number(args.count) || WEB_SEARCH_DEFAULT_COUNT))
+        Math.max(1, Math.floor(Number(args.count) || (deep ? 8 : WEB_SEARCH_DEFAULT_COUNT)))
       );
       const site = typeof args.site === 'string' ? args.site.trim() : '';
       let route = classifySearch(query, site);

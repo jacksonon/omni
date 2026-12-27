@@ -1,4 +1,5 @@
 import { ENABLE_MINI_KEYBOARD, DISABLE_MINI_KEYBOARD, installMiniKeyNormalizer } from './mini-input.js';
+import { installClipboardImagePaste } from './clipboard-image.js';
 /**
  * omni mini：纯终端 CLI 模式（Codex CLI 形态）。
  *
@@ -92,6 +93,7 @@ export async function runMiniInteractive(
   process.once('exit', restoreKeyboard);
   const uninstall = installToolExpansion(() => out);
   const uninstallEditor = installExternalEditor(() => out);
+  const uninstallPaste = installClipboardImagePaste(process.stdin as unknown as NodeJS.EventEmitter & { isTTY?: boolean }, () => out, runOpts);
   // 交互模式：渲染层据此擦掉 readline 回显的输入行（避免输入显示两遍）
   if (out instanceof MiniOutput) out.markInteractive();
   try {
@@ -107,6 +109,7 @@ export async function runMiniInteractive(
   } finally {
     uninstall();
     uninstallEditor();
+    uninstallPaste();
     restoreKeyboard();
     uninstallKeys();
     process.off('exit', restoreKeyboard);

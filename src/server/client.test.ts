@@ -221,3 +221,40 @@ test('resolved interaction only dismisses its own UI while a following question 
     assert.equal(h.posts.filter(post => post.path.endsWith('/ask')).length, 0);
   } finally { await h.close(); }
 });
+
+test('remote multi-question ask uses askQuestions and posts answers matrix; approval remember flag forwarded', async () => {
+  const h = await harness((emit) => {
+    emit('approval.request', { approvalId: 'a-rem', tool: 'write_file', summary: 'w', reason: 'r' });
+    emit('ask.request', {
+      askId: 'q-multi',
+      question: 'Q1?',
+      options: ['A', 'B'],
+      questions: [
+        { question: 'Q1?', header: 'H1', options: [{ label: 'A', description: 'a' }, { label: 'B' }], multiple: false },
+        { question: 'Q2?', header: 'H2', options: [{ label: 'C' }, { label: 'D' }], multiple: true },
+      ],
+    });
+    setTimeout(() => emit('run.end', { reason: 'completed' }), 40);
+  });
+  let seenQuestions: any = null;
+  const ui: Output = {
+    ...output([]),
+    requestApproval: async () => ({ allow: true, remember: true }),
+    askQuestions: async (questions) => {
+      seenQuestions = questions;
+      return { choice: 'A、C、D', custom: false, choices: ['A', 'C', 'D'], answers: [['A'], ['C', 'D']] };
+    },
+  };
+  try {
+    await h.session.start(ui);
+    await h.session.run('multi');
+    assert.equal(seenQuestions?.length, 2);
+    assert.equal(seenQuestions?.[0]?.header, 'H1');
+    const approvalPost = h.posts.find((p) => p.path.endsWith('/approval'));
+    assert.equal(approvalPost?.body.allow, true);
+    assert.equal(approvalPost?.body.remember, true);
+    const askPost = h.posts.find((p) => p.path.endsWith('/ask'));
+    assert.deepEqual(askPost?.body.answers, [['A'], ['C', 'D']]);
+    assert.deepEqual(askPost?.body.choices, ['A', 'C', 'D']);
+  } finally { await h.close(); }
+});

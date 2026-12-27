@@ -4,13 +4,15 @@
 import type { ContextOptions } from './context.js';
 import type { EventRecorder } from './events.js';
 import type { HookRunner } from '../hooks/index.js';
-import type { ApprovalRequest, PermissionTier } from '../safety/index.js';
+import type { ApprovalRequest, ApprovalResponse, PermissionTier } from '../safety/index.js';
 import type { Tool } from '../tools/index.js';
-import type { AskResult } from '../tools/ask.js';
+import type { AskQuestion, AskResult } from '../tools/ask.js';
 import type { UndoStack } from '../tools/undo.js';
 
 export interface RunOptions {
   tools: Tool[];
+  /** 会话级工作目录（Web 多会话/worktree 独立绑定；缺省 process.cwd()） */
+  cwd?: string;
   /** 共享 server 客户端；终端只管理输入和渲染，不执行本地工具或写会话。 */
   remote?: import('../server/client.js').ServerSession;
   /** 是否把模型的思考与工具调用过程实时打印到终端 */
@@ -19,6 +21,13 @@ export interface RunOptions {
   maxSteps?: number;
   /** 是否在终端展示思考过程（默认 true；关闭后仍会捕获并落盘 .omni/last-thinking.md） */
   showThinking?: boolean;
+  /** 智能搜索开关（DeepSeek Web「智能搜索」对等，默认 true）：false 时不向模型暴露 web_search */
+  webSearch?: boolean;
+  /** 继续生成（DeepSeek chat-demo `continueReply` 对等）：已有回答前缀作为末尾 assistant
+   *  消息发给模型，仅把新生成的续写拼接到原回复（历史/持久化合并为同一条 assistant）。 */
+  continuePrefix?: string;
+  /** 模型流内自带的会话标题（DeepSeek `message_delta.title` 对等；Web 首轮空标题时落盘）。 */
+  onSuggestedTitle?: (title: string) => void;
   /** 安全护栏：权限分级（缺省 full = 直通，兼容旧调用） */
   permission?: PermissionTier;
   /** 工作区信任（attachRuntime 设置；false = 未信任目录，只读降级 + 跳过项目级配置） */
@@ -37,12 +46,14 @@ export interface RunOptions {
    * 安全护栏：工具审批回调（console readline / TUI 审批卡片；由入口注入）。
    * 缺省 = 拒绝（fail-safe）——未接入审批 UI 的环境不会静默放行危险操作。
    */
-  requestApproval?: (req: ApprovalRequest) => Promise<boolean> | boolean;
+  requestApproval?: (req: ApprovalRequest) => Promise<ApprovalResponse> | ApprovalResponse;
   /**
    * 向用户提问（ask_user 工具回调；console readline / TUI 选项面板；由入口注入）。
    * 返回 null = 用户取消（Esc / 非交互无法询问）——模型据此自行决定继续。
    */
-  askUser?: (question: string, options: string[]) => Promise<AskResult | null>;
+  askUser?: (question: string, options: string[], multiple?: boolean) => Promise<AskResult | null>;
+  /** 多问题批量提问回调（与 Output.askQuestions 一致；缺省由入口回退逐题 askUser） */
+  askQuestions?: (questions: AskQuestion[]) => Promise<AskResult | null>;
   /** 上下文管理：相关文件预载 + 长对话摘要压缩（由入口按配置注入；缺省 = 关闭） */
   context?: ContextOptions;
   /**
@@ -162,6 +173,8 @@ export interface RunOptions {
    * 读当前模型运行时，/model 切换不 stale）。
    */
   mcpHandlers?: import('../tools/mcp.js').McpServerRequestHandlers;
+  /** MCP 服务器通知钩子（automation event trigger 自动订阅；由 Web/TUI 运行器按当前执行器设置） */
+  onMcpNotify?: (serverName: string, method: string, params: Record<string, unknown>) => void;
   /**
    * Hooks 生命周期自动化运行器（入口 attachRuntime 按配置创建）：
    * loop 在工具调用前（PreToolUse）/后（PostToolUse）、回合结束（Stop）触发；

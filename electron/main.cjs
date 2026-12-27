@@ -35,6 +35,7 @@ let clipboardShortcutRegistered = false;
 let status = null;
 let recentSessions = [];
 let pendingCount = 0;
+let rendererBadge = 0;
 let connected = false;
 let workspaceDraft = null, workspaceDraftTimer = null, capturing = false;
 let pollTimer, polling = false, observed = false;
@@ -125,7 +126,7 @@ async function openSession(sessionId, scope) {
 }
 function notify(title, body, sessionId, scope = connection && { url: connection.url, cwd: workspace }) {
   if (!settings.notifications || !Notification.isSupported() || [mainWindow, petChatWindow].some(win => win?.isVisible() && win?.isFocused())) return;
-  const note = new Notification({ title, body, icon: path.join(__dirname, 'icon.png'), silent: true });
+  const note = new Notification({ title, body, icon: path.join(__dirname, 'icon.png'), silent: !settings.sound });
   heldNotifications.add(note);
   note.on('click', () => {
     const petTask = petChatSession?.id === sessionId && petChatSession.url === scope?.url;
@@ -372,7 +373,19 @@ function trayStatus() {
   if (status?.running) return `执行中 · ${status.runningSessions?.length || 1}`;
   return '就绪';
 }
+/** 原生任务栏/程序坞徽标：合并托盘跨工作区待处理数与 renderer setBadge 上报的未读数 */
+function applyBadge() {
+  const total = Math.max(rendererBadge, pendingCount);
+  try { app.setBadgeCount?.(total); } catch { /* 平台不支持 */ }
+  try {
+    if (mainWindow && !mainWindow.isDestroyed() && typeof mainWindow.setOverlayIcon === 'function') {
+      const icon = total > 0 ? nativeImage.createFromPath(path.join(__dirname, 'icon.png')) : null;
+      mainWindow.setOverlayIcon(icon, total > 0 ? `${total} 条未读` : '');
+    }
+  } catch { /* Windows 任务栏覆盖图标不可用 */ }
+}
 function updateTray() {
+  applyBadge();
   if (!tray || tray.isDestroyed()) return;
   tray.setToolTip(`Omni · ${trayStatus()}${shortcutRegistered ? ` · ${settings.shortcut}` : ' · 快捷键不可用'}`);
   if (process.platform === 'darwin') tray.setTitle(pendingCount ? '•' : status?.running ? '·' : '');
@@ -429,7 +442,7 @@ function setLogin(enabled) {
   } else app.setLoginItemSettings({ openAtLogin: enabled, ...(process.platform === 'win32' ? { path: process.execPath, args: ['--bot', '--hidden'], enabled } : {}) });
 }
 function desktopInfo() {
-  return { bot: botMode, compact: botMode && botCompact, shortcut: settings.shortcut, shortcutRegistered, clipboardShortcut: settings.clipboardShortcut, clipboardShortcutRegistered, openAtLogin: loginEnabled(), loginSupported: app.isPackaged, notifications: settings.notifications, petEnabled: settings.petEnabled, platform: process.platform, connected };
+  return { bot: botMode, compact: botMode && botCompact, shortcut: settings.shortcut, shortcutRegistered, clipboardShortcut: settings.clipboardShortcut, clipboardShortcutRegistered, openAtLogin: loginEnabled(), loginSupported: app.isPackaged, notifications: settings.notifications, sound: settings.sound, petEnabled: settings.petEnabled, platform: process.platform, connected };
 }
 async function setBotSettings(input) {
   if (!input || typeof input !== 'object') throw new Error('设置格式无效');
@@ -437,6 +450,7 @@ async function setBotSettings(input) {
   // 先验证全部字段，避免后续字段非法时已占用新快捷键。
   if (input.openAtLogin !== undefined && typeof input.openAtLogin !== 'boolean') throw new Error('自启设置无效');
   if (input.notifications !== undefined && typeof input.notifications !== 'boolean') throw new Error('通知设置无效');
+  if (input.sound !== undefined && typeof input.sound !== 'boolean') throw new Error('提示音设置无效');
   if (input.shortcut !== undefined && (typeof input.shortcut !== 'string' || !input.shortcut.trim() || input.shortcut.length > 120)) throw new Error('请输入有效的快捷键，如 CommandOrControl+Shift+Space。');
   if (input.clipboardShortcut !== undefined && (typeof input.clipboardShortcut !== 'string' || !input.clipboardShortcut.trim() || input.clipboardShortcut.length > 120)) throw new Error('请输入有效的剪贴板快捷键，如 CommandOrControl+Alt+Space。');
   if ((input.shortcut?.trim() || next.shortcut) === (input.clipboardShortcut?.trim() || next.clipboardShortcut)) throw new Error('唤起和剪贴板快捷键需要使用不同组合。');
@@ -464,6 +478,9 @@ async function setBotSettings(input) {
   }
   if (input.notifications !== undefined) {
     next.notifications = input.notifications;
+  }
+  if (input.sound !== undefined) {
+    next.sound = input.sound;
   }
   saveSettings(next); settings = next; updateTray(); return desktopInfo();
   } catch (err) {
@@ -653,6 +670,13 @@ function installIPC() {
   const handle = (name, fn) => ipcMain.handle(name, (event, ...args) => { assertSender(event); return fn(...args); });
   handle('omni:pick-directory', pickDir); handle('omni:desktop-info', desktopInfo); handle('omni:bot-settings', setBotSettings);
   handle('omni:pet-enable', setPetEnabled);
+  const setNativeBadge = (count) => {
+    if (typeof count !== 'number' || !Number.isFinite(count) || count < 0 || count > 999) throw new Error('徽标数量无效');
+    rendererBadge = Math.floor(count);
+    applyBadge();
+    return { badge: Math.max(rendererBadge, pendingCount) };
+  };
+  handle('omni:set-badge', setNativeBadge);
   ipcMain.handle('omni:pet-chat', async (event, action, input) => {
     const win = petChatWindow;
     if (!win || event.sender !== win.webContents || event.senderFrame !== win.webContents.mainFrame || !isTrustedPage(event.senderFrame.url, connection.serverUrl)) throw new Error('不受信任的宠物对话请求');
@@ -667,6 +691,7 @@ function installIPC() {
     if (action === 'capture-screen') return captureScreen(win);
     if (action === 'expand' || action === 'compact') return;
     if (action === 'pet-enable') return setPetEnabled(input);
+    if (action === 'set-badge') return setNativeBadge(input);
     if (action === 'bot-settings') return setBotSettings(input);
     if (action === 'pick-directory') {
       const choice = await dialog.showOpenDialog(win, { title: '选择工作目录', defaultPath: workspace, properties: ['openDirectory', 'createDirectory'] });

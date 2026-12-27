@@ -93,25 +93,47 @@ export async function ensureSharedServer(options: SharedServerOptions = {}): Pro
     const found = await probeSharedServer(readServerRecord());
     if (found) return workspaceConnection(found, options);
     const cmd = options.command ?? resolveServerCommand();
-    const log = openSync(path.join(runtimeDir(), 'server.log'), 'a', 0o600);
-    let spawnError: Error | undefined;
-    let exited: number | null | undefined;
-    try {
-      const child = spawn(cmd.executable, [...cmd.args, 'server', '_run', '--port', String(options.port ?? (Number(process.env.OMNI_WEB_PORT) || 3080))], {
-        cwd: canonicalWorkspace(options.cwd ?? process.cwd()), detached: true, windowsHide: true,
-        stdio: ['ignore', log, log], env: { ...process.env, OMNI_DEBUG: '', OMNI_SERVER_RUNTIME_DIR: runtimeDir() },
-      });
-      child.once('error', (error) => { spawnError = error; });
-      child.once('exit', (code) => { exited = code; });
-      child.unref();
-    } finally { closeSync(log); }
-    while (Date.now() < deadline) {
-      if (spawnError) throw spawnError;
-      const record = await probeSharedServer(readServerRecord());
-      if (record) return workspaceConnection(record, options);
-      if (exited !== undefined) throw new Error(`共享服务启动失败（退出码 ${exited}）；请检查端口是否被其它程序占用。日志：${path.join(runtimeDir(), 'server.log')}`);
-      await delay(100);
+    const requestedPort = options.port ?? (Number(process.env.OMNI_WEB_PORT) || 3080);
+    const logPath = path.join(runtimeDir(), 'server.log');
+    /**
+     * 启动一次 broker 并等它写 server.json。端口冲突（EADDRINUSE）时 broker
+     * 会立即退出；调用方据 exited 决定是否用系统分配端口重试，避免 3080 被
+     * dev:web/其它程序占用时整个共享服务不可用。
+     */
+    const launch = async (port: number): Promise<{ record?: ServerRecord; spawnError?: Error; exited?: number | null }> => {
+      const log = openSync(logPath, 'a', 0o600);
+      let spawnError: Error | undefined;
+      let exited: number | null | undefined;
+      try {
+        const child = spawn(cmd.executable, [...cmd.args, 'server', '_run', '--port', String(port)], {
+          cwd: canonicalWorkspace(options.cwd ?? process.cwd()), detached: true, windowsHide: true,
+          stdio: ['ignore', log, log], env: { ...process.env, OMNI_DEBUG: '', OMNI_SERVER_RUNTIME_DIR: runtimeDir() },
+        });
+        child.once('error', (error) => { spawnError = error; });
+        child.once('exit', (code) => { exited = code; });
+        child.unref();
+      } finally { closeSync(log); }
+      while (Date.now() < deadline) {
+        if (spawnError) return { spawnError };
+        const record = await probeSharedServer(readServerRecord());
+        if (record) return { record };
+        if (exited !== undefined) return { exited };
+        await delay(100);
+      }
+      return { exited };
+    };
+
+    let launched = await launch(requestedPort);
+    // 固定端口被其它进程（例如 --local 的 dev:web）占用：自动退回 OS 分配端口，
+    // 实际端口写进 server.json，客户端仍通过发现记录连接同一个 broker。
+    if (!launched.record && !launched.spawnError && launched.exited !== undefined && requestedPort !== 0) {
+      launched = await launch(0);
     }
-    throw new Error(`共享服务启动超时；日志：${path.join(runtimeDir(), 'server.log')}`);
+    if (launched.spawnError) throw launched.spawnError;
+    if (launched.record) return workspaceConnection(launched.record, options);
+    if (launched.exited !== undefined) {
+      throw new Error(`共享服务启动失败（退出码 ${launched.exited}）；请检查端口是否被其它程序占用。日志：${logPath}`);
+    }
+    throw new Error(`共享服务启动超时；日志：${logPath}`);
   } finally { rmSync(lockPath, { force: true }); }
 }

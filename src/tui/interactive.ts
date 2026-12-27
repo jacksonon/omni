@@ -1,3 +1,4 @@
+import { copyTextToClipboard } from '../ui.js';
 import { requestGeneration } from '../output/token-rate.js';
 import { runRemoteCommand, remoteAttachments } from '../server/terminal.js';
 import { syncRemoteTuiState } from './remote-state.js';
@@ -19,8 +20,11 @@ import { syncRemoteTuiState } from './remote-state.js';
 import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import type { TextareaRenderable } from '@opentui/core';
+import path from 'node:path';
 import { createClient, type ModelEndpoint } from '../client.js';
-import { prepareContext } from '../agent/context.js';
+import { createLocalAutomationScheduler } from './local-automations.js';
+import { createTerminalAttention } from '../output/terminal-notify.js';
+import { prepareContext, userMessageWithImages, MAX_IMAGE_FILES } from '../agent/context.js';
 import { runAgent } from '../agent/loop.js';
 import { maybeWriteGlobalMemory, maybeWriteProjectMemory } from '../agent/memory.js';
 import { appendSessionMessages, createSession, finalizeSession, findSessionById, loadSession, persistableMessages, removeEmptySession, sessionIdFromPath } from '../agent/session.js';
@@ -29,12 +33,16 @@ import { generateSessionTitle } from '../agent/title.js';
 import type { RunOptions } from '../agent/types.js';
 import { EventRecorder } from '../agent/events.js';
 import { closeMcpClients, discoverMcpServers, buildMcpTools, mcpInstructionsMessage, type McpServerConfig } from '../tools/mcp.js';
-import { setTerminalTitle } from '../ui.js';
 import { resolveContextLimit } from '../config/model-context.js';
 import { applyContextLimitChoice, createCommandPalette, filterTuiCommandPanelLines, handleMenuKey, mcpServerDetailLines, pushSkillShow, runCommand as runLocalCommand, scheduleCmdPanelAutoClose, taskDetailLines, type TuiCommandContext } from './commands.js';
-import { matchShortcutKey } from './shortcuts.js';
-import { handlePaletteKey, isPaletteToggleKey, type PaletteEntry } from './palette.js';
-import { persistLanguageToConfig, persistModelDefaultToConfig, persistReasoningEffortToConfig, persistVariantToConfig } from '../config/write.js';
+import { handlePaletteKey, type PaletteEntry } from './palette.js';
+import { actionLabel, keyEventToChord, keybindConfigValue, matchKeymap, resolveKeymap, validateKeybind, withKeybindOverride } from './keymap.js';
+import { copySelection, enterSelectState, handleFindKey, moveSelectFocus, openFindState } from './transcript.js';
+import { popPromptStash, pushPromptStash, readPromptStash } from '../agent/prompt-stash.js';
+import { applyTuiTerminalTitle } from './terminal-title.js';
+import { normalizeStatusLine } from './statusline.js';
+import { persistKeybindToConfig, persistLanguageToConfig, persistModelDefaultToConfig, persistModelPrefsToConfig, persistReasoningEffortToConfig, persistThemeToConfig, persistTuiStatusLineToConfig, persistVariantToConfig } from '../config/write.js';
+import { refreshThemeCatalog } from './theme.js';
 
 function findProviderForModel(endpoints: ModelEndpoint[], model: string): string | undefined {
   return endpoints.find((endpoint) => endpoint.name === model)?.provider;
@@ -43,17 +51,25 @@ import { insertMention } from './mention.js';
 import { charIndexToDisplayOffset, displayOffsetToCharIndex } from './layout.js';
 import { applyVimNormal, type VimRuntime } from './vim.js';
 import { enqueuePending, handlePendingKey, selectLastPending } from './pending.js';
+import {
+  consumePendingHead,
+  enqueuePendingDurable,
+  restorePendingQueue,
+  subscribePendingInbox,
+  syncPendingMutation,
+} from './pending-inbox.js';
+import { attachClipboardImageToRun, collectTuiImages, tuiImageSummary } from './images.js';
 import { t, tf } from './i18n.js';
 import type { TuiOutput } from './output.js';
 import type { TuiSession, TuiKey } from './render.js';
-import { pushCmdLine, pushLine, openCmdPanel, type ScrollAction, type TuiState } from './state.js';
+import { pushCmdLine, pushLine, pushNotification, pushToast, openCmdPanel, type ScrollAction, type TuiState } from './state.js';
 import { pickRemoteMenu } from './commands-menus.js';
 
 /** 纯 TUI 本地的命令与开关，共享模式下也在当前进程执行（避免误走 Web 提示）。 */
 export function isLocalTuiCommand(command: string): boolean {
   // /copy 写的是当前终端本地剪贴板：共享 Server 模式也不能转发到服务端。
   // /pwd /warnings /rollout /stop /recap 保持现有共享模式远端转发（其中 /stop 由 runRemoteCommand 处理）。
-  return /^\/(exit|quit|theme|vim|thinking|settings|copy)(\s|$)/.test(command.trim());
+  return /^\/(exit|quit|theme|vim|thinking|settings|copy|automations?)(\s|$)/.test(command.trim());
 }
 
 /**
@@ -82,10 +98,13 @@ async function executeRemoteTuiCommand(
 }
 
 /** 快捷键和运行中的命令也必须经过共享传输，避免绕回本地运行时。 */
-async function runCommand(ctx: TuiCommandContext, command: string): Promise<'exit' | void> {
+async function runCommand(ctx: TuiCommandContext, command: string): Promise<'exit' | { prompt: string } | void> {
   const remote = ctx.runOpts?.remote;
   if (!remote || isLocalTuiCommand(command)) return runLocalCommand(ctx, command);
   await executeRemoteTuiCommand(remote, ctx.runOpts!, ctx.state, ctx.out, command);
+  const prompt = remote.lastCommandPrompt;
+  remote.lastCommandPrompt = undefined;
+  if (prompt) return { prompt };
 }
 
 /**
@@ -104,11 +123,13 @@ function waitForSubmit(
   input: TextareaRenderable,
   state: TuiState,
   onWaitCancel?: (cancel: (() => void) | null) => void,
+  onInjectReady?: (inject: ((text: string) => void) | null) => void,
 ): Promise<{ text: string; mode: 'queue' | 'steer' }> {
   return new Promise((resolve) => {
     const finish = (text: string, mode: 'queue' | 'steer') => {
       input.onSubmit = undefined; // 一次性：本次提交消费后移除，避免重复触发
       onWaitCancel?.(null);
+      onInjectReady?.(null);
       resolve({ text, mode });
     };
     const handler = () => {
@@ -120,6 +141,11 @@ function waitForSubmit(
     onWaitCancel?.(() => {
       state.submitMode = 'queue';
       finish('/exit', 'queue');
+    });
+    // 本地后台自动化空闲投递：等价一次 Enter 提交（保留 submitMode=queue；由调用方确认当前无草稿/模态）
+    onInjectReady?.((text) => {
+      state.submitMode = 'queue';
+      finish(text, 'queue');
     });
   });
 }
@@ -170,6 +196,38 @@ export async function runTuiInteractive(
   state.vimMode = runOpts.cfg?.vimMode === true;
   state.vimInsert = !state.vimMode;
   state.vimPending = '';
+  // 可配置 keymap（OpenCode keybinds / leader）：从配置解析（缺省保留 Ctrl+X 前缀 + Ctrl+P）
+  state.keymap = resolveKeymap(runOpts.cfg?.keybinds, runOpts.cfg?.leader?.timeout);
+  state.keymapCapture = null;
+  state.statusLine = Array.isArray(runOpts.cfg?.tui?.statusLine)
+    ? normalizeStatusLine(runOpts.cfg!.tui!.statusLine)
+    : null;
+  state.statusLineDraft = null;
+  state.statusLineSave = null;
+  state.favoriteModels = [...(runOpts.cfg?.favoriteModels ?? [])];
+  state.recentModels = [...(runOpts.cfg?.recentModels ?? [])];
+  state.modelPrefsSave = false;
+  // 持久 inbox 队列：启动恢复（共享模式 GET /inbox source=tui；本地模式侧车 JSONL）+ 订阅同步
+  await restorePendingQueue(state, runOpts);
+  const unsubPendingInbox = subscribePendingInbox(state, runOpts);
+  // 终端 attention 通知（OpenCode attention / Codex notification 对等）：跟踪焦点，失焦时按配置发 OSC9/777/BEL
+  let terminalFocused = true;
+  const unsubFocus = session.onFocusChange?.((focused) => { terminalFocused = focused; }) ?? null;
+  const terminalAttention = createTerminalAttention({
+    config: runOpts.cfg,
+    isFocused: () => terminalFocused,
+  });
+  out.onAttention = (ev) => {
+    terminalAttention.notify({ ...ev, title: ev.title || state.sessionTitle || 'Omni' });
+  };
+  // 跨端主题（OpenCode theme.name/mode 对等）：启动加载自定义主题目录 + 配置选择（缺省 opencode/system）
+  refreshThemeCatalog(process.cwd());
+  if (runOpts.cfg?.theme?.mode === 'system' || runOpts.cfg?.theme?.mode === 'light' || runOpts.cfg?.theme?.mode === 'dark') {
+    state.themeMode = runOpts.cfg.theme.mode;
+  }
+  if (typeof runOpts.cfg?.theme?.name === 'string' && runOpts.cfg.theme.name.trim()) {
+    state.themeName = runOpts.cfg.theme.name.trim();
+  }
   // 运行中打断（steer，Cmd/Ctrl+Enter）消息槽：运行中提交 steer 时写入本槽并 abort
   // 当前流；loop 在流中断（AbortError）后经 takeInterrupt 取走、push 进 messages
   // （作为当前轮的新 user 消息）并在**同一轮内继续**——模型直接回答打断消息，
@@ -272,7 +330,9 @@ export async function runTuiInteractive(
     if (runOpts.todoList) runOpts.todoList.length = 0;
     state.pending = [];
     state.pendingSelected = -1;
+    await restorePendingQueue(state, runOpts); // 恢复目标会话的持久 pending 队列
     state.sessionTitle = null;
+    applyTuiTerminalTitle(null, runOpts.cfg);
     state.restoreHint = file ? `omni -s ${sessionIdFromPath(file)}` : null;
     // 快照旧记录器（恢复失败时保留原内存事件，不打断会话恢复流程）
     const oldEvents = runOpts.events;
@@ -291,7 +351,42 @@ export async function runTuiInteractive(
    * 幂等：消费先同步清空意图字段，重复调用 no-op。
    */
   const drainMenuIntents = async (): Promise<void> => {
+    // 主题面板确认（OpenCode theme.name/mode 对等）：持久化到配置 theme 字段
+    if (state.themeSave) {
+      const save = state.themeSave;
+      state.themeSave = null;
+      const cfg = runOpts.cfg;
+      if (cfg) {
+        cfg.theme = { ...(cfg.theme ?? {}), name: save.name, mode: save.mode };
+        const res = persistThemeToConfig(save, cfg);
+        if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/settings theme');
+      }
+      await session.paint();
+    }
     // /settings 语言保存意图：界面已即时生效（state.language 更新），这里持久化到配置并同步远程
+    if (state.statusLineSave) {
+      const items = state.statusLineSave;
+      state.statusLineSave = null;
+      const cfg = runOpts.cfg;
+      if (cfg) {
+        cfg.tui = { ...(cfg.tui ?? {}), statusLine: [...items] };
+        const res = persistTuiStatusLineToConfig(items, cfg);
+        if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/settings statusline');
+      }
+      await session.paint();
+    }
+    // 模型面板收藏/最近使用（OpenCode model-preference 对等）持久化
+    if (state.modelPrefsSave) {
+      state.modelPrefsSave = false;
+      const cfg = runOpts.cfg;
+      if (cfg) {
+        cfg.favoriteModels = [...state.favoriteModels];
+        cfg.recentModels = [...state.recentModels];
+        const res = persistModelPrefsToConfig(state.favoriteModels, state.recentModels, cfg);
+        if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message }, '/model');
+      }
+      await session.paint();
+    }
     if (state.languageSave) {
       const lang = state.languageSave;
       state.languageSave = null;
@@ -371,8 +466,8 @@ export async function runTuiInteractive(
           // 恢复会话标题（若有）→ 终端窗口标题
           if (loaded.meta.title) {
             state.sessionTitle = loaded.meta.title;
-            setTerminalTitle(loaded.meta.title);
           }
+          applyTuiTerminalTitle(state.sessionTitle, runOpts.cfg);
           pushCmdLine(
             state,
             `已继续会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 模型 ${loaded.meta.model}${loaded.meta.title ? ` · 标题「${loaded.meta.title}」` : ''}）`,
@@ -534,10 +629,187 @@ export async function runTuiInteractive(
     }, 0);
     timer.unref?.();
   };
+  // —— keymap / leader 状态（OpenCode timed leader 对等：超时自动取消前缀）——
+  let leaderTimer: ReturnType<typeof setTimeout> | null = null;
+  const clearLeaderTimer = (): void => {
+    if (leaderTimer) {
+      clearTimeout(leaderTimer);
+      leaderTimer = null;
+    }
+  };
+  const leaderLabel = (): string => {
+    const parts = state.keymap.leader.split('+');
+    const rawKey = parts.pop() ?? '';
+    const keyNames: Record<string, string> = {
+      space: 'Space',
+      return: 'Enter',
+      escape: 'Esc',
+      backspace: 'Backspace',
+      delete: 'Delete',
+      tab: 'Tab',
+      pageup: 'PageUp',
+      pagedown: 'PageDown',
+      up: 'Up',
+      down: 'Down',
+      left: 'Left',
+      right: 'Right',
+    };
+    const keyName = keyNames[rawKey] ?? (rawKey.length === 1 ? rawKey.toUpperCase() : rawKey);
+    const mods = parts.map((m) => (m === 'ctrl' ? 'Ctrl' : m === 'shift' ? 'Shift' : m === 'meta' ? 'Alt' : m === 'super' ? 'Super' : m));
+    return [...mods, keyName].join('-');
+  };
+  const shortcutHintText = (): string => t(state.language, 'shortcut.hint').replace(/Ctrl-X/g, leaderLabel());
+  const enterLeader = (): void => {
+    state.shortcutPrefix = true;
+    state.status = shortcutHintText();
+    clearLeaderTimer();
+    leaderTimer = setTimeout(() => {
+      leaderTimer = null;
+      if (state.shortcutPrefix) {
+        state.shortcutPrefix = false;
+        state.status = '';
+        paintNow();
+      }
+    }, state.keymap.leaderTimeout);
+    leaderTimer.unref?.();
+  };
+  const leaveLeader = (): void => {
+    clearLeaderTimer();
+    state.shortcutPrefix = false;
+    state.status = '';
+  };
+  const openPalette = (): void => {
+    state.palette = createCommandPalette();
+    leaveLeader();
+    state.cmdSuggest = null;
+    state.mention = null;
+    state.pendingSelected = -1;
+    input.focus();
+  };
+  const runBoundCommand = (command: string): void => {
+    const c = shortcutCtx;
+    if (!c) return;
+    void runCommand(c, command)
+      .then(() => session.paint())
+      .catch((err) => {
+        pushLine(state, {
+          kind: 'warn',
+          text: `${tf(state.language, 'meta.cmdError', { msg: (err as Error)?.message ?? String(err) })}`,
+        });
+        return session.paint();
+      });
+  };
+  const openFind = (): void => {
+    state.kbSelect = null;
+    openFindState(state);
+  };
+  const openSelect = (): void => {
+    state.find = null;
+    if (!enterSelectState(state)) pushToast(state, t(state.language, 'select.empty'), 'info');
+  };
+  const toggleRawOutput = (): void => {
+    state.rawMode = !state.rawMode;
+    pushToast(state, t(state.language, state.rawMode ? 'raw.on' : 'raw.off'), 'info');
+  };
+  const savePromptStash = (): void => {
+    const text = input.plainText;
+    if (!text.trim()) {
+      pushToast(state, t(state.language, 'stash.empty'), 'info');
+      void session.paint();
+      return;
+    }
+    void pushPromptStash(text, { source: 'tui' }).then((r) => {
+      input.setText('');
+      pushToast(state, tf(state.language, 'stash.saved', { n: r.entries.length }), 'success');
+      return session.paint();
+    }).catch((err) => {
+      pushToast(state, `${err instanceof Error ? err.message : String(err)}`, 'error');
+      void session.paint();
+    });
+  };
+  const popPromptStashIntoInput = (): void => {
+    const draft = input.plainText;
+    void popPromptStash().then(async ({ entry }) => {
+      if (!entry) {
+        pushToast(state, t(state.language, 'stash.empty'), 'info');
+        await session.paint();
+        return;
+      }
+      // 不覆盖草稿：输入框已有草稿时先暂存草稿再恢复选中的暂存项
+      if (draft.trim()) await pushPromptStash(draft, { source: 'tui' });
+      input.setText(entry.text);
+      pushToast(state, draft.trim() ? t(state.language, 'stash.savedDraft') : t(state.language, 'stash.restored'), 'success');
+      await session.paint();
+    }).catch((err) => {
+      pushToast(state, `${err instanceof Error ? err.message : String(err)}`, 'error');
+      void session.paint();
+    });
+  };
+  const listPromptStash = (): void => {
+    void readPromptStash().then((entries) => {
+      const lines = entries.length === 0
+        ? [t(state.language, 'stash.empty')]
+        : entries.slice().reverse().map((e, i) => `${i + 1}. ${new Date(e.timestamp).toLocaleString()} — ${e.text.replace(/\s+/g, ' ').slice(0, 80)}`);
+      state.cmdPanel = { title: t(state.language, 'stash.title'), lines, scroll: 0 };
+      void session.paint();
+    });
+  };
+  const dispatchKeyAction = (m: { command?: string; special?: import('./keymap.js').KeymapSpecial }): void => {
+    if (m.special === 'palette') openPalette();
+    else if (m.special === 'find') openFind();
+    else if (m.special === 'select') openSelect();
+    else if (m.special === 'raw') toggleRawOutput();
+    else if (m.special === 'stash-save') savePromptStash();
+    else if (m.special === 'stash-pop') popPromptStashIntoInput();
+    else if (m.special === 'stash-list') listPromptStash();
+    else if (m.command) runBoundCommand(m.command);
+  };
   const unsubKey = session.onKeyPress((key) => {
     if (key.defaultPrevented) {
       state.approvalKeyJustConsumed = false;
       state.askKeyJustConsumed = false;
+      return;
+    }
+    // 会话内查找（OpenCode session.find 对等）：打开期间拥有全部按键，增量过滤、
+    // Enter/Down 下一个、Shift+Enter/Up 上一个、Esc 关闭；主输入框草稿不受影响。
+    if (state.find && !state.approval && !state.ask) {
+      handleFindKey(key, state);
+      key.preventDefault();
+      paintNow();
+      return;
+    }
+    // 键盘选区（Codex select_transcript / markdown_copy 对等）：↑↓/j/k 移动、PgUp/PgDn 翻页、
+    // y/Enter 复制语义 Markdown、h 复制 HTML、Esc/q 取消；打开期间消费按键不写入输入框。
+    if (state.kbSelect && !state.approval && !state.ask) {
+      const name = (key.name || '').toLowerCase();
+      key.preventDefault();
+      if (name === 'escape' || name === 'esc' || name === 'q' || (key.ctrl && name === 'c')) {
+        state.kbSelect = null;
+        pushToast(state, t(state.language, 'select.cancelled'), 'info');
+      } else if (name === 'up' || name === 'k') {
+        moveSelectFocus(state, -1);
+      } else if (name === 'down' || name === 'j') {
+        moveSelectFocus(state, 1);
+      } else if (name === 'pageup') {
+        moveSelectFocus(state, -10);
+      } else if (name === 'pagedown') {
+        moveSelectFocus(state, 10);
+      } else if (name === 'home') {
+        if (state.lines.length) { state.kbSelect.anchor = 0; state.kbSelect.focus = 0; state.kbSelect.scrollLine = 0; }
+      } else if (name === 'end') {
+        if (state.lines.length) { const last = state.lines.length - 1; state.kbSelect.anchor = last; state.kbSelect.focus = last; state.kbSelect.scrollLine = last; }
+      } else if ((name === 'y' || name === 'return' || name === 'kpenter' || name === 'linefeed' || name === 'h') && !key.ctrl && !key.meta && !key.option) {
+        const format: 'markdown' | 'html' = name === 'h' ? 'html' : 'markdown';
+        const { text: selected, lines } = copySelection(state, format);
+        if (selected) {
+          (state.copyText ?? copyTextToClipboard)(selected);
+          pushToast(state, tf(state.language, 'select.copied', { n: lines, format: format === 'html' ? 'HTML' : 'Markdown' }), 'success');
+        } else {
+          pushToast(state, t(state.language, 'select.empty'), 'error');
+        }
+        state.kbSelect = null;
+      }
+      paintNow();
       return;
     }
     // 全局命令面板（Ctrl+P）：打开期间拥有全部按键输入权。可打印字符/Backspace/
@@ -559,49 +831,119 @@ export async function runTuiInteractive(
       paintNow();
       return;
     }
-    // Ctrl+X 前缀快捷键（opencode 风格，见 shortcuts.ts）：前缀激活时下一个按键
-    // 触发绑定动作（t 主题 / p 权限 / m 模型 / v 级别 / s 设置 / l 计划 / h 思考 /
-    // u 撤销 / r 重做 / c 清空 / y 复制 / ? 帮助）——执行与手输斜杠命令等价的 runCommand；
-    // Esc 取消前缀；未绑定键取消前缀并放行给输入框（继续输入即返回）。
-    if (state.shortcutPrefix) {
-      const cmd = matchShortcutKey(key);
-      if (cmd) {
-        state.shortcutPrefix = false;
-        state.status = '';
-        key.preventDefault();
-        const c = shortcutCtx;
-        if (c) {
-          void runCommand(c, cmd)
-            .then(() => session.paint())
-            .catch((err) => {
-              pushLine(state, {
-                kind: 'warn',
-                text: `${tf(state.language, 'meta.cmdError', { msg: (err as Error)?.message ?? String(err) })}`,
-              });
-              return session.paint();
-            });
+    // /keymap 捕获态（选择动作后按下新快捷键）：拦截下一键，Esc 取消、Backspace 解绑；
+    // 冲突校验失败保持捕获态并 toast 提示；成功写回 state.keymap + 配置 keybinds。
+    if (state.keymapCapture && !state.palette && !state.menu && !state.cmdPanel && !state.ask && !state.approval) {
+      const actionId = state.keymapCapture;
+      key.preventDefault();
+      const lang = state.language;
+      if (key.name === 'escape' || key.name === 'esc' || keyEventToChord(key) === 'escape') {
+        state.keymapCapture = null;
+        pushToast(state, t(lang, 'keymap.cancelled'), 'info');
+        paintNow();
+        return;
+      }
+      if (key.name === 'backspace' || key.name === 'delete') {
+        const validation = validateKeybind(state.keymap, actionId, false);
+        if (!validation.ok) {
+          pushToast(state, validation.error, 'error');
+        } else {
+          const next = withKeybindOverride(state.keymap, actionId, null);
+          const cfg = runOpts.cfg;
+          if (cfg) cfg.keybinds = next;
+          state.keymap = resolveKeymap(next, cfg?.leader?.timeout);
+          state.keymapCapture = null;
+          if (cfg) {
+            const pr = persistKeybindToConfig(actionId, false, cfg);
+            if (!pr.ok) pushToast(state, pr.message, 'error');
+            else pushToast(state, tf(lang, 'keymap.unbound', { name: actionLabel(actionId, lang) }), 'success');
+          } else {
+            pushToast(state, tf(lang, 'keymap.unbound', { name: actionLabel(actionId, lang) }), 'success');
+          }
         }
         paintNow();
         return;
       }
-      // 取消前缀：Esc（消费）或未绑定键（取消后放行给输入框继续处理）
-      state.shortcutPrefix = false;
-      state.status = '';
+      const chord = keyEventToChord(key);
+      if (!chord) { paintNow(); return; } // 纯修饰键：等待实际按键
+      const validation = validateKeybind(state.keymap, actionId, chord);
+      if (!validation.ok) {
+        pushToast(state, validation.error, 'error');
+        paintNow();
+        return; // 保持捕获态，Esc 可取消
+      }
+      const binding = validation.binding;
+      const next = withKeybindOverride(state.keymap, actionId, binding);
+      const cfg = runOpts.cfg;
+      if (cfg) cfg.keybinds = next;
+      state.keymap = resolveKeymap(next, cfg?.leader?.timeout);
+      state.keymapCapture = null;
+      const value = keybindConfigValue(binding);
+      if (cfg) {
+        const pr = persistKeybindToConfig(actionId, value, cfg);
+        if (!pr.ok) pushToast(state, pr.message, 'error');
+        else pushToast(state, tf(lang, 'keymap.saved', { name: actionLabel(actionId, lang), binding: binding ?? '' }), 'success');
+      } else {
+        pushToast(state, tf(lang, 'keymap.saved', { name: actionLabel(actionId, lang), binding: binding ?? '' }), 'success');
+      }
       paintNow();
-      if (key.name === 'escape' || key.name === 'esc') {
+      return;
+    }
+    // leader 前缀激活（OpenCode keymap / 保留 Ctrl+X 既有快捷键）：下一个按键匹配
+    // `<leader>x` 绑定；Esc 取消前缀（消费）；未绑定键取消前缀并放行给输入框继续处理。
+    if (state.shortcutPrefix) {
+      const m = matchKeymap(state.keymap, key, true);
+      leaveLeader();
+      if (m.kind === 'action') {
+        key.preventDefault();
+        dispatchKeyAction(m);
+        paintNow();
+        return;
+      }
+      paintNow();
+      if (m.kind === 'cancel-leader' && (key.name === 'escape' || key.name === 'esc' || keyEventToChord(key) === 'escape')) {
         key.preventDefault();
         return;
       }
-      // 未绑定键：继续下方正常处理（输入框编辑等），不 return
+      // 未绑定键：继续正常处理（输入框编辑等），不 return
     }
-    // Ctrl+X 进入前缀（无模态浮层时；ask 提问面板由 onAskKey 先消费按键，避免冲突）：
-    // 状态栏显示绑定键提示，再按一次绑定键触发 / 再按 Esc/其它键取消。
-    if (key.ctrl && key.name === 'x' && !state.menu && !state.palette && !state.ask && !state.approval && !state.cmdPanel) {
-      state.shortcutPrefix = true;
-      state.status = t(state.language, 'shortcut.hint');
-      key.preventDefault();
-      paintNow();
-      return;
+    // 可配置 keymap（OpenCode keybinds）：leader 前缀键 / 全局单键（含 Ctrl+P 命令面板）。
+    // 模态浮层打开时不抢键（菜单/输出面板/审批/提问各自消费）。
+    if (!state.menu && !state.palette && !state.ask && !state.approval && !state.cmdPanel) {
+      // Ctrl+V 剪贴板图片（Codex clipboard_paste 对等）：文本粘贴由终端/输入框处理，
+      // 图片写入 runOpts.initialImages，提交时与 @ 提及图片一起去重作为 vision 附件发送。
+      if (key.ctrl && !key.meta && !key.option && (key.name === 'v' || key.name === 'V')) {
+        key.preventDefault();
+        void attachClipboardImageToRun(runOpts).then((res) => {
+          if (res.ok) {
+            pushToast(state, tf(state.language, 'image.pasted', { n: res.count, name: path.basename(res.path) }), 'success');
+          } else {
+            const msg = res.reason === 'limit' ? tf(state.language, 'image.limit', { n: MAX_IMAGE_FILES })
+              : res.reason === 'empty' ? t(state.language, 'image.empty')
+              : res.reason === 'too_large' ? t(state.language, 'image.too_large')
+              : res.reason === 'not_image' ? t(state.language, 'image.not_image')
+              : res.reason === 'unsupported' ? t(state.language, 'image.unsupported')
+              : tf(state.language, 'image.failed', { msg: res.message });
+            pushToast(state, msg, 'error');
+          }
+          paintNow();
+        });
+        paintNow();
+        return;
+      }
+      const m = matchKeymap(state.keymap, key, false);
+      if (m.kind === 'leader') {
+        enterLeader();
+        key.preventDefault();
+        paintNow();
+        return;
+      }
+      if (m.kind === 'action') {
+        key.preventDefault();
+        dispatchKeyAction(m);
+        paintNow();
+        return;
+      }
     }
     // 工具审批卡片的按键（y/Enter 批准、n/Esc 拒绝）已挂在 startTui 全局
     // （单任务与交互模式共用，避免双重监听重复 resolve）——这里不再处理。
@@ -626,6 +968,9 @@ export async function runTuiInteractive(
           state.contextLimitSave != null ||
           state.doctorPending ||
           state.languageSave != null ||
+          state.themeSave != null ||
+          state.statusLineSave != null ||
+          state.modelPrefsSave ||
           state.modelSave != null ||
           state.variantsSave != null)
       ) {
@@ -660,19 +1005,6 @@ export async function runTuiInteractive(
       paintNow();
       return;
     }
-    // Ctrl+P 打开全局命令面板（对标 OpenCode / Codex）：放在 Ctrl+X、menu、cmdPanel
-    // 分支之后——原 Ctrl+X 行为不变，菜单/命令输出面板打开时不抢键；审批/提问已先消费。
-    if (isPaletteToggleKey(key) && !state.menu && !state.cmdPanel && !state.ask && !state.approval) {
-      state.palette = createCommandPalette();
-      state.shortcutPrefix = false;
-      state.cmdSuggest = null;
-      state.mention = null;
-      state.pendingSelected = -1;
-      input.focus();
-      key.preventDefault();
-      paintNow();
-      return;
-    }
     // 待发送列表选择入口：输入框为空且有待发送消息时，↑ 进入列表选择
     //（否则 ↑ 是滚动——只有有待发送消息时让位给列表选择）
     if (state.pendingSelected === -1 && state.pending.length > 0 && input.plainText === '' && key.name === 'up') {
@@ -685,6 +1017,7 @@ export async function runTuiInteractive(
     // Enter 编辑（文本取回输入框，可修改后重新发送）、Backspace/Delete 删除、
     // Esc 退出选择；其余按键退出选择并放行给输入框（非模态——继续输入即返回）。
     if (state.pendingSelected >= 0) {
+      const pendingBefore = state.pending.map((m) => ({ ...m }));
       const r = handlePendingKey(key, state);
       if (r) {
         if (r.kind === 'edit') {
@@ -693,6 +1026,8 @@ export async function runTuiInteractive(
         } else if (r.kind === 'consumed') {
           key.preventDefault();
         }
+        // 队列变更同步持久 inbox（远端 DELETE/PATCH/reorder；本地重写侧车）
+        void syncPendingMutation(state, runOpts, pendingBefore).then(() => session.paint().catch(() => {}));
         paintNow();
         if (r.kind === 'deselect') paintDeferred(); // 放行给输入框的按键会改内容 → 延迟重刷联想
         return;
@@ -872,6 +1207,8 @@ export async function runTuiInteractive(
   });
 
   let cancelWaitSubmit: (() => void) | null = null;
+  let injectIdleSubmit: ((text: string) => void) | null = null;
+  let localAutomationScheduler: { stop: () => void; emitMcpNotification?: (server: string, method: string, params: Record<string, unknown>) => Promise<unknown> } | null = null;
   // 运行中输入 /exit 或空输入 Ctrl+C：标记后当前回合结束或空闲立即统一清理退出
   let exitRequested = false;
   const unsubExit = session.onExit?.(() => {
@@ -936,6 +1273,7 @@ export async function runTuiInteractive(
     state.activeVariant = runOpts.activeVariant ?? null;
     // 可用模型列表：顶层 model + config `models`（/model 面板列出）；当前模型初始取运行时
     state.models = (runOpts.models ?? []).map((m) => m.name);
+    state.modelEndpoints = runOpts.models ?? [];
     state.model = runOpts.remote?.status.model ?? runOpts.modelRuntime?.model ?? model;
     // 当前模型所属 provider 组（footer 模型行显示 `模型名 组名`；不在分组内为空）
     state.provider = (runOpts.models ?? []).find((m) => m.name === state.model)?.provider
@@ -1017,6 +1355,46 @@ export async function runTuiInteractive(
         await removeEmptySession(runOpts.sessionPath).catch(() => {});
       }
     };
+    // 本地模式后台自动化调度（共享 Server 模式由服务端调度器负责，避免双发）
+    if (!runOpts.remote) {
+      localAutomationScheduler = createLocalAutomationScheduler({
+        getCurrentSessionId: () => (runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : null),
+        isBusy: () => state.running || Boolean(state.ask || state.approval || state.menu || state.cmdPanel || input.plainText.trim()),
+        enqueueCurrent: async (text) => {
+          await enqueuePendingDurable(state, runOpts, 'queue', text).catch(() => { enqueuePending(state, 'queue', text); });
+          await session.paint().catch(() => {});
+        },
+        injectIdle: (text) => {
+          if (!injectIdleSubmit || state.running || state.ask || state.approval || state.menu || state.cmdPanel || input.plainText.trim()) return false;
+          injectIdleSubmit(text);
+          return true;
+        },
+        getMcpHandles: () => runOpts.mcpHandles ?? [],
+        getSafetyConfig: () => ({
+          ...(runOpts.cfg ?? {}),
+          permission: runOpts.permission ?? runOpts.cfg?.permission,
+        }),
+        requestApproval: (req) => out.requestApproval(req),
+      }, {
+        intervalMs: 2000,
+        onRun: (ran) => {
+          for (const rec of ran) {
+            pushLine(state, { kind: 'meta', text: `自动化「${rec.name}」${rec.lastOutcome ?? 'fired'}${rec.lastOutput ? ` · ${rec.lastOutput.slice(0, 160)}` : ''}` });
+          }
+          if (ran.length > 0) void session.paint().catch(() => {});
+        },
+        onGap: (info) => {
+          const text = `MCP 事件流出现缺口：${info.server}/${info.event}（可能丢失事件${info.cursor ? ` · cursor=${info.cursor}` : ''}）`;
+          pushNotification(state, 'info', text);
+          pushToast(state, text, 'info');
+          pushLine(state, { kind: 'warn', text });
+          void session.paint().catch(() => {});
+        },
+      });
+      runOpts.onMcpNotify = (serverName, method, params) => {
+        void localAutomationScheduler?.emitMcpNotification?.(serverName, method, params).catch(() => {});
+      };
+    }
     for (;;) {
       // 面板确认意图排空（/session /rewind /mcp /skill /context /settings：drainMenuIntents；
       // 确认路径已即时消费，这里是 run 在飞时跳过的兜底 + 其它意图的安全网）
@@ -1030,11 +1408,14 @@ export async function runTuiInteractive(
       // shift() 天然按 打断优先 → 排队顺序 发送；用户可在此之前用 ↑ 选中管理（排序/删除/编辑）
       let text: string;
       let submitMode: 'queue' | 'steer';
+      let fromPendingImages: string[] | null = null;
       if (state.pending.length > 0) {
         state.pendingSelected = -1; // 列表即将消费：清掉选择态（若用户在选中管理中，下一轮从头来）
         const msg = state.pending.shift()!;
+        await consumePendingHead(state, runOpts, msg); // 先原子移除持久 inbox 条目再发送（一次消费）
         text = msg.text;
         submitMode = msg.mode;
+        fromPendingImages = msg.images ?? [];
         // 回到最新：排队消息自动发送时，若用户此前上滚过（scrollTop 残留），新轮次的
         // thinking/回答会全部渲染在视口外——「对话轮次一多 thinking 区域块总会丢」
         //（新内容不可见）。与空闲提交（下方 else 分支）同语义：新消息开始即回底。
@@ -1047,6 +1428,8 @@ export async function runTuiInteractive(
         }
         const r = await waitForSubmit(input, state, (fn) => {
           cancelWaitSubmit = fn;
+        }, (inject) => {
+          injectIdleSubmit = inject;
         });
         if (exitRequested) {
           await exitSession();
@@ -1191,6 +1574,7 @@ export async function runTuiInteractive(
           if (existing) Object.assign(existing, endpoint);
           else runOpts.models = [...list, endpoint];
           state.models = (runOpts.models ?? []).map((m) => m.name);
+          state.modelEndpoints = runOpts.models ?? [];
           applyEndpoint(endpoint);
           return null;
         },
@@ -1224,6 +1608,8 @@ export async function runTuiInteractive(
             runOpts.hooks?.resetSessionStart();
             runOpts.undoStack?.clear(); // 旧会话快照失效，新会话从空栈开始
             state.sessionTitle = null;
+            out.clearSessionApprovals();
+            applyTuiTerminalTitle(null, runOpts.cfg);
             turn = 0;
             state.stats = { turns: 0, steps: 0, llmMs: 0, toolsMs: 0, firstTokenSum: 0, firstTokenCount: 0, genMs: 0, cached: 0 };
             state.tokens = { prompt: 0, completion: 0, total: 0 };
@@ -1234,8 +1620,11 @@ export async function runTuiInteractive(
             if (runOpts.todoList) runOpts.todoList.length = 0;
             state.delegateRuns = [];
             state.backgroundRuns.length = 0;
+            const pendingBefore = state.pending.map((m) => ({ ...m }));
             state.pending = [];
             state.pendingSelected = -1;
+            await syncPendingMutation(state, runOpts, pendingBefore).catch(() => {});
+            runOpts.initialImages = undefined;
             state.scrollTop = null;
             state.restoreHint = `omni -s ${sessionIdFromPath(file)}`;
             out.clearScrollback();
@@ -1251,6 +1640,8 @@ export async function runTuiInteractive(
         await drainMenuIntents();
       }
       // 斜杠命令：注册表分发（/theme 打开面板、/exit 返回 'exit' 结束循环…）
+      // 自定义命令 / automations run 的 prompt action 返回 { prompt } → 继续走下面的用户消息/模型流程。
+      let commandPrompt: string | null = null;
       if (cmd.startsWith('/')) {
         const result = await runCommand(ctx, cmd);
         await session.paint();
@@ -1258,15 +1649,31 @@ export async function runTuiInteractive(
           await exitSession();
           break;
         }
-        continue;
+        if (result && typeof result === 'object' && typeof result.prompt === 'string') {
+          commandPrompt = result.prompt;
+        } else {
+          continue;
+        }
       }
 
       // Hooks：UserPromptSubmit——hook 返回 updatedPrompt 可改写 prompt（补上下文/策略）
-      let userText = cmd;
+      let userText = commandPrompt ?? cmd;
       if (runOpts.hooks?.has('UserPromptSubmit')) {
         userText = (await runOpts.hooks.userPromptSubmit(cmd)).prompt;
       }
-      messages.push({ role: 'user', content: userText });
+      // 本轮图片附件：排队消息自带图片优先，否则消费当前暂存的剪贴板/-i 图片（消费即清）
+      const initialPaths: string[] = fromPendingImages !== null
+        ? fromPendingImages
+        : (runOpts.initialImages ?? []);
+      if (fromPendingImages === null) runOpts.initialImages = undefined;
+      if (runOpts.remote) {
+        messages.push({ role: 'user', content: userText });
+      } else {
+        const images = await collectTuiImages(userText, initialPaths, process.cwd()).catch(() => []);
+        messages.push(userMessageWithImages(userText, images));
+        // 文本内联预览（Codex transcript_image 对等）：`[图片] #1 name.png 640×480`
+        if (images.length > 0) pushLine(state, { kind: 'meta', text: tuiImageSummary(images) });
+      }
       out.onUserMessage(cmd); // 回显用户原文（改写不替换 UI 回显，hook 输出已回显）
       runOpts.events?.user(userText); // 轨迹：用户消息（记录模型实际看到的 prompt，source=user）
       // 会话检查点（/rewind 数据源）：每轮用户消息提交后快照工作区修改文件（存盘，
@@ -1333,7 +1740,12 @@ export async function runTuiInteractive(
         if (t.startsWith('/')) {
           input.setText('');
           if (RUNNING_DEFERRED_COMMANDS.test(t)) {
-            enqueuePending(state, m, t);
+            void enqueuePendingDurable(state, runOpts, m, t)
+              .then(() => session.paint().catch(() => {}))
+              .catch((err) => {
+                pushToast(state, `${err instanceof Error ? err.message : String(err)}`, 'error');
+                state.schedulePaint?.();
+              });
             void session.paint().catch(() => {});
             return;
           }
@@ -1342,6 +1754,15 @@ export async function runTuiInteractive(
               const result = await runCommand(ctx, t);
               await session.paint();
               if (result === 'exit') exitRequested = true;
+              else if (result && typeof result === 'object' && typeof result.prompt === 'string') {
+                // 运行中自定义命令 / prompt automation：展开后的 prompt 入持久待发队列（按 Enter=queue / Cmd+Enter=steer）
+                void enqueuePendingDurable(state, runOpts, m, result.prompt)
+                  .then(() => session.paint().catch(() => {}))
+                  .catch((err) => {
+                    pushToast(state, `${err instanceof Error ? err.message : String(err)}`, 'error');
+                    state.schedulePaint?.();
+                  });
+              }
             } catch (err) {
               pushLine(state, {
                 kind: 'warn',
@@ -1363,18 +1784,26 @@ export async function runTuiInteractive(
           }
           input.setText('');
         } else if (t) {
-          enqueuePending(state, 'queue', t); // 追加到待发送列表末尾（回合结束后按序发送）
+          // 运行中 Enter 排队：当前已粘贴的图片随该条排队消息保存（不丢附件）；写入持久 inbox
+          const staged = runOpts.initialImages;
+          runOpts.initialImages = undefined;
+          void enqueuePendingDurable(state, runOpts, 'queue', t, staged)
+            .then(() => session.paint().catch(() => {}))
+            .catch((err) => {
+              pushToast(state, `${err instanceof Error ? err.message : String(err)}`, 'error');
+              state.schedulePaint?.();
+            });
           input.setText('');
         }
       };
       try {
         if (runOpts.remote) {
-          const attachments = await remoteAttachments(userText, runOpts.initialImages);
-          runOpts.initialImages = undefined;
+          const attachments = await remoteAttachments(userText, initialPaths);
           await runOpts.remote.run(userText, { runOpts, attachments, echoed: true });
           messages.splice(0, messages.length, ...runOpts.remote.messages);
           state.restoreHint = `omni -s ${runOpts.remote.id}`;
         } else await runAgent(currentClient, currentModel, messages, runOpts, out);
+        out.notifyTurnDone();
       } catch (err) {
         pushLine(state, {
           kind: 'warn',
@@ -1393,8 +1822,11 @@ export async function runTuiInteractive(
         // 回合已自然结束（abort 未生效/未打断流，如最终回答恰在打断前完成）：
         // 中断槽残留的打断消息转入待发送列表（steer 插最前），下一轮正常发送——不丢消息
         if (interruptText) {
-          enqueuePending(state, 'steer', interruptText);
+          const residual = interruptText;
           interruptText = null;
+          void enqueuePendingDurable(state, runOpts, 'steer', residual)
+            .then(() => session.paint().catch(() => {}))
+            .catch(() => { enqueuePending(state, 'steer', residual); });
         }
       }
       // 运行中输入 /exit 或 Ctrl+C：回合结束后退出（与空闲 /exit 同一清理路径）
@@ -1416,7 +1848,7 @@ export async function runTuiInteractive(
         void generateSessionTitle(currentClient, currentModel, messages, state.language).then((title) => {
           if (title && state.sessionTitle === null) {
             state.sessionTitle = title;
-            setTerminalTitle(title);
+            applyTuiTerminalTitle(title, runOpts.cfg);
           }
         });
       }
@@ -1429,9 +1861,15 @@ export async function runTuiInteractive(
       input.focus();
     }
   } finally {
+    out.onAttention = undefined;
+    unsubFocus?.();
+    localAutomationScheduler?.stop();
     clearInterval(bannerAnimTimer); // 退出交互：停掉横幅动画定时器（setInterval 会拖住进程退出）
+    clearLeaderTimer();
+    applyTuiTerminalTitle(null, runOpts.cfg, { clear: true });
     state.palette = null;
     state.paletteExecute = undefined;
+    unsubPendingInbox();
     unsubKey();
     unsubExit?.();
   }

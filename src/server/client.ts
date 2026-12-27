@@ -5,6 +5,8 @@ import type { Output, TokenUsage, StreamProgress, ToolResultDetail } from '../ou
 import type { ConfigOverrides } from '../config/index.js';
 import type { RunOptions, SubagentEvent } from '../agent/types.js';
 import type { ModelEndpoint } from '../client.js';
+import { approvalAllowed, approvalFeedback, approvalRememberSession } from '../safety/index.js';
+import { legacyAskQuestions, type AskQuestion, type AskResult } from '../tools/ask.js';
 
 export interface ServerConnection { url: string; token: string; workspaceId?: string; serverUrl?: string }
 export interface ServerEvent { seq: number; type: string; data: Record<string, any> }
@@ -40,7 +42,7 @@ export async function connectTerminalServer(cwd: string, overrides: ConfigOverri
 
 export class ServerClient {
   constructor(readonly connection: ServerConnection) {}
-  async request<T = any>(route: string, body?: unknown, signal?: AbortSignal): Promise<T> {
+  async request<T = any>(route: string, body?: unknown, signal?: AbortSignal, method?: 'GET' | 'POST' | 'PATCH' | 'DELETE'): Promise<T> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (this.connection.token) headers.authorization = `Bearer ${this.connection.token}`;
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -52,7 +54,7 @@ export class ServerClient {
     if (signal?.aborted) controller.abort();
     try {
       const response = await fetch(this.connection.url + route, {
-        method: body === undefined ? 'GET' : 'POST', headers,
+        method: method ?? (body === undefined ? 'GET' : 'POST'), headers,
         ...(body === undefined ? {} : { body: JSON.stringify(body) }), signal: controller.signal,
         redirect: 'error',
       });
@@ -77,6 +79,8 @@ export class ServerSession {
   status: Record<string, any> = {};
   messages: ChatCompletionMessageParam[] = [];
   lastReason = 'completed';
+  /** 最近一次 command 返回的自定义命令 prompt（TUI 远程命令消费后清空） */
+  lastCommandPrompt?: string;
   private cursor = 0;
   private watcher: Promise<void> | null = null;
   private watchAbort = new AbortController();
@@ -85,6 +89,12 @@ export class ServerSession {
   private pending = new Map<string, AbortController>();
   private resolved = new Set<string>();
   private callbacks: { status?: (status: Record<string, any>) => void; event?: (event: ServerEvent) => void; meta?: (text: string) => void } = {};
+  private extraEventListeners = new Set<(event: ServerEvent) => void>();
+  /** 订阅本会话服务端事件（如 inbox.updated 同步持久队列）；返回退订函数。 */
+  onEvent(listener: (event: ServerEvent) => void): () => void {
+    this.extraEventListeners.add(listener);
+    return () => { this.extraEventListeners.delete(listener); };
+  }
   private suppressUser = 0;
   private running = false;
 
@@ -176,6 +186,11 @@ export class ServerSession {
       else void this.snapshot().catch(() => {});
       return;
     }
+    if (event.type === 'inbox.updated' && data.sessionId === this.id) {
+      for (const listener of [...this.extraEventListeners]) {
+        try { listener(event); } catch { /* 监听器异常不影响事件循环 */ }
+      }
+    }
     if (!out || data.sessionId !== this.id) return;
     this.callbacks.event?.(event);
     switch (event.type) {
@@ -226,9 +241,17 @@ export class ServerSession {
     const sessionId = this.id;
     this.pending.set(id, controller);
     try {
-      const allow = await this.output?.requestApproval?.({ tool: data.tool, summary: data.summary, reason: data.reason }, controller.signal);
+      const res = await this.output?.requestApproval?.({ tool: data.tool, summary: data.summary, reason: data.reason }, controller.signal);
+      const allow = approvalAllowed(res);
+      const feedback = approvalFeedback(res);
+      const remember = approvalRememberSession(res);
       if (!controller.signal.aborted && !this.resolved.has(id) && !this.watchAbort.signal.aborted && this.id === sessionId) {
-        await this.client.request(`/api/sessions/${encodeURIComponent(sessionId)}/approval`, { approvalId: id, allow: allow === true });
+        await this.client.request(`/api/sessions/${encodeURIComponent(sessionId)}/approval`, {
+          approvalId: id,
+          allow,
+          ...(remember ? { remember: true } : {}),
+          ...(feedback ? { feedback } : {}),
+        });
       }
     } catch (error) {
       if (!(error instanceof ServerHttpError && error.status === 404)) this.callbacks.meta?.(`审批提交失败：${(error as Error).message}`);
@@ -244,9 +267,45 @@ export class ServerSession {
     const sessionId = this.id;
     this.pending.set(id, controller);
     try {
-      const result = await this.output?.askUser?.(data.question, data.options ?? [], data.multiple === true, controller.signal);
+      const rawQuestions = Array.isArray(data.questions) && data.questions.length > 0
+        ? (data.questions as AskQuestion[])
+        : legacyAskQuestions(
+            typeof data.question === 'string' ? data.question : '',
+            Array.isArray(data.options) ? data.options.map(String) : [],
+            data.multiple === true
+          );
+      let result: AskResult | null = null;
+      if (rawQuestions.length > 1) {
+        if (this.output?.askQuestions) {
+          result = await this.output.askQuestions(rawQuestions, controller.signal);
+        } else if (this.output?.askUser) {
+          // 旧 Output 回退：逐题串行 askUser 并汇总 answers
+          const answers: string[][] = [];
+          let cancelled = false;
+          for (const q of rawQuestions) {
+            const r = await this.output.askUser(q.question, q.options.map((o) => o.label), q.multiple, controller.signal);
+            if (!r) { cancelled = true; break; }
+            answers.push(Array.isArray(r.choices) ? r.choices.slice() : (r.choice ? [r.choice] : []));
+          }
+          if (!cancelled) {
+            const flat = answers.flat();
+            const labels = new Set(rawQuestions.flatMap((q) => q.options.map((o) => o.label)));
+            result = { choice: flat.join('、'), custom: flat.some((x) => !labels.has(x)), choices: flat, answers };
+          }
+        }
+      } else if (this.output?.askUser) {
+        // 单题保持旧回调契约（既有测试/自定义 Output）
+        result = await this.output.askUser(rawQuestions[0]!.question, rawQuestions[0]!.options.map((o) => o.label), rawQuestions[0]!.multiple, controller.signal);
+      } else if (this.output?.askQuestions) {
+        result = await this.output.askQuestions(rawQuestions, controller.signal);
+      }
+      const multi = rawQuestions.length > 1;
       if (!controller.signal.aborted && !this.resolved.has(id) && !this.watchAbort.signal.aborted && this.id === sessionId) {
-        await this.client.request(`/api/sessions/${encodeURIComponent(sessionId)}/ask`, { askId: id, choices: result?.choices ?? (result?.choice ? [result.choice] : null) });
+        await this.client.request(`/api/sessions/${encodeURIComponent(sessionId)}/ask`, {
+          askId: id,
+          choices: result?.choices ?? (result?.choice ? [result.choice] : null),
+          ...(multi && result ? { answers: result.answers ?? rawQuestions.map((_, i) => (i === 0 ? result.choices ?? [] : [])) } : {}),
+        });
       }
     } catch (error) {
       if (!(error instanceof ServerHttpError && error.status === 404)) this.callbacks.meta?.(`提问提交失败：${(error as Error).message}`);
@@ -304,7 +363,8 @@ export class ServerSession {
   async cancel(): Promise<void> { await this.client.request(`/api/sessions/${encodeURIComponent(this.id)}/cancel`, {}); }
   async steer(text: string): Promise<void> { await this.client.request(`/api/sessions/${encodeURIComponent(this.id)}/steer`, { text }); }
   async command(command: string): Promise<string[]> {
-    const result = await this.client.request<{ lines: string[]; status?: Record<string, any> }>('/api/command', { command, sessionId: this.id, background: this.running });
+    const result = await this.client.request<{ lines: string[]; status?: Record<string, any>; prompt?: string }>('/api/command', { command, sessionId: this.id, background: this.running });
+    this.lastCommandPrompt = typeof result.prompt === 'string' && result.prompt ? result.prompt : undefined;
     if (result.status) { this.status = result.status; this.callbacks.status?.(this.status); }
     else await this.snapshot();
     return result.lines ?? [];

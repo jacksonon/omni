@@ -135,10 +135,10 @@ export function extractReasoning(delta: unknown, extraField?: string): string | 
 }
 
 /** 把完整思考内容落盘（供回溯查看），失败时静默返回 null */
-export async function saveThinking(text: string): Promise<string | null> {
+export async function saveThinking(text: string, cwd?: string): Promise<string | null> {
   if (!text.trim()) return null;
   try {
-    const dir = path.join(process.cwd(), '.omni');
+    const dir = path.join(cwd ?? process.cwd(), '.omni');
     await fs.mkdir(dir, { recursive: true });
     const file = path.join(dir, 'last-thinking.md');
     await fs.writeFile(file, text.trim(), 'utf8');

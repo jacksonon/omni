@@ -9,8 +9,8 @@ import type { TuiKey } from './render.js';
 import type { PendingMessage, TuiState } from './state.js';
 
 /** 运行中提交：把消息加入待发送列表（queue 追加末尾；steer 打断插到最前）。 */
-export function enqueuePending(state: TuiState, mode: 'queue' | 'steer', text: string): PendingMessage {
-  const msg: PendingMessage = { id: ++state.pendingSeq, mode, text };
+export function enqueuePending(state: TuiState, mode: 'queue' | 'steer', text: string, images?: string[]): PendingMessage {
+  const msg: PendingMessage = { id: ++state.pendingSeq, mode, text, ...(images && images.length ? { images: [...images] } : {}) };
   if (mode === 'steer') state.pending.unshift(msg);
   else state.pending.push(msg);
   return msg;

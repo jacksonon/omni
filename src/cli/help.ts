@@ -10,6 +10,7 @@ const HELP_DETAILS = {
     commands: `Extensions and utilities:
   omni update [--check]          Update Omni to the latest stable version; --check only checks
   omni plugin                    Plugin manager (install/list/enable/disable/remove; plugin.json bundles skills/agents/hooks/MCP)
+  omni automations               Automations: list/run/pause/resume/delete/emit-event/daemon (event & code actions)
   omni import                    Migrate config from Claude Code (CLAUDE.md → AGENTS.md · .claude/skills → .agents/skills · .claude/agents → .agents/subagents; additive only)
   omni watch                     Watch AI!/AI? comment markers; Ctrl+C to quit
   omni doctor                    Diagnose installation, config, auth, and runtime health
@@ -180,6 +181,7 @@ Example: cp omni.example.jsonc omni.json then edit as needed.`,
     commands: `扩展与实用命令：
   omni update [--check]          更新 Omni 到最新稳定版；--check 只检查版本
   omni plugin                    插件管理（install/list/enable/disable/remove；plugin.json 打包 skills/子代理/hooks/MCP）
+  omni automations               定时自动化：list/run/pause/resume/delete/emit-event/daemon（支持 event 触发与 code 动作）
   omni import                    从 Claude Code 迁移配置（CLAUDE.md → AGENTS.md · .claude/skills → .agents/skills · .claude/agents → .agents/subagents；只增不改）
   omni watch                     监听 AI!/AI? 注释标记并执行任务；Ctrl+C 退出
   omni doctor                    环境诊断（安装/配置/鉴权/运行时健康，对标 codex doctor）
@@ -475,6 +477,9 @@ export async function handleHelp(args: ParsedArgs): Promise<boolean> {
   } else if (topic === 'plugin') {
     const { runPluginCommand } = await import('./plugin.js');
     process.exitCode = await runPluginCommand(['--help']);
+  } else if (topic === 'automations' || topic === 'automation') {
+    const { runAutomationCommand } = await import('./automation.js');
+    process.exitCode = await runAutomationCommand(['--help']);
   } else if (topic === 'service') {
     const { runServiceCommand } = await import('./service.js');
     process.exitCode = await runServiceCommand(['--help']);

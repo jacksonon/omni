@@ -11,8 +11,8 @@ import type { GenerationUsage } from './token-rate.js';
 import type { ThinkingDisplay } from '../agent/types.js';
 import type { OmniConfig } from '../config/index.js';
 import type { HookEventName } from '../hooks/index.js';
-import type { ApprovalRequest } from '../safety/index.js';
-import type { AskResult } from '../tools/ask.js';
+import type { ApprovalRequest, ApprovalResponse } from '../safety/index.js';
+import type { AskQuestion, AskResult } from '../tools/ask.js';
 import type { EditDiff, WriteDiff } from './format.js';
 
 /** 响应流式的实时生成进度（实时 tok/s 速率与用量） */
@@ -47,11 +47,20 @@ export interface TokenUsage {
 }
 
 /** 工具执行完成的展示补充数据（工具卡片 diff 展示用；缺省 undefined = 无补充） */
+/** 网页搜索/抓取来源（DeepSeek chat-demo SourceCard / SearchPanel 对等） */
+export interface ToolSource {
+  title: string;
+  url: string;
+  snippet?: string;
+}
+
 export interface ToolResultDetail {
   /** write_file 写入前后对比（original=null = 本次会话新建文件） */
   diff?: WriteDiff | null;
   /** edit_file 局部替换 diff（仅替换区域；oldLines / newLines 来自 old_string / new_string） */
   edit?: import('./format.js').EditDiff | null;
+  /** web_search / web_fetch 结构化来源（Web 搜索摘要与来源面板用） */
+  sources?: ToolSource[];
 }
 
 export interface Output {
@@ -72,6 +81,8 @@ export interface Output {
   onStreamStart(): void;
   /** 流式正文增量 */
   onAnswer(text: string): void;
+  /** Anthropic 流引用增量（来源 URL/标题；Web 实时来源注册表用，须早于正文中的 [citation:N] 标记） */
+  onCitation?(citation: { url: string; title?: string | null }): void;
   /** 正文结束（console 补换行，让后续内容从新行开始） */
   onAnswerEnd(): void;
   /** 流式生成实时进度（每次 chunk 到达且有实际内容/思考/工具调用时触发） */
@@ -124,7 +135,7 @@ export interface Output {
    * 非交互（管道）自动拒绝（fail-safe）。可选：缺省时 loop 直接拒绝。
    * signal 取消表示该请求已失效：关闭对应交互并返回 false，不影响其它排队请求。
    */
-  requestApproval?(req: ApprovalRequest, signal?: AbortSignal): Promise<boolean>;
+  requestApproval?(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalResponse>;
   /**
    * run_command 实时输出增量（live streaming）。每收到一行 stdout/stderr 推一次。
    * TUI 用 ANSI 原地刷新；Web 用流式追加；console 用 last-N 行滚动。
@@ -138,6 +149,11 @@ export interface Output {
    * signal 取消时关闭对应问答并返回 null，恢复输入区及草稿。
    */
   askUser?(question: string, options: string[], multiple?: boolean, signal?: AbortSignal): Promise<AskResult | null>;
+  /**
+   * 多问题工作流（OpenCode question / Codex request_user_input 对等）：
+   * 一次展示 1..N 题（逐题进度、单选/多选/自定义），返回 answers 矩阵；null = 取消。
+   */
+  askQuestions?(questions: AskQuestion[], signal?: AbortSignal): Promise<AskResult | null>;
   /** 达到最大步数 */
   onMaxSteps(max: number): void;
   /** 交互模式：回显用户输入的消息（TUI 白字灰底气泡；console 直接回显） */

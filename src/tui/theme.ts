@@ -6,6 +6,12 @@
  */
 import { CODE_FG, DIFF_ADD_FG, DIFF_REM_FG, INLINE_CODE_FG, QUOTE_FG } from './markdown.js';
 import type { TuiState } from './state.js';
+import {
+  DEFAULT_THEME_NAME,
+  getAllThemeDefinitions,
+  type ThemeDefinition,
+  type ThemePalette,
+} from '../theme/catalog.js';
 
 /**
  * 主题色板：深色/亮色两套。深色基本维持原样（仅内容默认色从纯白微调为
@@ -15,7 +21,9 @@ import type { TuiState } from './state.js';
  * 自动检测（OSC 10/11 查询），存于 state.themeMode，默认深色。
  */
 export interface TuiTheme {
-  /** 内容区背景（根 Box）：深色不设置（透终端底色），亮色白色——修复亮色模式界面整体仍是黑色 */
+  /** 亮色主题标记（isLightTheme 用；避免基于对象引用判断导致衍生主题误判） */
+  isLight?: boolean;
+  /** 内容区背景（根 Box）：深色默认不设置（透终端底色），亮色/命名主题为其背景色 */
   background?: string;
   /** 输入框底色：与灰块同色融合（深色 #3f3f46 / 亮色 #e4e4e7，用户要求亮色下去掉白色背景） */
   inputBg: string;
@@ -145,6 +153,7 @@ const DARK_THEME: TuiTheme = {
 };
 
 const LIGHT_THEME: TuiTheme = {
+  isLight: true,
   background: '#ffffff', // 内容区白色背景（修复亮色模式界面整体仍黑）
   inputBg: '#e4e4e7', // 与灰块同色（用户要求去掉输入框白色背景，与灰色块融为一体）
   footerBg: '#e4e4e7', // 淡灰（zinc-200）
@@ -190,7 +199,7 @@ const LIGHT_THEME: TuiTheme = {
 
 /** 判断主题是否为亮色（用于 dim 行显式取深色文字等分支） */
 export function isLightTheme(theme: TuiTheme): boolean {
-  return theme === LIGHT_THEME;
+  return theme.isLight === true || theme === LIGHT_THEME;
 }
 
 /**
@@ -217,10 +226,107 @@ export function themeColor(color: string | undefined, theme: TuiTheme): string |
   return color;
 }
 
-/** 解析生效主题：system 跟随终端实测，light/dark 手动强制 */
+/* ---------------- 命名主题目录（OpenCode 主题系统对等） ---------------- */
+
+let catalogCache: { cwd: string; defs: ThemeDefinition[] } | null = null;
+const resolvedThemeCache = new Map<string, TuiTheme>();
+
+/** 重新扫描自定义主题文件（全局/项目 themes 目录）并清空衍生主题缓存 */
+export function refreshThemeCatalog(cwd = process.cwd()): ThemeDefinition[] {
+  const defs = getAllThemeDefinitions(cwd);
+  catalogCache = { cwd, defs };
+  resolvedThemeCache.clear();
+  return defs;
+}
+
+export function getThemeCatalog(cwd = process.cwd()): ThemeDefinition[] {
+  if (!catalogCache) return refreshThemeCatalog(cwd);
+  return catalogCache.defs;
+}
+
+/** 测试/探针注入主题目录（null 恢复磁盘扫描） */
+export function setThemeCatalogForTests(defs: ThemeDefinition[] | null): void {
+  catalogCache = defs ? { cwd: process.cwd(), defs } : null;
+  resolvedThemeCache.clear();
+}
+
+function paletteToTuiOverrides(p: ThemePalette, mode: 'dark' | 'light', base: TuiTheme): Partial<TuiTheme> {
+  const o: Partial<TuiTheme> = {};
+  if (p.bg) o.background = p.bg;
+  const panel = p.panel ?? p.surfaceMuted ?? p.surface;
+  if (panel) {
+    o.inputBg = panel;
+    o.footerBg = panel;
+    o.cardBg = p.surface ?? panel;
+    o.cardOkBg = p.surface ?? panel;
+    o.cardErrBg = p.surface ?? panel;
+    o.suggestBg = p.surface ?? panel;
+  }
+  if (p.text) {
+    o.userText = p.text;
+    o.contentText = p.text;
+    o.inputText = p.text;
+    o.footerText = p.text;
+    o.suggestText = p.text;
+    o.cardDim = p.text;
+    o.cardOkDim = p.text;
+    o.cardErrDim = p.text;
+    o.markText = mode === 'light' ? '#000000' : '#ffffff';
+  }
+  if (p.textMuted) {
+    o.footerDim = p.textMuted;
+    o.contentDim = p.textMuted;
+  }
+  if (p.textDim) o.placeholder = p.textDim;
+  if (p.primary) {
+    o.accentBlue = p.primary;
+    o.suggestSelBg = p.primary;
+    o.suggestSelFg = mode === 'light' ? '#ffffff' : (p.text ?? '#ffffff');
+  }
+  if (p.secondary) {
+    o.modePlan = p.secondary;
+    o.suggestGroup = p.secondary;
+  }
+  if (p.info ?? p.primary) o.modeBuild = (p.info ?? p.primary)!;
+  if (p.border) o.suggestBorder = p.border;
+  if (p.diffAdd) o.diffAdd = p.diffAdd;
+  if (p.diffRemove) o.diffRem = p.diffRemove;
+  if (p.selectionBg) o.selBg = p.selectionBg;
+  if (p.selectionFg) o.selFg = p.selectionFg;
+  return { ...o, effortColors: base.effortColors };
+}
+
+function applyRawTuiOverrides(target: TuiTheme, raw: Record<string, unknown> | undefined): void {
+  if (!raw) return;
+  for (const [k, v] of Object.entries(raw)) {
+    if (k === 'isLight') continue;
+    if (k === 'effortColors' && v && typeof v === 'object' && !Array.isArray(v)) {
+      target.effortColors = { ...target.effortColors, ...(v as Record<string, string>) };
+    } else if (typeof v === 'string' && k in target) {
+      (target as unknown as Record<string, unknown>)[k] = v;
+    }
+  }
+}
+
+/** 解析生效主题：system 跟随终端实测，light/dark 手动强制；再叠加命名主题色板 */
 export function themeFor(state: TuiState): TuiTheme {
   const mode = state.themeMode === 'system' ? state.detectedTheme : state.themeMode;
-  return mode === 'light' ? LIGHT_THEME : DARK_THEME;
+  const base = mode === 'light' ? LIGHT_THEME : DARK_THEME;
+  const name = state.themeName || DEFAULT_THEME_NAME;
+  if (name === DEFAULT_THEME_NAME) return base;
+  const key = `${name}:${mode}`;
+  const cached = resolvedThemeCache.get(key);
+  if (cached) return cached;
+  const def = getThemeCatalog().find((d) => d.name === name);
+  if (!def) return base;
+  const merged: TuiTheme = {
+    ...base,
+    ...paletteToTuiOverrides((mode === 'light' ? def.light : def.dark) ?? {}, mode, base),
+    isLight: mode === 'light',
+  };
+  applyRawTuiOverrides(merged, mode === 'light' ? def.tuiLight : def.tuiDark);
+  resolvedThemeCache.set(key, merged);
+  return merged;
 }
 
 /**

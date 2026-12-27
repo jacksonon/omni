@@ -9,6 +9,7 @@ function normalizeSettings(value) {
     clipboardShortcut: typeof v.clipboardShortcut === 'string' && v.clipboardShortcut.trim() && v.clipboardShortcut.length <= 120 ? v.clipboardShortcut.trim() : DEFAULT_CLIPBOARD_SHORTCUT,
     openAtLogin: v.openAtLogin === true,
     notifications: v.notifications !== false,
+    sound: v.sound === true,
     petEnabled: v.petEnabled !== false,
   };
   for (const name of ['botBounds', 'fullBounds', 'petBounds', 'petChatBounds']) {

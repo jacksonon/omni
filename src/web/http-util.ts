@@ -107,3 +107,44 @@ export function readBody(req: http.IncomingMessage, maxBytes = 32 * 1024 * 1024)
     req.on('error', (err) => fail(err));
   });
 }
+
+/** 读取原始二进制请求体（ZIP 导入等非 JSON 上传）；超限返回 413。 */
+export function readRawBody(req: http.IncomingMessage, maxBytes = 64 * 1024 * 1024): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    let settled = false;
+    const fail = (err: Error & { statusCode?: number }) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+    const declared = Number(req.headers['content-length'] ?? NaN);
+    if (Number.isFinite(declared) && declared > maxBytes) {
+      const err = new Error('请求体过大') as Error & { statusCode?: number };
+      err.statusCode = 413;
+      fail(err);
+      req.resume();
+      return;
+    }
+    const chunks: Buffer[] = [];
+    let size = 0;
+    req.on('data', (c: Buffer | string) => {
+      if (settled) return;
+      const buf = typeof c === 'string' ? Buffer.from(c) : c;
+      size += buf.length;
+      if (size > maxBytes) {
+        const err = new Error('请求体过大') as Error & { statusCode?: number };
+        err.statusCode = 413;
+        fail(err);
+        return;
+      }
+      chunks.push(buf);
+    });
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks));
+    });
+    req.on('aborted', () => fail(new Error('请求中断')));
+    req.on('error', (err) => fail(err));
+  });
+}

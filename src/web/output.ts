@@ -8,15 +8,15 @@
 import type { ThinkingDisplay, SubagentEvent } from '../agent/types.js';
 import type { OmniConfig } from '../config/index.js';
 import type { HookEventName } from '../hooks/index.js';
-import type { ApprovalRequest } from '../safety/index.js';
-import type { AskResult } from '../tools/ask.js';
+import type { ApprovalRequest, ApprovalResponse } from '../safety/index.js';
+import type { AskQuestion, AskResult } from '../tools/ask.js';
 import type { Output, StreamProgress, TokenUsage, ToolResultDetail } from '../output/types.js';
 import type { WebBroadcast } from './events.js';
 
 /** 服务端持有的 pending 注册表（approval / ask 的 resolve 槽） */
 export interface PendingRegistry {
   /** 注册一个审批请求，返回「用户作出决定」的 promise（true = 允许执行） */
-  addApproval(sessionId: string, req: ApprovalRequest): Promise<boolean>;
+  addApproval(sessionId: string, req: ApprovalRequest, opts?: { timeoutMs?: number }): Promise<ApprovalResponse>;
   /** 注册一个提问，返回用户选择（choices 文本数组；null = 取消） */
   addAsk(
     sessionId: string,
@@ -24,19 +24,24 @@ export interface PendingRegistry {
     options: string[],
     multiple: boolean
   ): Promise<AskResult | null>;
+  /** 多问题批量提问（可选：旧测试替身仅实现 addAsk 时 WebOutput 回退逐题询问） */
+  addAskQuestions?(sessionId: string, questions: AskQuestion[]): Promise<AskResult | null>;
 }
 
 /** MessageChannel 式 resolve 槽 */
 export interface PendingApproval {
   sessionId: string;
   request: ApprovalRequest;
-  resolve: (allow: boolean) => void;
+  resolve: (result: ApprovalResponse) => void;
 }
 export interface PendingAsk {
   sessionId: string;
+  /** 首题兼容字段（旧客户端/事件消费方） */
   question: string;
   options: string[];
   multiple: boolean;
+  /** 多问题工作流：完整问题列表（含 options label/description、multiple、custom） */
+  questions?: AskQuestion[];
   resolve: (result: AskResult | null) => void;
 }
 
@@ -113,6 +118,10 @@ export class WebOutput implements Output {
 
   onAnswerEnd(): void {
     this.announce('answer.end');
+  }
+
+  onCitation(citation: { url: string; title?: string | null }): void {
+    this.announce('citation', { url: citation.url, title: citation.title ?? '' });
   }
 
   onToolOutput(text: string, toolSeq?: number): void {
@@ -193,12 +202,26 @@ export class WebOutput implements Output {
     this.announce('tool.output', { chunk, isError, seq: toolSeq ?? this._nextToolSeq++ });
   }
 
-  requestApproval(req: ApprovalRequest): Promise<boolean> {
+  requestApproval(req: ApprovalRequest): Promise<ApprovalResponse> {
     return this.pending.addApproval(this.sessionId, req);
   }
 
   askUser(question: string, options: string[], multiple = false): Promise<AskResult | null> {
     return this.pending.addAsk(this.sessionId, question, options, multiple);
+  }
+
+  async askQuestions(questions: AskQuestion[]): Promise<AskResult | null> {
+    if (this.pending.addAskQuestions) return this.pending.addAskQuestions(this.sessionId, questions);
+    // 兼容仅提供 addAsk 的旧 PendingRegistry：逐题串行并汇总 answers
+    const answers: string[][] = [];
+    for (const q of questions) {
+      const r = await this.pending.addAsk(this.sessionId, q.question, q.options.map((o) => o.label), q.multiple);
+      if (!r) return null;
+      answers.push(Array.isArray(r.choices) ? r.choices.slice() : (r.choice ? [r.choice] : []));
+    }
+    const flat = answers.flat();
+    const labels = new Set(questions.flatMap((q) => q.options.map((o) => o.label)));
+    return { choice: flat.join('、'), custom: flat.some((x) => !labels.has(x)), choices: flat, answers };
   }
 
   onMaxSteps(max: number): void {

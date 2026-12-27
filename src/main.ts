@@ -43,7 +43,7 @@ import { handleHelp } from './cli/help.js';
 import { loadConfig, type ConfigOverrides, type OmniConfig, type ModelEntryConfig } from './config/index.js';
 import { autoFillLimit, resolveContextLimit, resolveReasoningEffortOptions } from './config/model-context.js';
 import { HookRunner, type HooksConfig } from './hooks/index.js';
-import { setEnabledPlugins, pluginHooks, pluginMcpServers } from './agent/plugins.js';
+import { setEnabledPlugins, pluginHooks, pluginMcpServers, loadPluginRuntime } from './agent/plugins.js';
 import { TeamBoard } from './agent/team.js';
 import { createTaskBoardTool, createSendMessageTool } from './tools/team-tools.js';
 import { formatToolCall, approvalDiffText } from './output/format.js';
@@ -51,7 +51,7 @@ import { MiniOutput } from './output/mini.js';
 import type { Output } from './output/types.js';
 import type { PermissionTier } from './safety/policy.js';
 import { SubagentSemaphore } from './agent/semaphore.js';
-import { Safety, type ApprovalRequest } from './safety/index.js';
+import { Safety, approvalAllowed, type ApprovalRequest, type ApprovalResponse } from './safety/index.js';
 import { createAutoReviewer } from './safety/auto-review.js';
 import { isTrustedWorkspace, addTrustedWorkspace } from './safety/trust.js';
 import { wrapSandboxCommand, touchesSandboxPolicy, type SandboxMode, type SandboxOptions } from './safety/sandbox.js';
@@ -116,7 +116,7 @@ function wrapRunCommandWithSandbox(tool: Tool, mode: SandboxMode, sandboxOpts: S
   const original = tool.execute;
   return {
     ...tool,
-    execute: async (args) => {
+    execute: async (args, toolCtx) => {
       const command = String(args.command ?? '');
       // 策略面保护：沙箱内不允许修改 omni 自身的配置/审计/信任清单
       const policyHit = touchesSandboxPolicy(command);
@@ -124,7 +124,7 @@ function wrapRunCommandWithSandbox(tool: Tool, mode: SandboxMode, sandboxOpts: S
         return `已拒绝（沙箱保护）：该命令试图访问 omni 策略文件（匹配 ${policyHit}）。` +
           `如确需操作，请在关闭沙箱（config sandbox=off）或经审批后手动执行。`;
       }
-      const wrapped = wrapSandboxCommand(mode, process.cwd(), command, sandboxOpts);
+      const wrapped = wrapSandboxCommand(mode, toolCtx?.cwd ?? process.cwd(), command, sandboxOpts);
       // fail-closed：平台无沙箱原语 → 拒绝（沙箱启用时默认，见 config/index.ts）
       if (!wrapped.protected && sandboxOpts.failClosed) {
         return `已拒绝（fail-closed）：当前平台没有可用的沙箱实现（sandbox-exec / bwrap / firejail）。` +
@@ -140,7 +140,7 @@ function wrapRunCommandWithSandbox(tool: Tool, mode: SandboxMode, sandboxOpts: S
           `为避免虚假安全感，sandboxFailClosed 开启时拒绝执行。` +
           `如需接受「尽力而为」的弱保证，请设 sandboxFailClosed: false；或在 macOS 上运行获得 Seatbelt 内核强制。`;
       }
-      let result = await original({ ...args, command: wrapped.command });
+      let result = await original({ ...args, command: wrapped.command }, toolCtx);
       if (wrapped.note) {
         const warn = wrapped.protected ? wrapped.note : `⚠️ ${wrapped.note}`;
         result = `${result}\n\n${warn}`;
@@ -167,16 +167,17 @@ function wrapRunCommandWithSandbox(tool: Tool, mode: SandboxMode, sandboxOpts: S
  */
 export function prepareRun(
   overrides: ConfigOverrides,
-  opts: { allowMissingKey?: boolean } = {}
+  opts: { allowMissingKey?: boolean; cwd?: string } = {}
 ): RunContext {
-  const cfg = loadConfig(overrides);
+  const cwd = path.resolve(opts.cwd ?? process.cwd());
+  const cfg = loadConfig(overrides, cwd);
   // 默认模型（cfg.model）的端点配置：从 providers 展开后的内部 models 表解析（每模型
   // 独立密钥/端点/UA 是合法用法——用户把密钥放在 providers 分组里而不写顶层 apiKey 时，
   // 不应报「未找到 API Key」闪退，从默认模型的端点配置解析即可）
   const defModel = cfg.models?.[cfg.model];
   // 未信任工作区：项目层 provider 的 baseURL/headers/密钥不可信（防止把环境 API Key 发往仓库指定端点）。
   // 若用户在交互提示中批准信任，attachRuntime 会用完整配置重建 modelEndpoints。
-  const workspaceTrustedNow = isTrustedWorkspace(process.cwd());
+  const workspaceTrustedNow = isTrustedWorkspace(cwd);
   const blockedDefProvider = !workspaceTrustedNow && !!defModel?.provider && cfg.providerOrigins?.[defModel.provider] === 'project';
   const safeDefHeaders = blockedDefProvider ? undefined : defModel?.headers;
   let apiKey = (blockedDefProvider ? cfg.apiKey : defModel?.apiKey ?? cfg.apiKey);
@@ -222,7 +223,7 @@ ${
     apiKey
   );
   const messages: ChatCompletionMessageParam[] = [];
-  const runOpts: RunOptions = { tools, stream: true, maxSteps: cfg.maxSteps, showThinking: cfg.showThinking };
+  const runOpts: RunOptions = { tools, stream: true, maxSteps: cfg.maxSteps, showThinking: cfg.showThinking, cwd };
   return { cfg, client, messages, runOpts };
 }
 
@@ -235,7 +236,7 @@ export async function resolveWorkspaceTrust(cwd: string, output: Output): Promis
   if (isTrustedWorkspace(cwd)) return true;
   if (!output.requestApproval) return false;
   try {
-    const ok = await output.requestApproval({
+    const res = await output.requestApproval({
       tool: 'workspace-trust',
       summary: cwd,
       reason:
@@ -243,6 +244,7 @@ export async function resolveWorkspaceTrust(cwd: string, output: Output): Promis
         '不信任则以只读模式运行（拒绝所有写操作，且 hooks/MCP 服务器/技能/子代理定义/项目记忆都不加载；' +
         '/permission 锁定为只读）',
     });
+    const ok = approvalAllowed(res);
     if (ok) addTrustedWorkspace(cwd);
     return ok;
   } catch {
@@ -268,8 +270,9 @@ let untrustedWarned = false;
 export async function attachRuntime(
   ctx: RunContext,
   output: Output,
-  opts: { trust?: boolean } = {}
+  opts: { trust?: boolean; cwd?: string } = {}
 ): Promise<void> {
+  const runtimeCwd = path.resolve(opts.cwd ?? ctx.runOpts.cwd ?? process.cwd());
   const { cfg, client } = ctx;
   // OpenTelemetry 导出：默认关闭，仅 cfg.telemetry.enabled && endpoint 时生效。
   initTelemetry(cfg.telemetry);
@@ -284,22 +287,43 @@ export async function attachRuntime(
   // 审批回调缺省 = 拒绝（fail-safe）；Output 实现了 requestApproval 则用它。
   // 注意 bind(output)：实现里用了 this（ConsoleOutput 串行队列 / TuiOutput 审批队列），
   // 未绑定直接传递会在 Safety 侧以普通函数调用 → this 错位 → 静默抛错被 fail-safe 吞掉（审批永不弹出）
-  const requestApproval: (req: ApprovalRequest) => Promise<boolean> | boolean = output.requestApproval
+  const requestApproval: (req: ApprovalRequest) => Promise<ApprovalResponse> | ApprovalResponse = output.requestApproval
     ? output.requestApproval.bind(output)
     : () => false;
   // ask_user 提问回调（Output 层实现 UI——console readline / TUI 选项面板）；
   // 未实现/非交互 → undefined（工具返回「无法询问」，模型自行决定）
-  const askUser = output.askUser ? (q: string, options: string[], multiple: boolean) => withPetInteraction('ask', () => output.askUser!(q, options, multiple)) : undefined;
+  const askUser = output.askUser ? (q: string, options: string[], multiple = false) => withPetInteraction('ask', () => output.askUser!(q, options, multiple)) : undefined;
+  const askQuestions = output.askQuestions
+    ? (questions: import('./tools/ask.js').AskQuestion[], signal?: AbortSignal) =>
+        withPetInteraction('ask', () => output.askQuestions!(questions, signal))
+    : undefined;
+  ctx.runOpts.askUser = askUser;
+  ctx.runOpts.askQuestions = askQuestions;
   // 插件系统（2026-09 PLG）：启用清单来自配置；未信任目录整体忽略插件
   //（插件 hooks/MCP 会执行命令——信任边界与全局 hooks 一致处理）
   setEnabledPlugins(trusted ? cfg.plugins : []);
+  // 可执行插件（plugin.json executable）：加载 commands/hooks/tools；不可信/未配置时为空
+  // （插件脚本可执行任意代码，与 hooks/MCP 同信任边界；单个插件失败只记录错误不崩溃）
+  const pluginRuntime = trusted
+    ? await loadPluginRuntime({ cwd: runtimeCwd })
+    : { commands: {}, hooks: {}, tools: [], errors: [] as string[] };
+  if (pluginRuntime.errors.length > 0) {
+    for (const err of pluginRuntime.errors) {
+      if (process.env.OMNI_DEBUG) console.warn(`[plugin] ${err}`);
+    }
+  }
   // Hooks 生命周期自动化（对标 Claude Code）：配置了 hooks 才创建（未配置 = no-op）。
   // **未信任目录跳过 hooks**（项目 omni.json 可注入 PreToolUse hook 执行任意 shell——
   // 这是仓库注入恶意配置的主要载体；全局 hooks 也被跳过，提示用户先信任目录）。
   // hook 输出经 Output.onHookOutput 回显（TUI 对话流 / console dim 行）；超时/失败降级放行
   if (trusted) {
-    // 插件 hooks 先合并（用户配置在同 matcher 上优先——后层覆盖）
+    // 插件 hooks 先合并（manifest hooks + 可执行插件导出的 hooks；用户配置最后覆盖）
     const mergedHooks: HooksConfig = { ...pluginHooks() };
+    for (const [event, defs] of Object.entries(pluginRuntime.hooks)) {
+      if (!Array.isArray(defs)) continue;
+      const key = event as keyof HooksConfig;
+      mergedHooks[key] = [...(mergedHooks[key] ?? []), ...defs] as never;
+    }
     for (const [event, defs] of Object.entries(cfg.hooks ?? {})) {
       if (!Array.isArray(defs)) continue;
       const key = event as keyof HooksConfig;
@@ -307,7 +331,7 @@ export async function attachRuntime(
     }
     ctx.runOpts.hooks = new HookRunner({
       hooks: mergedHooks,
-      cwd: process.cwd(),
+      cwd: runtimeCwd,
       onOutput: (event, lines) => output.onHookOutput?.(event, lines),
     });
   }
@@ -317,7 +341,7 @@ export async function attachRuntime(
   const autoReviewer = createAutoReviewer({
     client,
     model: cfg.model,
-    describeContext: () => ({ cwd: process.cwd(), tier: effectiveTier, sandbox: cfg.sandbox }),
+    describeContext: () => ({ cwd: runtimeCwd, tier: effectiveTier, sandbox: cfg.sandbox }),
     onVerdict: (req, verdict) => output.onAutoReview?.(req, verdict),
   });
   const autoReviewGate = (req: ApprovalRequest) => (cfg.autoReview ? autoReviewer(req) : Promise.resolve(null));
@@ -350,6 +374,7 @@ export async function attachRuntime(
   ctx.runOpts.permission = effectiveTier;
   ctx.runOpts.trusted = trusted;
   ctx.runOpts.sandbox = cfg.sandbox;
+  ctx.runOpts.cwd = runtimeCwd;
   // 可用模型列表（顶层 model + config models/providers 展开；/model 切换用）
   // 默认模型端点同样优先取 models.<model>（与 prepareRun 的解析一致）
   // 顶层 model 已在列表首位；models 表里同名的条目跳过，避免 /model 面板重复列出
@@ -422,6 +447,7 @@ export async function attachRuntime(
   // 未信任目录：跳过项目记忆（agentsFile）与技能清单（skills）——仓库可注入 AGENTS.md
   // / SKILL.md 恶意指令；全局记忆（globalAgentsFile）保留（用户自己的偏好，可信）。
   ctx.runOpts.context = {
+    cwd: runtimeCwd,
     agentsFile: trusted ? cfg.agentsFile : false,
     globalAgentsFile: cfg.globalAgentsFile,
     autoMemory: cfg.autoMemory,
@@ -518,7 +544,7 @@ export async function attachRuntime(
   }
   // ask_user：运行时注入提问回调（非交互输出（管道/单任务无 UI）时仍注册——工具
   // 返回「无法询问」让模型自行决定，不打断任务）
-  toolchain.push(createAskUserTool(askUser));
+  toolchain.push(createAskUserTool(askUser, askQuestions));
   // TodoWrite 任务清单工具（P1）：模型管理结构化 todo 列表
   toolchain.push(createTodoWriteTool(ctx.runOpts));
   // WebFetch 内置工具（P1）：URL 抓取 → 转纯文本
@@ -526,7 +552,7 @@ export async function attachRuntime(
   // WebSearch 内置工具（P1）：关键词 → 搜索结果（title/url/snippet）
   toolchain.push(createWebSearchTool(cfg.webSearchApiKey));
   // diagnose 诊断工具（P1）：运行 typecheck/lint 返回诊断摘要
-  toolchain.push(createDiagnoseTool(process.cwd()));
+  toolchain.push(createDiagnoseTool(runtimeCwd));
   // Team 协作（2026-09 DYN）：共享任务看板 + SendMessage（主代理/子代理共用）
   ctx.runOpts.team = new TeamBoard();
   toolchain.push(createTaskBoardTool(ctx.runOpts));
@@ -553,8 +579,12 @@ export async function attachRuntime(
   ctx.runOpts.onBackgroundResult = (r) => output.onBackgroundSubagentDone?.(r);
   // 未信任目录：跳过项目级子代理定义（.agents/subagents/*.md 可能被仓库植入
   // 恶意模型/权限配置）；delegate 工具本身也不注册（子代理是项目级概念）。
-  ctx.runOpts.subagents = trusted ? await discoverSubagents() : [];
-  // 基础工具链（静态 + delegate，不含 MCP）：/mcp 重连时以此为基底重建 tools
+  ctx.runOpts.subagents = trusted ? await discoverSubagents(runtimeCwd) : [];
+  // 可执行插件导出的工具（不覆盖内置/已注册同名工具）
+  for (const t of pluginRuntime.tools) {
+    if (!toolchain.some((x) => x.name === t.name)) toolchain.push(t);
+  }
+  // 基础工具链（静态 + delegate + 插件工具，不含 MCP）：/mcp 重连时以此为基底重建 tools
   ctx.runOpts.baseTools = toolchain;
   // MCP 服务器：插件声明 + 用户配置（同名用户配置优先），2026-09 PLG
   // **未信任目录整体跳过**（与 hooks 同口径）：stdio server 会在启动时拉起配置里的任意
@@ -572,6 +602,8 @@ export async function attachRuntime(
     // 实时取值：/model 切换重建 client 后，sampling 继续沿用旧端点是 stale——getters 读 modelRuntime
     getClient: () => ctx.runOpts.modelRuntime?.client ?? client,
     getModel: () => ctx.runOpts.modelRuntime?.model ?? cfg.model,
+    // 通知透传到运行器（Web/TUI 本地调度器在启动后设置 runOpts.onMcpNotify）
+    onNotify: (serverName, method, params) => { ctx.runOpts.onMcpNotify?.(serverName, method, params); },
   });
   ctx.runOpts.mcpHandlers = mcpHandlers;
   const mcpHandles = trusted ? await discoverMcpServers(mergedMcpServers, mcpHandlers) : [];
@@ -700,7 +732,7 @@ async function pickSessionId(
  */
 export const CONSOLE_COMMANDS: ReadonlySet<string> = new Set([
   'help', 'exec', 'review', 'resume', 'fork', 'archive', 'unarchive', 'delete',
-  'mcp-server', 'acp', 'web', 'pair', 'service', 'mcp', 'plugin', 'completion', 'preset',
+  'mcp-server', 'acp', 'web', 'pair', 'service', 'mcp', 'plugin', 'automations', 'completion', 'preset',
   'import', 'watch', 'mini', 'update', 'server', 'bot', 'pet',
 ]);
 
@@ -926,6 +958,12 @@ export async function main(makeOutput: (cfg: OmniConfig) => Output): Promise<voi
   if (taskArgs[0] === 'plugin') {
     const { runPluginCommand } = await import('./cli/plugin.js');
     process.exitCode = await runPluginCommand(taskArgs.slice(1));
+    return;
+  }
+  // omni automations：定时自动化独立守护进程 / 手动触发 / event 注入 / 管理
+  if (taskArgs[0] === 'automations' || taskArgs[0] === 'automation') {
+    const { runAutomationCommand } = await import('./cli/automation.js');
+    process.exitCode = await runAutomationCommand(taskArgs.slice(1));
     return;
   }
   // omni preset：能力一键预设（1.0 P1-6）——omni preset browser 装浏览器自动化双雄 MCP

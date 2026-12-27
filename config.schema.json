@@ -144,6 +144,118 @@
       "default": "center",
       "description": "兼容保留（已忽略）：旧版 TUI 底部状态行水平对齐——该行已移除"
     },
+    "keybinds": {
+      "type": "object",
+      "description": "可配置快捷键（OpenCode keybinds 对等）：动作 id → 键串（逗号分隔多绑定，支持 <leader> 前缀；false / \"none\" 解绑；leader 设置前缀键，默认 ctrl+x）。保留既有 Ctrl+X 快捷键与 Ctrl+P 命令面板；/keymap 面板可捕获修改",
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string" },
+          { "type": "array", "items": { "type": "string" } },
+          { "type": "boolean", "enum": [false] }
+        ]
+      }
+    },
+    "leader": {
+      "type": "object",
+      "description": "Leader 前缀行为（OpenCode leader.timeout 对等）",
+      "properties": {
+        "timeout": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "等待 leader 后续按键的毫秒数（默认 2000）"
+        }
+      },
+      "additionalProperties": false
+    },
+    "terminal": {
+      "type": "object",
+      "description": "终端标题开关（OpenCode terminal.title 对等；默认 true，false 时不管理标题）",
+      "properties": {
+        "title": { "type": "boolean", "default": true }
+      },
+      "additionalProperties": false
+    },
+    "theme": {
+      "description": "跨端主题（OpenCode theme.name/mode 对等）：name 为命名主题（内置 opencode/tokyonight/gruvbox/catppuccin/nord/dracula，或 ~/.config/omni/themes、~/.config/opencode/themes、项目 .omni/themes、.opencode/themes 下的 JSON 自定义主题）；mode 为 system/light/dark。也兼容字符串简写 \"tokyonight\"",
+      "oneOf": [
+        { "type": "string", "minLength": 1, "maxLength": 80 },
+        {
+          "type": "object",
+          "properties": {
+            "name": { "type": "string", "minLength": 1, "maxLength": 80 },
+            "mode": { "enum": ["system", "light", "dark"] }
+          },
+          "additionalProperties": false
+        }
+      ]
+    },
+    "attention": {
+      "type": "object",
+      "description": "Attention 通知（OpenCode attention + Codex notification 对等）：TUI/mini/console 终端桌面通知与提示音开关/协议/焦点条件（默认关闭，opt-in）",
+      "properties": {
+        "notifications": { "type": "boolean", "description": "是否触发终端桌面通知（默认 false）" },
+        "method": { "enum": ["auto", "osc9", "osc777", "bel"], "description": "终端通知协议：auto 按 TERM_PROGRAM 检测（Ghostty/iTerm2/Kitty/WezTerm/Warp → osc9，其余 bel）" },
+        "condition": { "enum": ["unfocused", "always"], "description": "通知触发条件：unfocused（默认，终端失焦才通知，依赖终端 focus 事件）/ always" },
+        "sound": { "type": "boolean", "description": "是否播放提示音（默认 false；OpenCode attention.sound 对等）" },
+        "volume": { "type": "number", "minimum": 0, "maximum": 1, "description": "提示音音量 0..1（默认 0.5）" },
+        "sounds": {
+          "type": "object",
+          "description": "按事件类型覆盖提示音文件（default/question/permission/error/done/subagent_done）；缺省回退终端 BEL",
+          "properties": {
+            "default": { "type": "string" },
+            "question": { "type": "string" },
+            "permission": { "type": "string" },
+            "error": { "type": "string" },
+            "done": { "type": "string" },
+            "subagent_done": { "type": "string" }
+          },
+          "additionalProperties": false
+        }
+      },
+      "additionalProperties": false
+    },
+    "tui": {
+      "type": "object",
+      "description": "TUI 全屏模式配置：statusLine 为底部信息行有序段 id（directory/io/cache/context/cost/model/effort/mode/rate；缺省固定布局，空数组隐藏）",
+      "properties": {
+        "statusLine": {
+          "type": "array",
+          "items": {
+            "enum": ["directory", "io", "cache", "context", "cost", "model", "effort", "mode", "rate"]
+          }
+        }
+      },
+      "additionalProperties": false
+    },
+    "mini": {
+      "type": "object",
+      "description": "mini 模式配置（Codex 对等）：statusLine 有序项（Codex tui.status_line 命名：model/model-with-reasoning/reasoning/current-dir/project-name/git-branch/context-window-size/context-used/context-remaining/used-tokens/total-input-tokens/total-output-tokens/status/run-state/permissions/version/estimated-thread-cost/session-id/task-progress/plan-mode；空数组隐藏）；terminalTitle 有序项或 false 关闭（Codex terminal_title：app-name/project-name/current-dir/activity/run-state/thread-name/thread-title/git-branch/context-remaining/context-used/model-with-reasoning/reasoning/version/used-tokens/total-input-tokens/total-output-tokens/estimated-thread-cost/permissions/task-progress）",
+      "properties": {
+        "statusLine": { "type": "array", "items": { "type": "string" } },
+        "terminalTitle": {
+          "oneOf": [
+            { "type": "boolean", "enum": [false] },
+            { "type": "array", "items": { "type": "string" } }
+          ]
+        }
+      },
+      "additionalProperties": false
+    },
+    "favoriteModels": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "TUI 模型面板收藏（provider/model 键；OpenCode model-preference 对等）"
+    },
+    "recentModels": {
+      "type": "array",
+      "items": { "type": "string" },
+      "description": "TUI 模型面板最近使用（最新在前，最多 10 个）"
+    },
+    "webSearch": {
+      "type": "boolean",
+      "default": true,
+      "description": "智能搜索开关（DeepSeek Web「智能搜索」对等）：false 时不向模型暴露 web_search 工具；Web 输入区开关切换并持久化"
+    },
     "language": {
       "enum": [
         "zh",
@@ -301,6 +413,16 @@
       "type": "array",
       "items": { "type": "string" },
       "description": "启用的插件名列表（插件位于 ~/.config/omni/plugins/<名>/plugin.json；打包 skills/子代理/hooks/MCP）"
+    },
+    "commands": {
+      "type": "object",
+      "description": "自定义斜杠命令（OpenCode ConfigCommand / Codex reusable prompts 对等）：{ 名称: { template, description?, agent?, model?, variant?, subtask?, subagent? } }；模板支持 $ARGUMENTS/$1..$N 与 !`shell`；同名文件命令会被配置覆盖",
+      "additionalProperties": { "$ref": "#/definitions/customCommand" }
+    },
+    "command": {
+      "type": "object",
+      "description": "旧版自定义命令字段（与 commands 合并，commands 优先）",
+      "additionalProperties": { "$ref": "#/definitions/customCommand" }
     },
     "contextLimit": {
       "type": "number",
@@ -505,6 +627,35 @@
     }
   },
   "definitions": {
+    "customCommand": {
+      "type": "object",
+      "required": ["template"],
+      "properties": {
+        "template": {
+          "type": "string",
+          "description": "命令模板：$ARGUMENTS / $1..$N；最后一个占位吃掉剩余参数；无占位时尾部追加参数；!`cmd` 仅从模板原文识别并执行 shell"
+        },
+        "description": { "type": "string" },
+        "agent": { "type": "string" },
+        "model": {
+          "oneOf": [
+            { "type": "string" },
+            {
+              "type": "object",
+              "properties": {
+                "providerID": { "type": "string" },
+                "model": { "type": "string" },
+                "provider": { "type": "string" },
+                "variant": { "type": "string" }
+              }
+            }
+          ]
+        },
+        "variant": { "type": "string" },
+        "subtask": { "type": "boolean" },
+        "subagent": { "type": "boolean" }
+      }
+    },
     "modelEntry": {
       "type": "object",
       "properties": {
@@ -565,8 +716,8 @@
           "description": "发给 API 的真实模型名（目录友好名 ≠ API 名）"
         },
         "protocol": {
-          "enum": ["completions", "responses"],
-          "description": "传输协议：completions（默认，/chat/completions）/ responses（/responses，muse-spark 等 Responses-only 模型；未配置时 muse-spark 按名自动走 responses）"
+          "enum": ["completions", "responses", "anthropic"],
+          "description": "传输协议：completions（默认，/chat/completions）/ responses（/responses，muse-spark 等 Responses-only 模型；未配置时 muse-spark 按名自动走 responses）/ anthropic（/anthropic/v1/messages，DeepSeek 扩展模式服务端工具）"
         },
         "displayName": {
           "type": "string"
@@ -676,8 +827,8 @@
           "type": "string"
         },
         "protocol": {
-          "enum": ["completions", "responses"],
-          "description": "传输协议（muse-spark 等 Responses-only 模型配 responses；未配置时按名自动）"
+          "enum": ["completions", "responses", "anthropic"],
+          "description": "传输协议（muse-spark 等 Responses-only 模型配 responses；DeepSeek 扩展模式配 anthropic；未配置时按名自动）"
         },
         "displayName": {
           "type": "string"

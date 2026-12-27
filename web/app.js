@@ -54,12 +54,23 @@ const state = {
   cfgModelName: null,       // 设置 → 模型配置 tab 当前编辑的模型名
   sessionStats: new Map(),  // sessionId -> { turns, steps, llmMs, toolsMs, genMs, cached }
   sessionUsage: new Map(),  // sessionId -> { prompt, completion, total, cached, lastPrompt, costUsd }
-  messageQueue: [],     // 运行中 Enter 入队的消息（仅当前会话）
+  messageQueue: [],     // 旧本地队列（兼容保留；服务端持久队列见 state.inbox）
+  inbox: [],            // 服务端持久队列项（当前会话；OpenCode input_inbox 对等，SSE inbox.updated 同步）
+  stashItems: [],       // Prompt Stash 列表（GET /api/stash 缓存）
+  themes: [],           // 跨端主题目录（GET /api/themes：内置 + themes/*.json 自定义）
+  themeName: 'opencode', // 当前命名主题（与 TUI config.theme.name 共享）
+  themeListQuery: '',   // Web 主题面板搜索查询
+  themePreviewIndex: -1, // 主题面板高亮/预览下标（-1 = 未预览）
   historyLimit: 60,       // 历史渲染消息数上限（长会话分页，防 DOM 爆炸；“加载更多”累加）
   historyCache: null,     // 当前会话完整历史缓存 { id, data }（分页重绘不重复请求）
+  draftCwd: null,         // 新建会话草稿的工作目录（不切全局工作区；发送时显式传给 POST /api/sessions）
   steerText: null,      // 运行中 Cmd+Enter 打断消息（仅当前会话，优先于 queue）
   delegateRuns: [],     // 运行中 delegate 子代理（输入框上方面板；{seq,title,status,stopped,stopRequested,expanded,items,dropped}）
   attachments: [],      // 输入区附件（+ 按钮/拖拽采集；{ id, kind: image|text|path, name, size, dataUrl?, content? }）
+  notifications: [],    // 通知中心（分类/未读；{ id, category, sessionId, sessionTitle, text, ts, read, refId? }）
+  systemNotifications: false, // 系统级桌面通知（浏览器 Notification API；localStorage 持久化 + 需授权）
+  notifSeq: 0,          // 通知递增 id
+  notifFilter: 'all',   // 通知中心当前分类过滤
 };
 
 /* ---------------- 工具 ---------------- */
@@ -146,15 +157,52 @@ const I18N_ZH = {
   'composer.runningQueued': '运行中 · ⏳ 排队 {n} 条 · Enter 排队 · ⌘/Ctrl+Enter 打断',
   'composer.queued': '⏳ 排队中（{n}）',
   'composer.chooseSession': '选择或新建会话',
+  'composer.deepThink': '深度思考',
+  'composer.deepThinkTip': '先思考后回答，解决推理问题',
+  'composer.webSearch': '智能搜索',
+  'composer.webSearchTip': '按需搜索网页',
   // 消息操作
   'msg.copy': '复制',
+  'msg.continue': '继续生成',
   'msg.rewrite': '重新编写',
   'msg.retry': '重试',
+  'msg.edit': '编辑消息',
+  'msg.regenerate': '重新生成',
+  'msg.versions': '消息版本',
+  'msg.prevVersion': '上一个版本',
+  'msg.nextVersion': '下一个版本',
+  'msg.cancel': '取消',
+  'msg.send': '发送',
   // 通知（右上角 Alert notification）
   'notify.copied': '已复制',
   'notify.copyFailed': '复制失败',
   'notify.modelSwitched': '已切换到 {model}',
   'notify.saved': '✓ 已保存',
+  // 通知中心（分类 / 未读；OpenCode attention/session-tabs unread 对等）
+  'notif.title': '通知中心',
+  'notif.desc': '按分类保留会话完成、审批、提问、错误与后台子代理通知；未读项在侧栏会话行与铃铛上标记，点击通知跳转会话并标为已读。',
+  'notif.empty': '暂无通知',
+  'notif.noneMatch': '该分类暂无通知',
+  'notif.markAll': '全部已读',
+  'notif.clearRead': '清除已读',
+  'notif.allRead': '已全部标为已读（{n} 条）',
+  'notif.cleared': '已清除已读通知',
+  'notif.unread': '{n} 条未读',
+  'notif.cat.all': '全部',
+  'notif.cat.permission': '审批',
+  'notif.cat.question': '提问',
+  'notif.cat.done': '完成',
+  'notif.cat.error': '错误',
+  'notif.cat.subagent': '子代理',
+  'notif.cat.info': '信息',
+  'notif.permissionText': '需要审批：{tool} · {summary}',
+  'notif.questionText': '等待回答：{question}',
+  'notif.doneText': '任务完成',
+  'notif.errorText': '请求失败：{msg}',
+  'notif.subagentDone': '后台子代理「{name}」完成',
+  'notif.subagentFailed': '后台子代理「{name}」失败',
+  'notif.mcpGap': 'MCP 事件流出现缺口：{server}/{event}（可能丢失事件）',
+  'notif.sessionLabel': '会话：{name}',
   // 附件
   'attach.remove': '移除附件',
   'attach.imageTooLarge': '⚠ 图片超过 4MB 上限，已跳过：{name}',
@@ -162,6 +210,7 @@ const I18N_ZH = {
   'attach.truncated': '（已截断，可用 read_file 定向读取）',
   'attach.running': '⚠ 运行中无法附带附件，请等待当前回复完成',
   'attach.image': '图片',
+  'attach.path': '路径',
   // 权限
   'perm.full': '完全访问',
   'perm.safe': '帮我批准',
@@ -187,15 +236,97 @@ const I18N_ZH = {
   'ask.customPlaceholder': '自定义输入（可选）',
   'ask.userChoice': '（用户选择：{choices}）',
   'ask.userCancelled': '（用户取消）',
-  // 思考 / 工具
+  'approval.remember': '本会话记住',
+  'approval.denyFeedback': '拒绝并说明…',
+  'approval.feedbackPlaceholder': '告诉 Omni 应该怎么做（空 = 直接拒绝）',
+  'approval.feedbackSend': '提交拒绝说明',
+  'approval.allowedSession': '✓ 已允许（本会话记住）',
+  'approval.deniedFeedback': '✗ 已拒绝并说明：{feedback}',
+  'ask.progress': '问题 {n}/{total}',
+  'ask.next': '下一题',
+  'ask.back': '上一题',
+  'ask.unanswered': '未作答',
+  'ask.userChoiceMulti': '（用户回答：{answers}）',
+  // 思考 / 工具（DeepSeek 对等标题：正在思考 / 已思考（用时 N 秒）/ 已停止）
   'thinking.running': 'thinking · {dur}',
   'thinking.done': 'thinking · {n} 字符 · {dur}',
   'thinking.collapsed': 'thinking · {dur}',
+  'thinking.deep.running': '正在思考',
+  'thinking.deep.done': '已思考（用时 {n} 秒）',
+  'thinking.deep.doneOne': '已思考（用时 1 秒）',
+  'thinking.deep.stopped': '已停止',
   'tool.running': '执行中',
   'tool.failed': '失败',
   'tool.ok': '完成',
   'tool.noOutput': '（无输出）',
   'tool.nchars': '{n} 字符',
+  // DeepSeek 对等：搜索来源摘要/面板
+  'search.result': '搜索结果',
+  'search.panelLabel': '搜索结果',
+  'search.readPage': '已阅读 1 个网页',
+  'search.readPages': '已阅读 {n} 个网页',
+  'search.fetchedPage': '已阅读网页',
+  'search.noSources': '无可展示来源',
+  'search.noResults': '未找到相关结果',
+  'search.failed': '搜索失败',
+  'search.failedFetch': '抓取失败',
+  'search.deepOne': '搜索到 1 个网页',
+  'search.deepPages': '搜索到 {n} 个网页',
+  'search.deepNoResults': '未搜索到合适内容',
+  'search.deepFailed': '联网搜索暂不可用',
+  'timeline.thinking': '正在思考',
+  'timeline.done': '已思考（用时 {n} 秒）',
+  'timeline.doneOne': '已思考（用时 1 秒）',
+  'timeline.stopped': '已停止',
+  'timeline.searching': '正在搜索',
+  'timeline.browsing': '正在浏览网页',
+  'timeline.searchingQuery': '正在搜索「{q}」',
+  'timeline.deepSearching': '正在搜索',
+  'timeline.openingUrl': '正在打开网页 {url}',
+  'timeline.openFailed': '浏览失败',
+  'timeline.onePage': '浏览 1 个页面',
+  'timeline.pages': '浏览 {n} 个页面',
+  'timeline.viewAllPages': '查看全部 {n} 个页面',
+  'timeline.findIntro': '查找关键词',
+  'timeline.finding': '正在查找关键词',
+  'timeline.findFailed': '查找失败',
+  'timeline.readLinkFailed': '阅读链接失败',
+  'timeline.thinkingSwitch': '思考过程',
+  'timeline.readingLink': '正在阅读链接',
+  'timeline.imageSearching': '图像搜索中...',
+  'export.title': '导出会话',
+  'export.format': '格式',
+  'export.location': '位置',
+  'export.markdown': 'Markdown',
+  'export.json': 'JSON',
+  'export.project': '项目目录',
+  'export.temp': '临时目录',
+  'export.options': '选项',
+  'export.thinking': '思考',
+  'export.tools': '工具',
+  'export.sanitize': '脱敏',
+  'export.include': '包含',
+  'export.exclude': '排除',
+  'export.on': '开启',
+  'export.off': '关闭',
+  'export.copy': '复制',
+  'export.save': '保存到文件',
+  'export.copied': '已复制到剪贴板',
+  'export.saved': '已保存到',
+  'export.resultTitle': '会话已导出',
+  'export.copyPath': '复制路径',
+  'export.pathCopied': '已复制',
+  'export.failed': '导出失败：{msg}',
+  'export.hint': '↑↓ 选择 · ←→/空格 切换 · Enter 保存 · C 复制',
+  'export.close': '关闭',
+  'fork.title': '分叉会话',
+  'fork.full': '完整会话',
+  'fork.pending': '正在分叉…',
+  'fork.done': '已分叉新会话',
+  'fork.empty': '该会话还没有可用的用户消息',
+  'fork.fromMessage': '从此消息分叉',
+  'fork.attachments': '（{n} 个附件）',
+  'msg.fork': '从此消息分叉',
   // 子代理
   'subagent.running': '运行中',
   'subagent.thinking': '思考中',
@@ -206,10 +337,15 @@ const I18N_ZH = {
   'cmd.loading': '执行中…',
   'cmd.failed': '✗ 命令执行失败：{msg}',
   'cmd.none': '命令执行完成（无输出）',
+  'cmd.custom': '自定义命令',
   'send.failed': '✗ 发送失败：{msg}',
   'session.new': '新会话',
   'session.newStarted': '已新建会话（旧会话保留在列表）',
   'session.title': '会话',
+  'session.timeToday': '今天',
+  'session.timeYesterday': '昨天',
+  'session.time7days': '7 天内',
+  'session.time30days': '30 天内',
   'empty.sessions': '暂无会话',
   'empty.searchSessions': '没有匹配的会话',
   'pet.settings': '宠物',
@@ -251,12 +387,31 @@ const I18N_ZH = {
   'settings.skillsSub': '模型按需加载的技能（SKILL.md）。新建写入项目 .agents/skills，刷新后即时发现；网络检索安装仍走 /skill find|add。',
   'settings.plugins': '插件',
   'settings.pluginsSub': '插件 = plugin.json 清单（skills/agents/hooks/mcpServers）。安装即启用；hooks/MCP 会执行命令，请只安装可信来源。',
+  'settings.history': '数据',
+  'settings.historySub': '导出全部会话为 ZIP（兼容 DeepSeek chat-demo 历史格式），或从 ZIP 导入并覆盖当前全部历史。',
+  'backup.exportTitle': '导出历史',
+  'backup.exportDesc': '下载 omni_data-日期.zip（manifest + 会话 JSON + 索引）；不包含 API Key 与设置。',
+  'backup.export': '导出 ZIP',
+  'backup.exported': '历史已导出',
+  'backup.exportFailed': '导出失败：{msg}',
+  'backup.importTitle': '导入历史',
+  'backup.importDesc': '选择 DeepSeek / Omni 历史 ZIP；校验通过后覆盖当前全部会话，失败保留原历史。',
+  'backup.import': '导入 ZIP',
+  'backup.confirmImport': '导入将覆盖当前全部会话历史，且不可撤销，继续吗？',
+  'backup.imported': '已导入 {n} 个会话',
+  'backup.importFailed': '导入失败：{msg}',
   'settings.autoReview': 'AI 自动审批',
   'settings.autoReviewDesc': '需要审批的操作先经模型审阅（approve 放行 / deny 拒绝），失败回退人工审批；不改变权限与沙箱边界。',
   'settings.autoReviewShort': '自动审阅',
   'settings.showCost': '成本展示',
   'settings.showCostDesc': '在状态行与回合统计显示 token 成本估算；关闭只隐藏显示，用量照常累计。',
   'settings.showCostShort': '显示成本',
+  'settings.systemNotify': '系统通知',
+  'settings.systemNotifyDesc': '页面在后台时用桌面/浏览器系统通知提醒完成、审批、提问与错误（首次开启需授权；前台仍只显示应用内通知）。',
+  'notif.systemDenied': '系统通知权限被拒绝，请在浏览器站点设置中允许通知',
+  'notif.systemUnsupported': '当前环境不支持系统通知',
+  'notif.systemEnabled': '系统通知已开启',
+  'notif.systemDisabled': '系统通知已关闭',
   'plugin.refresh': '刷新',
   'plugin.empty': '未安装插件（下方输入本地路径或 git URL 安装）',
   'plugin.installTitle': '安装插件',
@@ -408,6 +563,11 @@ const I18N_ZH = {
   'provider.errFetch': '获取失败：{msg}',
   'settings.themeName': '界面主题',
   'settings.themeDesc': '亮色 / 暗色 / 跟随系统（跟随系统时随操作系统深浅色自动切换）。',
+  'settings.themeNamed': '命名主题',
+  'settings.themeNamedDesc': '与 TUI 共享主题目录（内置 + themes/*.json 自定义）；搜索/方向键高亮即预览，Enter 或点击保存，Esc 还原。',
+  'settings.themeSearch': '搜索主题…',
+  'theme.custom': '自定义',
+  'theme.project': '项目',
   'settings.statusbar': '状态栏',
   'settings.statusbarSub': '选择显示在输入区域下方的统计字段（同 CLI/TUI 底部统计行）。',
   'statusbar.speed': '首 token / 速率',
@@ -546,11 +706,62 @@ const I18N_ZH = {
   'ws.remove': '移除工作区',
   'ws.removeConfirm': '移除工作区「{name}」？\n其下 {count} 个会话将被一并删除（目录本身不受影响）。',
   'ws.current': '当前工作区',
+  'ws.worktrees': '托管 Worktree…',
+  'auto.title': '定时自动化',
+  'auto.desc': '按 every（周期）、at（定时）或 cron 触发 prompt（发送到当前会话）或 shell 命令；Web/共享 Server 每 2 秒检查到期任务，支持暂停/恢复/立即执行/删除。',
+  'auto.empty': '暂无自动化',
+  'auto.newName': '名称（如 每日检查）',
+  'auto.triggerType': '触发器',
+  'auto.triggerValue': '5m / 2026-12-28T09:00 / 0 9 * * *',
+  'auto.actionType': '动作',
+  'auto.actionValue': 'Prompt 或 Shell 命令',
+  'auto.prompt': 'Prompt 提示词',
+  'auto.shell': 'Shell 命令',
+  'auto.create': '创建自动化',
+  'auto.pause': '暂停',
+  'auto.resume': '恢复',
+  'auto.run': '立即执行',
+  'auto.delete': '删除',
+  'auto.deleteConfirm': '删除自动化「{name}」？',
+  'auto.created': '已创建自动化 {name}',
+  'auto.paused': '已暂停 {name}',
+  'auto.resumed': '已恢复 {name}',
+  'auto.ran': '已执行 {name}：{outcome}',
+  'auto.deleted': '已删除 {name}',
+  'auto.failed': '自动化操作失败：{msg}',
+  'auto.loadFailed': '加载自动化失败：{msg}',
+  'auto.status.active': '运行中',
+  'auto.status.paused': '已暂停',
+  'auto.status.done': '已结束',
+  'auto.next': '下次 {time}',
+  'auto.last': '上次 {time} · {outcome}',
+  'auto.never': '从未运行',
+  'auto.runs': '{n} 次',
+  'wt.title': '托管 Worktree',
+  'wt.desc': '在独立 git worktree（.omni/worktrees/<名称>，分支 omni/<名称>）中隔离修改；新建后可切换工作区，有未提交改动时删除需确认强制删除。',
+  'wt.namePlaceholder': 'worktree 名称（如 feat-login）',
+  'wt.create': '新建并切换',
+  'wt.empty': '暂无托管 worktree',
+  'wt.current': '当前',
+  'wt.dirty': '有未提交改动',
+  'wt.switch': '切换',
+  'wt.delete': '删除',
+  'wt.deleteConfirm': '删除 worktree「{name}」？',
+  'wt.deleteDirtyConfirm': 'worktree「{name}」有未提交改动，强制删除会丢失这些改动。继续？',
+  'wt.created': '已创建 worktree {name}',
+  'wt.switched': '已切换到 worktree {name}',
+  'wt.removed': '已删除 worktree {name}',
+  'wt.failed': 'worktree 操作失败：{msg}',
+  'wt.loadFailed': '加载 worktree 失败：{msg}',
+  'wt.nameRequired': '请输入 worktree 名称',
+  'wt.refresh': '刷新',
+  'wt.notRepo': '当前目录不在 git 仓库内',
+  'wt.root': '主仓库：{root}',
   'session.actions': '会话操作',
   'session.rename': '重命名',
   'session.titlePrompt': '会话标题',
   'session.fork': '分叉新会话（/fork）',
-  'session.export': '导出 Markdown（/export）',
+  'session.export': '导出会话（/export）',
   'session.rewind': '会话检查点（/rewind）',
   'session.pin': '置顶',
   'session.unpin': '取消置顶',
@@ -618,6 +829,20 @@ const I18N_ZH = {
   'queue.toSteer': '转为 steer 打断消息',
   'queue.toQueue': '转为排队消息',
   'queue.remove': '删除',
+  'queue.takeBack': '取回到输入框',
+  'queue.taken': '已取回到输入框',
+  'queue.takenToStash': '输入框已有草稿，已存入 Stash',
+  'stash.open': '提示词暂存（Stash）',
+  'stash.title': '提示词暂存',
+  'stash.desc': '暂存的提示词保存在本机并跨会话共享；取回排队消息时若输入框已有草稿，会自动暂存到这里而不覆盖草稿。',
+  'stash.saveCurrent': '暂存当前输入',
+  'stash.empty': '没有可暂存的内容',
+  'stash.saved': '已暂存',
+  'stash.restored': '已恢复到输入框',
+  'stash.confirmDelete': '删除这条暂存？',
+  'stash.untitled': '（无标题）',
+  'stash.restore': '恢复',
+  'stash.delete': '删除',
   // 目录选择器
   'dir.loading': '加载中…',
   'dir.empty': '此目录下没有子目录',
@@ -683,15 +908,51 @@ const I18N_EN = {
   'composer.runningQueued': 'Running · ⏳ {n} queued · Enter to queue · ⌘/Ctrl+Enter to steer',
   'composer.queued': '⏳ Queued ({n})',
   'composer.chooseSession': 'Select or create a session',
+  'composer.deepThink': 'DeepThink',
+  'composer.deepThinkTip': 'Think before responding to solve reasoning problems',
+  'composer.webSearch': 'Search',
+  'composer.webSearchTip': 'Search the web when necessary',
   // message actions
   'msg.copy': 'Copy',
+  'msg.continue': 'Continue',
   'msg.rewrite': 'Rewrite',
   'msg.retry': 'Retry',
+  'msg.edit': 'Edit message',
+  'msg.regenerate': 'Regenerate',
+  'msg.versions': 'Message versions',
+  'msg.prevVersion': 'Previous version',
+  'msg.nextVersion': 'Next version',
+  'msg.cancel': 'Cancel',
+  'msg.send': 'Send',
   // notifications (top-right alert)
   'notify.copied': 'Copied',
   'notify.copyFailed': 'Copy failed',
   'notify.modelSwitched': 'Switched to {model}',
   'notify.saved': '✓ Saved',
+  'notif.title': 'Notifications',
+  'notif.desc': 'Categorized notifications for completed turns, approvals, questions, errors and background subagents; unread markers appear on the bell and session rows, and clicking opens the session and marks it read.',
+  'notif.empty': 'No notifications',
+  'notif.noneMatch': 'No notifications in this category',
+  'notif.markAll': 'Mark all read',
+  'notif.clearRead': 'Clear read',
+  'notif.allRead': 'Marked {n} notifications as read',
+  'notif.cleared': 'Cleared read notifications',
+  'notif.unread': '{n} unread',
+  'notif.cat.all': 'All',
+  'notif.cat.permission': 'Permission',
+  'notif.cat.question': 'Question',
+  'notif.cat.done': 'Done',
+  'notif.cat.error': 'Error',
+  'notif.cat.subagent': 'Subagent',
+  'notif.cat.info': 'Info',
+  'notif.permissionText': 'Approval needed: {tool} · {summary}',
+  'notif.questionText': 'Waiting for answer: {question}',
+  'notif.doneText': 'Turn completed',
+  'notif.errorText': 'Request failed: {msg}',
+  'notif.subagentDone': 'Background subagent "{name}" completed',
+  'notif.subagentFailed': 'Background subagent "{name}" failed',
+  'notif.mcpGap': 'MCP event stream gap: {server}/{event} (events may be missing)',
+  'notif.sessionLabel': 'Session: {name}',
   // attachments
   'attach.remove': 'Remove attachment',
   'attach.imageTooLarge': '⚠ Image exceeds 4MB limit, skipped: {name}',
@@ -699,6 +960,7 @@ const I18N_EN = {
   'attach.truncated': '(truncated; use read_file for the full file)',
   'attach.running': '⚠ Cannot attach files while running — wait for the current reply to finish',
   'attach.image': 'Image',
+  'attach.path': 'Path',
   'perm.full': 'Full access',
   'perm.safe': 'Auto-approve',
   'perm.ask': 'Ask to approve',
@@ -722,14 +984,95 @@ const I18N_EN = {
   'ask.customPlaceholder': 'Custom input (optional)',
   'ask.userChoice': '(User chose: {choices})',
   'ask.userCancelled': '(User cancelled)',
+  'approval.remember': 'Remember for session',
+  'approval.denyFeedback': 'Deny with note…',
+  'approval.feedbackPlaceholder': 'Tell Omni what to do instead (empty = deny)',
+  'approval.feedbackSend': 'Submit deny note',
+  'approval.allowedSession': '✓ Allowed (remembered for session)',
+  'approval.deniedFeedback': '✗ Denied with note: {feedback}',
+  'ask.progress': 'Question {n}/{total}',
+  'ask.next': 'Next',
+  'ask.back': 'Back',
+  'ask.unanswered': 'Unanswered',
+  'ask.userChoiceMulti': '(User answers: {answers})',
   'thinking.running': 'thinking · {dur}',
   'thinking.done': 'thinking · {n} chars · {dur}',
   'thinking.collapsed': 'thinking · {dur}',
+  'thinking.deep.running': 'Thinking',
+  'thinking.deep.done': 'Thought for {n} seconds',
+  'thinking.deep.doneOne': 'Thought for 1 second',
+  'thinking.deep.stopped': 'Stopped',
   'tool.running': 'Running',
   'tool.failed': 'Failed',
   'tool.ok': 'Done',
   'tool.noOutput': '(no output)',
   'tool.nchars': '{n} chars',
+  'search.result': 'Search results',
+  'search.panelLabel': 'Search results',
+  'search.readPage': 'Read 1 web page',
+  'search.readPages': 'Read {n} web pages',
+  'search.fetchedPage': 'Read page',
+  'search.noSources': 'No sources',
+  'search.noResults': 'No results found',
+  'search.failed': 'Search failed',
+  'search.failedFetch': 'Page fetch failed',
+  'search.deepOne': 'Found 1 web page',
+  'search.deepPages': 'Found {n} web pages',
+  'search.deepNoResults': 'No suitable results found',
+  'search.deepFailed': 'Search currently unavailable',
+  'timeline.thinking': 'Thinking',
+  'timeline.done': 'Thought for {n} seconds',
+  'timeline.doneOne': 'Thought for 1 second',
+  'timeline.stopped': 'Stopped',
+  'timeline.searching': 'Searching',
+  'timeline.browsing': 'Browsing pages',
+  'timeline.searchingQuery': 'Searching “{q}”',
+  'timeline.deepSearching': 'Searching the web',
+  'timeline.openingUrl': 'Opening page {url}',
+  'timeline.openFailed': 'Browse failed',
+  'timeline.onePage': 'Browsed 1 page',
+  'timeline.pages': 'Browsed {n} pages',
+  'timeline.viewAllPages': 'View all {n} pages',
+  'timeline.findIntro': 'Find keywords',
+  'timeline.finding': 'Finding keywords',
+  'timeline.findFailed': 'Find failed',
+  'timeline.readLinkFailed': 'Read link failed',
+  'timeline.thinkingSwitch': 'Thought process',
+  'timeline.readingLink': 'Reading links',
+  'timeline.imageSearching': 'Searching by image...',
+  'export.title': 'Export session',
+  'export.format': 'Format',
+  'export.location': 'Location',
+  'export.markdown': 'Markdown',
+  'export.json': 'JSON',
+  'export.project': 'Project',
+  'export.temp': 'Temp',
+  'export.options': 'Options',
+  'export.thinking': 'Thinking',
+  'export.tools': 'Tools',
+  'export.sanitize': 'Sanitize',
+  'export.include': 'include',
+  'export.exclude': 'exclude',
+  'export.on': 'on',
+  'export.off': 'off',
+  'export.copy': 'Copy',
+  'export.save': 'Save to file',
+  'export.copied': 'Copied to clipboard',
+  'export.saved': 'Saved to',
+  'export.resultTitle': 'Session exported',
+  'export.copyPath': 'Copy path',
+  'export.pathCopied': 'copied',
+  'export.failed': 'Failed to export session: {msg}',
+  'export.hint': '↑↓ select · ←→/space toggle · Enter save · C copy',
+  'export.close': 'Close',
+  'fork.title': 'Fork session',
+  'fork.full': 'Full session',
+  'fork.pending': 'Forking session…',
+  'fork.done': 'Forked session',
+  'fork.empty': 'This session has no user messages yet',
+  'fork.fromMessage': 'Fork from this message',
+  'fork.attachments': '({n} attachments)',
+  'msg.fork': 'Fork from this message',
   // 子代理
   'subagent.running': 'Running',
   'subagent.thinking': 'Thinking',
@@ -743,6 +1086,10 @@ const I18N_EN = {
   'session.new': 'New chat',
   'session.newStarted': 'New session started (old one kept in the list)',
   'session.title': 'Session',
+  'session.timeToday': 'Today',
+  'session.timeYesterday': 'Yesterday',
+  'session.time7days': '7 Days',
+  'session.time30days': '30 Days',
   'empty.sessions': 'No sessions',
   'empty.searchSessions': 'No matching sessions',
   'pet.settings': 'Pet',
@@ -782,12 +1129,31 @@ const I18N_EN = {
   'settings.skillsSub': 'Skills the model loads on demand (SKILL.md). New skills go to the project .agents/skills and are discovered after refresh; use /skill find|add for registry installs.',
   'settings.plugins': 'Plugins',
   'settings.pluginsSub': 'A plugin is a plugin.json bundle (skills/agents/hooks/mcpServers). Installing enables it; hooks/MCP run commands, so only install trusted sources.',
+  'settings.history': 'Data',
+  'settings.historySub': 'Export all sessions as a ZIP (DeepSeek chat-demo history format), or import a ZIP to replace all current history.',
+  'backup.exportTitle': 'Export history',
+  'backup.exportDesc': 'Download omni_data-DATE.zip (manifest + session JSON + index); API keys and settings are not included.',
+  'backup.export': 'Export ZIP',
+  'backup.exported': 'History exported',
+  'backup.exportFailed': 'Export failed: {msg}',
+  'backup.importTitle': 'Import history',
+  'backup.importDesc': 'Choose a DeepSeek / Omni history ZIP; validated archives replace all current sessions, failures keep existing history.',
+  'backup.import': 'Import ZIP',
+  'backup.confirmImport': 'Import will replace all current session history and cannot be undone. Continue?',
+  'backup.imported': 'Imported {n} sessions',
+  'backup.importFailed': 'Import failed: {msg}',
   'settings.autoReview': 'AI auto-approval',
   'settings.autoReviewDesc': 'Requests that need approval are first reviewed by the model (approve/deny); review failures fall back to manual approval. Permission and sandbox boundaries are unchanged.',
   'settings.autoReviewShort': 'Auto review',
   'settings.showCost': 'Cost display',
   'settings.showCostDesc': 'Show token cost estimates in the status row and turn stats; hiding only affects display, usage is still tracked.',
   'settings.showCostShort': 'Show cost',
+  'settings.systemNotify': 'Desktop notifications',
+  'settings.systemNotifyDesc': 'Use system notifications for completed turns, approvals, questions and errors while the page is in the background (asks permission on first enable; foreground pages keep in-app notifications only).',
+  'notif.systemDenied': 'Notification permission was denied; allow notifications in your browser site settings',
+  'notif.systemUnsupported': 'System notifications are not supported in this environment',
+  'notif.systemEnabled': 'Desktop notifications enabled',
+  'notif.systemDisabled': 'Desktop notifications disabled',
   'plugin.refresh': 'Refresh',
   'plugin.empty': 'No plugins installed (install from a local path or git URL below)',
   'plugin.installTitle': 'Install plugin',
@@ -939,6 +1305,11 @@ const I18N_EN = {
   'provider.errFetch': 'Fetch failed: {msg}',
   'settings.themeName': 'UI theme',
   'settings.themeDesc': 'Light / Dark / System (system follows the OS color scheme).',
+  'settings.themeNamed': 'Named themes',
+  'settings.themeNamedDesc': 'Shares the theme catalog with the TUI (built-ins + custom themes/*.json); search/arrow highlight previews live, Enter or click saves, Esc restores.',
+  'settings.themeSearch': 'Search themes…',
+  'theme.custom': 'custom',
+  'theme.project': 'project',
   'settings.statusbar': 'Status bar',
   'settings.statusbarSub': 'Choose which stats appear below the input area (same as the CLI/TUI footer stats).',
   'statusbar.speed': 'First token / Rate',
@@ -1076,11 +1447,62 @@ const I18N_EN = {
   'ws.remove': 'Remove workspace',
   'ws.removeConfirm': 'Remove workspace "{name}"?\nIts {count} sessions will be deleted too (the folder itself is untouched).',
   'ws.current': 'Current workspace',
+  'ws.worktrees': 'Managed worktrees…',
+  'auto.title': 'Automations',
+  'auto.desc': 'Run a prompt (sent to the current session) or a shell command on every/at/cron triggers; the Web/shared server checks due tasks every 2s and supports pause/resume/run now/delete.',
+  'auto.empty': 'No automations yet',
+  'auto.newName': 'Name (e.g. Daily checks)',
+  'auto.triggerType': 'Trigger',
+  'auto.triggerValue': '5m / 2026-12-28T09:00 / 0 9 * * *',
+  'auto.actionType': 'Action',
+  'auto.actionValue': 'Prompt or shell command',
+  'auto.prompt': 'Prompt',
+  'auto.shell': 'Shell command',
+  'auto.create': 'Create automation',
+  'auto.pause': 'Pause',
+  'auto.resume': 'Resume',
+  'auto.run': 'Run now',
+  'auto.delete': 'Delete',
+  'auto.deleteConfirm': 'Delete automation "{name}"?',
+  'auto.created': 'Created automation {name}',
+  'auto.paused': 'Paused {name}',
+  'auto.resumed': 'Resumed {name}',
+  'auto.ran': 'Ran {name}: {outcome}',
+  'auto.deleted': 'Deleted {name}',
+  'auto.failed': 'Automation action failed: {msg}',
+  'auto.loadFailed': 'Failed to load automations: {msg}',
+  'auto.status.active': 'Active',
+  'auto.status.paused': 'Paused',
+  'auto.status.done': 'Done',
+  'auto.next': 'Next {time}',
+  'auto.last': 'Last {time} · {outcome}',
+  'auto.never': 'never run',
+  'auto.runs': '{n} runs',
+  'wt.title': 'Managed worktrees',
+  'wt.desc': 'Isolate changes in git worktrees (.omni/worktrees/<name>, branch omni/<name>); switch workspace to a worktree, and confirm force-delete when it has uncommitted changes.',
+  'wt.namePlaceholder': 'worktree name (e.g. feat-login)',
+  'wt.create': 'Create & switch',
+  'wt.empty': 'No managed worktrees yet',
+  'wt.current': 'Current',
+  'wt.dirty': 'Uncommitted changes',
+  'wt.switch': 'Switch',
+  'wt.delete': 'Delete',
+  'wt.deleteConfirm': 'Delete worktree "{name}"?',
+  'wt.deleteDirtyConfirm': 'Worktree "{name}" has uncommitted changes; force delete will discard them. Continue?',
+  'wt.created': 'Created worktree {name}',
+  'wt.switched': 'Switched to worktree {name}',
+  'wt.removed': 'Removed worktree {name}',
+  'wt.failed': 'Worktree operation failed: {msg}',
+  'wt.loadFailed': 'Failed to load worktrees: {msg}',
+  'wt.nameRequired': 'Enter a worktree name',
+  'wt.refresh': 'Refresh',
+  'wt.notRepo': 'Current directory is not a git repository',
+  'wt.root': 'Repository: {root}',
   'session.actions': 'Session actions',
   'session.rename': 'Rename',
   'session.titlePrompt': 'Session title',
   'session.fork': 'Fork new session (/fork)',
-  'session.export': 'Export as Markdown (/export)',
+  'session.export': 'Export session (/export)',
   'session.rewind': 'Session checkpoints (/rewind)',
   'session.pin': 'Pin',
   'session.unpin': 'Unpin',
@@ -1148,6 +1570,20 @@ const I18N_EN = {
   'queue.toSteer': 'Convert to steer interrupt message',
   'queue.toQueue': 'Convert to queued message',
   'queue.remove': 'Remove',
+  'queue.takeBack': 'Take back to composer',
+  'queue.taken': 'Taken back to composer',
+  'queue.takenToStash': 'Draft preserved; taken-back message saved to Stash',
+  'stash.open': 'Prompt stash',
+  'stash.title': 'Prompt stash',
+  'stash.desc': 'Stashed prompts are stored locally and shared across sessions; taking back a queued message with a non-empty draft saves it here instead of overwriting the draft.',
+  'stash.saveCurrent': 'Stash current input',
+  'stash.empty': 'Nothing to stash',
+  'stash.saved': 'Stashed',
+  'stash.restored': 'Restored to composer',
+  'stash.confirmDelete': 'Delete this stash entry?',
+  'stash.untitled': '(untitled)',
+  'stash.restore': 'Restore',
+  'stash.delete': 'Delete',
   // folder picker
   'dir.loading': 'Loading…',
   'dir.empty': 'No subdirectories here',
@@ -1551,45 +1987,143 @@ const SVG_ICON_EDIT =
 /* 重试图标（循环箭头） */
 const SVG_ICON_RETRY =
   '<path d="M21 12a9 9 0 1 1-2.6-6.4M21 3v6h-6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+const SVG_ICON_FORK =
+  '<circle cx="6" cy="5" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="18" cy="5" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><circle cx="12" cy="19" r="2.2" fill="none" stroke="currentColor" stroke-width="2"/><path d="M6 7.5v2A4.5 4.5 0 0 0 10.5 14h3A4.5 4.5 0 0 0 18 9.5v-2M12 14v2.5" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>';
 
-/** 找 `wrap` 之前最近的一条 `.msg.user` 原文（优先读取 data-raw-text，避免带入附件标签文本） */
-function prevUserMsgText(wrap) {
-  let n = wrap.previousElementSibling;
-  while (n) {
-    if (n.classList && n.classList.contains('msg') && n.classList.contains('user')) {
-      if (n.dataset.rawText !== undefined) return n.dataset.rawText.trim();
-      const bub = n.querySelector('.bubble');
-      return bub ? bub.textContent.trim() : '';
+/* 消息版本切换（DeepSeek BranchSwitcher 对等）：同组兄弟版本 >1 时显示 ‹ 1 / N › */
+function branchSwitcher(sessionId, branch) {
+  if (!branch || !Array.isArray(branch.siblings) || branch.siblings.length <= 1) return null;
+  const idx = Number.isInteger(branch.index) ? branch.index : 0;
+  const total = branch.siblings.length;
+  const box = el('div', 'branch-switcher');
+  box.setAttribute('aria-label', t('msg.versions'));
+  box.dataset.branchId = branch.id || '';
+  const mkArrow = (dir, disabled, target) => {
+    const btn = el('button', 'branch-nav');
+    btn.type = 'button';
+    const label = dir < 0 ? t('msg.prevVersion') : t('msg.nextVersion');
+    btn.title = label;
+    btn.setAttribute('aria-label', label);
+    btn.disabled = disabled;
+    const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    svg.setAttribute('viewBox', '0 0 24 24');
+    svg.innerHTML = dir < 0
+      ? '<path d="M15 6l-6 6 6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>'
+      : '<path d="M9 6l6 6-6 6" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/>';
+    btn.appendChild(svg);
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!btn.disabled && target) void selectBranchVersion(sessionId, target);
+    });
+    return btn;
+  };
+  box.appendChild(mkArrow(-1, idx <= 0, branch.siblings[idx - 1]));
+  box.appendChild(el('span', 'branch-count', `${idx + 1} / ${total}`));
+  box.appendChild(mkArrow(1, idx >= total - 1, branch.siblings[idx + 1]));
+  return box;
+}
+async function selectBranchVersion(sessionId, targetId) {
+  if (sessionRunning() || state._sending) return;
+  try {
+    await api(`/api/sessions/${sessionId}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ selectBranch: targetId }),
+    });
+    if (state.session === sessionId) {
+      state.historyCache = null;
+      await renderSessionHistory(sessionId);
     }
-    n = n.previousElementSibling;
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
   }
-  return '';
 }
 
 /* 助手消息块（流式光标：打字机效果，注入 span 到最后一个文本块末尾，与字符同行） */
-function assistantBlock(sessionId) {
+/** DeepSeek 对等：把正文里的 [citation:N] 渲染为可点击来源角标（找不到来源的直接去掉，对齐 chat-demo parse.ts） */
+function decorateCitationMarkers(root, sources) {
+  if (!root) return;
+  const list = Array.isArray(sources) ? sources : [];
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT, {
+    acceptNode(node) {
+      const parent = node.parentElement;
+      if (!parent) return NodeFilter.FILTER_REJECT;
+      if (parent.closest('code, pre, .citation-badge')) return NodeFilter.FILTER_REJECT;
+      return node.nodeValue && node.nodeValue.includes('[citation:') ? NodeFilter.FILTER_ACCEPT : NodeFilter.FILTER_SKIP;
+    },
+  });
+  const targets = [];
+  while (walker.nextNode()) targets.push(walker.currentNode);
+  for (const node of targets) {
+    const text = node.nodeValue || '';
+    const re = /\[citation:(\d+)\]/g;
+    let last = 0;
+    let m;
+    let frag = null;
+    while ((m = re.exec(text))) {
+      const index = Number(m[1]);
+      const source = list[index - 1];
+      if (!frag) frag = document.createDocumentFragment();
+      if (m.index > last) frag.appendChild(document.createTextNode(text.slice(last, m.index)));
+      if (source) {
+        const badge = document.createElement('span');
+        badge.className = 'citation-badge';
+        badge.dataset.citation = String(index);
+        badge.setAttribute('role', 'link');
+        badge.tabIndex = 0;
+        badge.textContent = String(index);
+        badge.title = source.title ? `${source.title}\n${source.url}` : String(source.url || '');
+        const open = (e) => {
+          e.preventDefault();
+          e.stopPropagation();
+          try { window.open(source.url, '_blank', 'noopener,noreferrer'); } catch { /* ignore */ }
+        };
+        badge.addEventListener('click', open);
+        badge.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') open(e); });
+        frag.appendChild(badge);
+      }
+      last = m.index + m[0].length;
+    }
+    if (frag) {
+      if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)));
+      node.parentNode.replaceChild(frag, node);
+    }
+  }
+}
+
+function assistantBlock(sessionId, opts) {
   setEmptyState(false);
+  const priorArea = currentReplyArea;
+  if (currentReplyArea) closeLiveReplyArea({ streaming: false, hasResponse: true });
   const b = makeBlock('assistant', sessionId);
   const wrap = el('div', 'msg assistant');
   wrap._rawText = '';
+  if (opts && typeof opts.messageIndex === 'number') wrap.dataset.msgIndex = String(opts.messageIndex);
   const body = el('div', 'md-body');
   wrap.appendChild(body);
-  // 操作按钮：拷贝（全部回答内容）+ 重新处理（重发前一条用户消息）——不随块默认挂载，
-  // 而是由 showActions() 在整轮（run）真正结束时才挂到「最后一个回答」上：
-  // 中间的 thinking/tool 回答块不带按钮（避免每条服务端消息都有拷贝/刷新）。
+  // 操作按钮（DeepSeek 对等）：复制 + 重新生成（不覆盖旧回答的源码语义 -> 截断当前会话到该问题并重跑）。
+  // 流式期间不挂载；run.end / 历史加载时由 showActions() 挂载。历史消息逐条挂载，流式仅终答挂载。
   const actions = el('div', 'msg-actions');
+  const branchBox = branchSwitcher(sessionId, opts?.branch);
+  if (branchBox) actions.appendChild(branchBox);
   actions.appendChild(msgIconButton(t('msg.copy'), SVG_ICON_COPY, () => copyText(b._text || '')));
-  actions.appendChild(msgIconButton(t('msg.retry'), SVG_ICON_RETRY, () => {
-    if (sessionRunning() || state._sending) return;
-    const prompt = prevUserMsgText(wrap);
-    if (prompt) {
-      state._sending = true;
-      void doSend(prompt);
-    }
-  }));
+  actions.appendChild(msgIconButton(t('msg.regenerate'), SVG_ICON_RETRY, () => regenerateMessage(wrap)));
   b.showActions = () => {
     if (actions.parentNode || !actions.children.length) return;
     wrap.appendChild(actions);
+    scrollBottom();
+  };
+  // 继续生成（DeepSeek 「继续生成」对等）：只挂在最后一条有正文的回答下方；点击后服务端
+  // 以当前回答为 prefix 追加续写（continue.start 事件会复用本块继续流式渲染）。
+  let continueBtn = null;
+  b.enableContinue = () => {
+    if (continueBtn?.isConnected || !String(b._text || '').trim()) return;
+    continueBtn = document.createElement('button');
+    continueBtn.type = 'button';
+    continueBtn.className = 'continue-button';
+    continueBtn.textContent = t('msg.continue');
+    continueBtn.addEventListener('click', (e) => { e.stopPropagation(); void continueMessage(wrap); });
+    wrap.appendChild(continueBtn);
     scrollBottom();
   };
   lastAnswerBlock = b; // 记录最近一个回答块：run.end / error / cancel / 历史加载时对它挂按钮
@@ -1605,9 +2139,15 @@ function assistantBlock(sessionId) {
   b._body = body;
   b._dirty = false;
   b._actions = actions;
+  b._sources = Array.isArray(opts?.sources) ? opts.sources.slice() : (priorArea?.sources ? priorArea.sources.slice() : []);
+  b.setSources = (list) => {
+    b._sources = Array.isArray(list) ? list.slice() : [];
+    if (b._text && !b._streaming) b.paint();
+  };
   b.paint = () => {
     wrap._rawText = b._text || '';
     body.innerHTML = mdToHtml(b._text, { final: !b._streaming });
+    decorateCitationMarkers(body, b._sources);
     if (b._streaming) appendStreamCursor(body);
     scrollBottom();
   };
@@ -1617,7 +2157,7 @@ function assistantBlock(sessionId) {
 /* 终答揭示：轮次结束（run.end / error / cancel）或历史加载后，把拷贝/重新处理按钮挂到
  * 最后一个回答块上（中间思考/工具段落不挂）。showActions 幂等，重复调用无副作用。 */
 function revealLastAnswer() {
-  if (lastAnswerBlock) { lastAnswerBlock.showActions(); lastAnswerBlock = null; }
+  if (lastAnswerBlock) { lastAnswerBlock.showActions(); lastAnswerBlock.enableContinue?.(); lastAnswerBlock = null; }
 }
 
 /** 流式光标：在最后一个有内容的文本块末尾注入内联竖条 span（打字机效果，
@@ -1633,41 +2173,90 @@ function appendStreamCursor(body) {
 }
 
 /* 用户消息块（可选附件：图片缩略图 / 文件标签，随后接正文文本） */
+/* ---------------- DeepSeek chat-demo MessageFile 对等：消息附件卡片（图片缩略图/文件卡/失败态/点击预览） ---------------- */
+function attachmentExt(a) {
+  const m = /\.([a-zA-Z0-9]+)$/.exec(a.name || '');
+  if (m && m[1]) return m[1].slice(0, 4).toUpperCase();
+  return a.kind === 'text' ? 'TXT' : a.kind === 'path' ? 'FILE' : 'IMG';
+}
+function renderMessageAttachment(a) {
+  if (a.kind === 'image') {
+    const card = el('button', 'attach-thumb' + (a.dataUrl ? '' : ' failed'));
+    card.type = 'button';
+    card.dataset.kind = 'image';
+    card.dataset.status = a.dataUrl ? 'done' : 'error';
+    card.title = a.name || t('attach.image');
+    card.setAttribute('aria-label', a.name || t('attach.image'));
+    if (a.dataUrl) {
+      const img = document.createElement('img');
+      img.src = a.dataUrl;
+      img.alt = a.name || t('attach.image');
+      img.addEventListener('error', () => {
+        card.classList.add('failed');
+        card.dataset.status = 'error';
+        img.remove();
+        if (!card.querySelector('.attach-thumb-fallback')) card.appendChild(el('span', 'attach-thumb-fallback', '🖼'));
+      });
+      card.appendChild(img);
+    } else {
+      card.appendChild(el('span', 'attach-thumb-fallback', '🖼'));
+    }
+    card.addEventListener('click', () => previewAttachment(a));
+    return card;
+  }
+  const card = el('button', 'attach-card');
+  card.type = 'button';
+  card.dataset.kind = a.kind || 'path';
+  card.dataset.status = 'done';
+  card.title = a.name || '';
+  card.appendChild(el('span', 'attach-card-ext', attachmentExt(a)));
+  const info = el('span', 'attach-card-info');
+  info.appendChild(el('span', 'attach-card-name', a.name || t('attach.image')));
+  const meta = a.size
+    ? formatFileSize(a.size)
+    : a.kind === 'text' && typeof a.content === 'string'
+      ? formatFileSize(a.content.length)
+      : t('attach.path');
+  if (meta) info.appendChild(el('span', 'attach-card-meta', meta));
+  card.appendChild(info);
+  card.addEventListener('click', () => previewAttachment(a));
+  return card;
+}
+
 function userBlock(sessionId, text, attachments, opts) {
   setEmptyState(false);
   const b = makeBlock('user', sessionId);
   b._text = text || '';
   const wrap = el('div', 'msg user');
   wrap.dataset.rawText = text || '';
+  wrap._attachments = Array.isArray(attachments) ? attachments : [];
+  const msgIndex = opts && typeof opts.messageIndex === 'number' ? opts.messageIndex : null;
+  if (msgIndex !== null) wrap.dataset.msgIndex = String(msgIndex);
   const bubble = el('div', 'bubble');
   if (attachments && attachments.length) {
-    const row = el('div', 'bubble-attachments');
-    attachments.forEach((a) => {
-      if (a.kind === 'image') {
-        const img = document.createElement('img');
-        img.className = 'bubble-img';
-        img.src = a.dataUrl;
-        img.alt = a.name || t('attach.image');
-        img.title = a.name || t('attach.image');
-        row.appendChild(img);
-      } else {
-        row.appendChild(el('span', 'bubble-file', a.name || ''));
-      }
-    });
+    const row = el('div', 'bubble-attachments' + (attachments.some((a) => a.kind !== 'image') ? ' has-files' : ''));
+    attachments.forEach((a) => row.appendChild(renderMessageAttachment(a)));
     bubble.appendChild(row);
   }
   if (text) bubble.appendChild(document.createTextNode(text));
   wrap.appendChild(bubble);
-  // 操作按钮：复制 + 重新编写（把原文带回输入框编辑）
+  // 操作按钮（DeepSeek 对等）：复制 + 编辑消息（历史消息行内编辑后从该条重新分支；
+  // 刚发送尚未入历史的乐观气泡沿用回填输入框行为）
   const actions = el('div', 'msg-actions');
+  const branchBox = branchSwitcher(sessionId, opts?.branch);
+  if (branchBox) actions.appendChild(branchBox);
   actions.appendChild(msgIconButton(t('msg.copy'), SVG_ICON_COPY, () => copyText(text || '')));
-  actions.appendChild(msgIconButton(t('msg.rewrite'), SVG_ICON_EDIT, () => {
+  actions.appendChild(msgIconButton(msgIndex !== null ? t('msg.edit') : t('msg.rewrite'), SVG_ICON_EDIT, () => {
+    if (msgIndex !== null) { startUserEdit(wrap, b, msgIndex); return; }
     input.value = text || '';
     autoResize();
     input.focus();
     // 光标移到结尾（编辑整段原文）
     try { input.setSelectionRange(input.value.length, input.value.length); } catch { /* ignore */ }
   }));
+  if (msgIndex !== null) {
+    actions.appendChild(msgIconButton(t('msg.fork'), SVG_ICON_FORK, () => { void forkFromMessageIndex(sessionId, msgIndex); }));
+  }
   wrap.appendChild(actions);
   msgList().appendChild(wrap);
   b._el = wrap;
@@ -1676,6 +2265,196 @@ function userBlock(sessionId, text, attachments, opts) {
     scrollBottom(true);
   }
   return b;
+}
+
+/* ---------------- DeepSeek 对等：消息级编辑 / 重新生成 ----------------
+ * 编辑提问：替换该用户消息并从该条截断后续对话重新发送（服务端编辑内存/JSONL 会话文件后重跑）。
+ * 重新生成：保留用户消息，截断其后的回答与后续轮次，重新请求该问题。 */
+function removeFromNode(node) {
+  let n = node;
+  while (n) {
+    const next = n.nextSibling;
+    n.remove();
+    n = next;
+  }
+}
+function findPrevUserWrap(wrap) {
+  let n = wrap.previousElementSibling;
+  while (n) {
+    if (n.classList && n.classList.contains('msg') && n.classList.contains('user')) return n;
+    n = n.previousElementSibling;
+  }
+  return null;
+}
+function resetTurnRunState(sessionId) {
+  state.runningSessions.add(sessionId);
+  state._localRunning.add(sessionId);
+  state.turnUsages = [];
+  state.turnTokens = { prompt: 0, completion: 0, cached: 0, costUsd: 0 };
+  state.turnLlmMs = 0;
+  state.turnGenMs = 0;
+  state.turnFirstTokenSum = 0;
+  state.turnFirstTokenCount = 0;
+  currentTools.clear();
+  currentAssistant = null;
+  lastAnswerBlock = null;
+  updateComposer();
+  updateStatusText();
+}
+
+/** 继续生成（DeepSeek chat-demo continueReply 对等）：仅最后一条助手回答可调用；
+ *  服务端返回 continue.start（替换当前回答块并预填前缀）→ answer.chunk 追加续写。 */
+async function continueMessage(wrap) {
+  if (sessionRunning() || state._sending || !state.session) return;
+  const sid = state.session;
+  const idxRaw = wrap?.dataset?.msgIndex;
+  const idx = idxRaw !== undefined && idxRaw !== '' ? Number(idxRaw) : NaN;
+  const continueIndex = Number.isInteger(idx) ? idx : 'last';
+  resetTurnRunState(sid);
+  scrollBottom();
+  try {
+    await api(`/api/sessions/${sid}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: crypto.randomUUID(), continueIndex }),
+    });
+  } catch (e) {
+    state.runningSessions.delete(sid);
+    state._localRunning.delete(sid);
+    notify(t('send.failed', { msg: e.message }), 'error');
+    await renderSessionHistory(sid).catch(() => {});
+    updateComposer();
+    updateStatusText();
+  }
+}
+
+async function regenerateMessage(wrap) {
+  if (sessionRunning() || state._sending || !state.session) return;
+  const userWrap = findPrevUserWrap(wrap);
+  if (!userWrap) return;
+  const sid = state.session;
+  const cache = state.historyCache && state.historyCache.id === sid ? state.historyCache : null;
+  let regen = true;
+  if (wrap.dataset.msgIndex !== undefined && cache?.data?.messages) {
+    const assistantIdx = Number(wrap.dataset.msgIndex);
+    const msgs = cache.data.messages;
+    if (Number.isInteger(assistantIdx) && msgs[assistantIdx]?.role === 'assistant') {
+      regen = assistantIdx;
+      let userIdx = -1;
+      for (let i = assistantIdx - 1; i >= 0; i--) { if (msgs[i]?.role === 'user') { userIdx = i; break; } }
+      if (userIdx >= 0) cache.data.messages = msgs.slice(0, userIdx + 1);
+    } else {
+      for (let i = msgs.length - 1; i >= 0; i--) { if (msgs[i]?.role === 'user') { cache.data.messages = msgs.slice(0, i + 1); break; } }
+    }
+  }
+  removeFromNode(userWrap.nextSibling); // 移除旧思考/工具/回答/后续轮次，保留用户消息
+  resetTurnRunState(sid);
+  if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+  currentReplyArea = null;
+  currentThinking = startLiveThinking(sid);
+  scrollBottom();
+  try {
+    await api(`/api/sessions/${sid}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: crypto.randomUUID(), regenerate: regen }),
+    });
+  } catch (e) {
+    state.runningSessions.delete(sid);
+    state._localRunning.delete(sid);
+    if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+    notify(t('send.failed', { msg: e.message }), 'error');
+    await renderSessionHistory(sid).catch(() => {});
+    updateComposer();
+    updateStatusText();
+  }
+}
+
+async function submitEditedMessage(wrap, text, msgIndex, attachments) {
+  if (sessionRunning() || state._sending || !state.session) return;
+  const sid = state.session;
+  const cache = state.historyCache && state.historyCache.id === sid ? state.historyCache : null;
+  if (cache?.data?.messages && Number.isInteger(msgIndex)) {
+    cache.data.messages = cache.data.messages.slice(0, msgIndex);
+  }
+  const atts = Array.isArray(attachments) ? attachments.map((a) => ({ ...a, id: a.id || attachId() })) : [];
+  removeFromNode(wrap);
+  if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+  currentReplyArea = null;
+  state._sending = true;
+  try {
+    const optimisticUser = userBlock(sid, text, atts);
+    currentThinking = startLiveThinking(sid);
+    resetTurnRunState(sid);
+    state._pendingUserText = text;
+    scrollBottom();
+    await api(`/api/sessions/${sid}/messages`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ requestId: crypto.randomUUID(), text, editIndex: msgIndex }),
+    });
+  } catch (e) {
+    state.runningSessions.delete(sid);
+    state._localRunning.delete(sid);
+    state._pendingUserText = null;
+    if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+    notify(t('send.failed', { msg: e.message }), 'error');
+    await renderSessionHistory(sid).catch(() => {});
+    updateComposer();
+    updateStatusText();
+  } finally {
+    state._sending = false;
+  }
+}
+
+function startUserEdit(wrap, b, msgIndex) {
+  if (sessionRunning() || state._sending) return;
+  const existing = wrap.querySelector('.msg-edit');
+  if (existing) { existing.querySelector('textarea')?.focus(); return; }
+  const bubble = wrap.querySelector('.bubble');
+  const actions = wrap.querySelector('.msg-actions');
+  if (!bubble || !actions) return;
+  bubble.classList.add('hidden');
+  actions.classList.add('hidden');
+  const editor = el('div', 'msg-edit');
+  const ta = document.createElement('textarea');
+  ta.className = 'msg-edit-input';
+  ta.value = wrap.dataset.rawText || '';
+  ta.rows = 1;
+  ta.setAttribute('aria-label', t('msg.edit'));
+  const fit = () => { ta.style.height = 'auto'; ta.style.height = Math.min(ta.scrollHeight, 202) + 'px'; };
+  ta.addEventListener('input', fit);
+  const row = el('div', 'msg-edit-actions');
+  const cancel = el('button', 'secondary-button', t('msg.cancel'));
+  cancel.type = 'button';
+  const send = el('button', 'primary-button', t('msg.send'));
+  send.type = 'button';
+  const close = () => {
+    editor.remove();
+    bubble.classList.remove('hidden');
+    actions.classList.remove('hidden');
+  };
+  cancel.addEventListener('click', close);
+  const submit = () => {
+    const text = ta.value.trim();
+    const hasFiles = Array.isArray(wrap._attachments) && wrap._attachments.length > 0;
+    if (!text && !hasFiles) return;
+    void submitEditedMessage(wrap, text, msgIndex, wrap._attachments);
+  };
+  send.addEventListener('click', submit);
+  ta.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') { e.preventDefault(); close(); }
+    else if (e.key === 'Enter' && !e.shiftKey && !e.ctrlKey && !e.metaKey) { e.preventDefault(); submit(); }
+  });
+  row.appendChild(cancel);
+  row.appendChild(send);
+  editor.appendChild(ta);
+  editor.appendChild(row);
+  wrap.appendChild(editor);
+  fit();
+  ta.focus();
+  try { ta.setSelectionRange(ta.value.length, ta.value.length); } catch { /* ignore */ }
 }
 
 /* ---------------- 附件（+ 选择器 / 拖拽；图片压缩 / 文本截断 / 路径占位） ---------------- */
@@ -1821,7 +2600,7 @@ function parseUserContent(content) {
     } else if (p.type === 'text' && typeof p.text === 'string') {
       const m = p.text.match(/^【附件：(.+?)】\n([\s\S]*)$/);
       if (m) {
-        attachments.push({ id: attachId(), kind: 'text', name: m[1], content: m[2] });
+        attachments.push({ id: attachId(), kind: 'text', name: m[1], content: m[2], size: m[2].length });
       } else if (p.text.startsWith('[附件：')) {
         const nm = p.text.replace(/^\[附件：(.+?)（[\s\S]*$/, '$1');
         attachments.push({ id: attachId(), kind: 'path', name: nm || '附件' });
@@ -1833,8 +2612,121 @@ function parseUserContent(content) {
   return { text, attachments };
 }
 
+/* ---------------- DeepSeek chat-demo ReplyArea 对等：回复时间线容器 ----------------
+ * 将同一轮的思考与搜索/浏览步骤收进可折叠的 .reply-area：标题由 OmniTimeline.areaTitle
+ * 推导（正在思考 / 已思考（用时 N 秒）/ 正在搜索 / 正在浏览网页 / 已停止），
+ * 点击标题折叠全部步骤；历史与实时流共用。直接调用 thinkingBlock() 仍保持独立块兼容。 */
+let currentReplyArea = null;
+const TIMELINE_TOOL_NAMES = new Set(['web_search', 'deep_search', 'image_search', 'deep_image_search', 'web_fetch', 'web_open', 'web_find', 'web_read_link', 'read_file', 'search_code', 'list_directory']);
+function replyTimelineArea(sessionId, opts = {}) {
+  setEmptyState(false);
+  const wrap = el('div', 'reply-area');
+  const head = el('div', 'reply-area-head');
+  const icon = el('span', 'reply-area-icon');
+  icon.innerHTML = '<svg viewBox="0 0 24 24" width="15" height="15" aria-hidden="true"><use href="#i-think"/></svg>';
+  const title = el('span', 'reply-area-title');
+  const chevron = el('span', 'reply-area-chevron', '▾');
+  head.append(icon, title, chevron);
+  const stepsEl = el('div', 'reply-area-steps');
+  wrap.append(head, stepsEl);
+  const area = {
+    el: wrap,
+    head,
+    titleEl: title,
+    stepsEl,
+    entries: [],
+    sessionId,
+    streaming: !!opts.streaming,
+    hasResponse: !!opts.hasResponse,
+    stopped: !!opts.stopped,
+    hideTitle: false,
+    _open: true,
+    sources: [],
+  };
+  area.registerSources = (list) => {
+    if (!Array.isArray(list)) return;
+    for (const s of list) {
+      if (!s || !/^https?:\/\//i.test(String(s.url || ''))) continue;
+      if (area.sources.some((x) => x.url === s.url)) continue;
+      area.sources.push({
+        title: s.title || sourceHostname(s.url),
+        url: s.url,
+        ...(s.snippet ? { snippet: s.snippet } : {}),
+      });
+    }
+  };
+  stepsEl._area = area;
+  wrap._area = area;
+  head.addEventListener('click', () => {
+    area._open = !area._open;
+    stepsEl.classList.toggle('hidden', !area._open);
+    chevron.textContent = area._open ? '▾' : '▸';
+  });
+  area.updateTitle = () => {
+    const hasThinking = area.entries.some((e) => e.type === 'thinking');
+    head.classList.toggle('hidden', area.hideTitle || !hasThinking);
+    const lib = window.OmniTimeline;
+    let text;
+    if (area.hasResponse) {
+      const sec = lib ? lib.getTotalThinkingSeconds(area.entries, Date.now()) : null;
+      if (sec === null || sec === undefined) text = t('timeline.thinkingSwitch');
+      else text = sec === 1 ? t('timeline.doneOne') : t('timeline.done', { n: sec });
+    } else if (area.stopped) {
+      text = t('timeline.stopped');
+    } else if (lib) {
+      const desc = lib.areaTitle({ steps: area.entries, answer: null }, area.streaming, Date.now(), false);
+      text = t(desc.key, desc.params || {});
+    } else {
+      text = t(area.streaming ? 'timeline.thinking' : 'timeline.stopped');
+    }
+    title.textContent = text;
+    wrap.classList.toggle('running', area.streaming && !area.hasResponse && !area.stopped);
+    wrap.classList.toggle('stopped', area.stopped);
+    wrap.dataset.status = area.hasResponse ? 'done' : area.stopped ? 'stopped' : area.streaming ? 'wip' : 'done';
+  };
+  area.register = (entry) => { area.entries.push(entry); area.updateTitle(); return entry; };
+  area.updateTitle();
+  (opts.parent || msgList()).appendChild(wrap);
+  return area;
+}
+function ensureLiveReplyArea(sessionId) {
+  if (currentReplyArea && currentReplyArea.sessionId === sessionId && currentReplyArea.el.isConnected) {
+    currentReplyArea.streaming = true;
+    currentReplyArea.updateTitle();
+    return currentReplyArea;
+  }
+  currentReplyArea = replyTimelineArea(sessionId, { streaming: true });
+  return currentReplyArea;
+}
+/** 结束当前实时时间线（不传 finishState 时仅解绑，后续步骤另起新时间线） */
+function closeLiveReplyArea(finishState) {
+  const area = currentReplyArea;
+  currentReplyArea = null;
+  if (!area) return null;
+  if (finishState) {
+    if (finishState.hasResponse !== undefined) area.hasResponse = !!finishState.hasResponse;
+    if (finishState.stopped !== undefined) area.stopped = !!finishState.stopped;
+    area.streaming = finishState.streaming === true;
+    area.updateTitle();
+  }
+  return area;
+}
+function startLiveThinking(sessionId) {
+  const area = ensureLiveReplyArea(sessionId);
+  const b = thinkingBlock(sessionId, area.stepsEl);
+  const entry = area.register({ type: 'thinking', startedAt: Date.now() });
+  b._area = area;
+  b._timelineEntry = entry;
+  b._onFinish = (stopped) => {
+    if (entry.endedAt === undefined) entry.endedAt = Date.now();
+    if (stopped) { area.stopped = true; area.streaming = false; }
+    area.updateTitle();
+  };
+  return b;
+}
+
 /* 思考块 */
-function thinkingBlock(sessionId) {
+function thinkingBlock(sessionId, parent) {
   setEmptyState(false);
   const b = makeBlock('thinking', sessionId);
   const wrap = el('div', 'msg');
@@ -1856,7 +2748,7 @@ function thinkingBlock(sessionId) {
   });
   box.appendChild(head); box.appendChild(body);
   wrap.appendChild(box);
-  msgList().appendChild(wrap);
+  (parent || msgList()).appendChild(wrap);
   b._chars = 0;
   b._body = body;
   b._head = head;
@@ -1866,18 +2758,28 @@ function thinkingBlock(sessionId) {
   b._durMs = 0;
   box.dataset.startTime = String(b._startTime);
   updateThinkingHead(b, head, box);
-  b.finish = () => {
+  b.finish = (opts) => {
+    const stopped = opts === true || (opts && opts.stopped === true);
+    if (stopped) {
+      b._stopped = true;
+      box.dataset.stopped = '1';
+    }
     box.classList.remove('running');
     b._durMs = Date.now() - b._startTime;
     box.dataset.durMs = String(b._durMs);
-    if (!b._chars) { wrap.remove(); return; } // 本轮无实际思考：移除预建空模块
-    updateThinkingHead(b, head, box);
-    if (!body.classList.contains('hidden')) scrollBottom();
+    if (!b._chars) { wrap.remove(); } // 本轮无实际思考：移除预建空模块
+    else {
+      updateThinkingHead(b, head, box);
+      if (!body.classList.contains('hidden')) scrollBottom();
+    }
+    if (typeof b._onFinish === 'function') b._onFinish(stopped);
   };
   return b;
 }
 
-/* thinking head 文本：running = `⠋ thinking · 实时耗时`（spinner）/ 完成展开 = `- thinking · N字符 · 耗时` / 收起 = `+ thinking · 耗时` */
+/* thinking head 文本（DeepSeek chat-demo ReplyArea 对等）：
+ * running = 「正在思考」/「Thinking」；完成 = 「已思考（用时 N 秒）」/「Thought for N seconds」；
+ * 折叠/展开只切换图标（+/-）与内容显示，标题保留用时；点击标题切换。 */
 function formatDuration(ms) {
   const s = ms / 1000;
   if (s < 60) return s.toFixed(1) + 's';
@@ -1890,41 +2792,507 @@ function updateThinkingHead(b, head, box) {
   const label = head.querySelector('.th-label');
   if (!label) return;
   const collapsed = head.classList.contains('collapsed');
+  const running = box.classList.contains('running');
   // running 时实时耗时；完成用终值
-  const dur = b._durMs || (box.classList.contains('running') ? Date.now() - (b._startTime || Date.now()) : 0);
-  const durStr = formatDuration(dur);
+  const dur = b._durMs || (running ? Date.now() - (b._startTime || Date.now()) : 0);
+  const sec = Math.max(1, Math.round(dur / 1000));
+  const labelText = running
+    ? t('thinking.deep.running')
+    : b._stopped
+      ? t('thinking.deep.stopped')
+      : (sec === 1 ? t('thinking.deep.doneOne') : t('thinking.deep.done', { n: sec }));
   if (collapsed) {
     if (icon) {
       icon.textContent = '+';
       icon.classList.remove('spinning');
     }
-    label.innerHTML = `<span class="th-title">Thought:</span> <span class="th-dur">${durStr}</span>`;
-  } else if (box.classList.contains('running')) {
+  } else if (running) {
     if (icon) {
       icon.innerHTML = `<span class="spin spinning">${SPIN[spinIdx % SPIN.length]}</span>`;
     }
-    label.innerHTML = `<span class="th-title">Thought:</span> <span class="th-dur">${durStr}</span>`;
-  } else {
-    if (icon) {
-      icon.textContent = '-';
-      icon.classList.remove('spinning');
+  } else if (icon) {
+    icon.textContent = '-';
+    icon.classList.remove('spinning');
+  }
+  label.innerHTML = '';
+  const title = document.createElement('span');
+  title.className = 'th-title';
+  title.textContent = labelText;
+  label.appendChild(title);
+}
+
+/* ---------------- DeepSeek chat-demo 对等：搜索来源解析 / 摘要块 / 右侧来源面板 ---------------- */
+function sourceHostname(url) {
+  try { return new URL(url).hostname.replace(/^www\./, ''); } catch { return String(url || ''); }
+}
+/** 客户端从工具输出解析来源（与 src/output/web-sources.ts 同口径；历史消息回放用） */
+function parseWebSourcesClient(output, name) {
+  const text = String(output || '');
+  if (!text.trim()) return [];
+  if (name === 'web_fetch') {
+    const m = /^###\s+(https?:\/\/\S+)/m.exec(text);
+    if (!m) return [];
+    const url = m[1];
+    const body = text.slice(m.index + m[0].length).replace(/^\s+/, '');
+    const firstLine = body.split('\n').map((l) => l.trim()).find(Boolean) || '';
+    return [{ title: sourceHostname(url), url, ...(firstLine ? { snippet: firstLine.slice(0, 180) } : {}) }];
+  }
+  const sources = [];
+  let current = null;
+  const flush = () => {
+    if (!current || !current.url) { current = null; return; }
+    const snippet = current.snippet.join(' ').trim();
+    sources.push({ title: current.title || sourceHostname(current.url), url: current.url, ...(snippet ? { snippet: snippet.slice(0, 240) } : {}) });
+    current = null;
+  };
+  for (const rawLine of text.split('\n')) {
+    const line = rawLine.trim();
+    const numbered = /^(\d+)\.\s+(.+)$/.exec(line);
+    if (numbered) {
+      if (current) flush();
+      if (sources.length >= 8) break;
+      current = { title: numbered[2].trim(), snippet: [] };
+      continue;
     }
-    label.innerHTML = `<span class="th-title">Thought:</span> <span class="th-dur">${durStr}</span>`;
+    if (!current) continue;
+    if (!current.url && /^https?:\/\/\S+$/.test(line)) { current.url = line; continue; }
+    if (current.url && current.snippet.length < 2 && line && !line.startsWith('…')) {
+      current.snippet.push(line.replace(/\s*·\s*GitHub:\s*\S+$/i, ''));
+    }
+  }
+  if (current) flush();
+  return sources.filter((s) => /^https?:\/\//i.test(s.url)).slice(0, 8);
+}
+/** DeepSeek ReplyArea SearchRow 变体：普通搜索 / deep_search / image_search / deep_image_search */
+function searchKindFor(name, args) {
+  const a = args && typeof args === 'object' ? args : {};
+  if (name === 'deep_image_search') return 'deep_image_search';
+  if (name === 'image_search') return 'image_search';
+  if (name === 'deep_search') return 'deep_search';
+  if (typeof a.kind === 'string' && ['search', 'deep_search', 'image_search', 'deep_image_search'].includes(a.kind)) return a.kind;
+  if (a.deep === true) return 'deep_search';
+  return 'search';
+}
+function renderSearchBlock(block, name, sources, opts) {
+  block.innerHTML = '';
+  const status = (opts && opts.status) || 'done';
+  block.classList.toggle('running', status === 'wip');
+  const n = Array.isArray(sources) ? sources.length : 0;
+  const isFetch = name === 'web_fetch';
+  const kind = (opts && opts.kind) || 'search';
+  const isDeep = kind === 'deep_search' || kind === 'deep_image_search';
+  const isImage = kind === 'image_search' || kind === 'deep_image_search';
+  const query = opts && opts.query ? String(opts.query) : '';
+  const openUrl = opts && opts.url ? String(opts.url) : '';
+  let summary;
+  if (status === 'wip') {
+    if (isFetch) summary = t('timeline.openingUrl', { url: openUrl || '…' });
+    else if (isImage) summary = t('timeline.imageSearching');
+    else if (query) summary = t('timeline.searchingQuery', { q: query });
+    else if (isDeep) summary = t('timeline.deepSearching');
+    else summary = t('timeline.searching');
+  } else if (status === 'failed') {
+    summary = isFetch ? t('search.failedFetch') : (isDeep ? t('search.deepFailed') : t('search.failed'));
+  } else if (status === 'stopped') {
+    summary = t('timeline.stopped');
+  } else if (status === 'empty') {
+    summary = isDeep ? t('search.deepNoResults') : t('search.noResults');
+  } else if (isFetch) {
+    summary = t('search.fetchedPage');
+  } else if (isDeep) {
+    summary = n === 1 ? t('search.deepOne') : t('search.deepPages', { n });
+  } else {
+    summary = n === 1 ? t('search.readPage') : t('search.readPages', { n });
+  }
+  block.classList.add('search-block');
+  block.dataset.kind = kind;
+  block.classList.toggle('failed', status === 'failed');
+  block.classList.toggle('wip', status === 'wip');
+  block.classList.toggle('stopped', status === 'stopped');
+  block.dataset.status = status;
+  if (status === 'wip') block.setAttribute('aria-busy', 'true');
+  else block.removeAttribute('aria-busy');
+  const head = el('div', 'explored-head search-summary');
+  const icon = status === 'failed' ? '⚠' : status === 'wip' ? SPIN[spinIdx % SPIN.length] : '↗';
+  head.appendChild(el('span', 'explored-icon' + (status === 'wip' ? ' spin' : ''), icon));
+  head.appendChild(el('span', 'explored-title', summary));
+  if (status === 'done' && n > 0) {
+    const chips = el('span', 'search-summary-chips');
+    sources.slice(0, 3).forEach((s) => chips.appendChild(el('span', 'search-chip', sourceHostname(s.url))));
+    if (n > 3) chips.appendChild(el('span', 'search-chip', `+${n - 3}`));
+    head.appendChild(chips);
+    head.addEventListener('click', (e) => { e.stopPropagation(); openSearchPanel(sources); });
+  }
+  block.appendChild(head);
+  const detail = (opts && opts.detail) || '';
+  if (status === 'failed' && detail) {
+    block.appendChild(el('div', 'explored-item error', detail.slice(0, 240)));
   }
 }
+/** DeepSeek ReplyArea OpenRow：浏览 N 个页面 + 最多 5 个页面链接 + 查看全部（点击标题打开右侧来源面板） */
+function renderOpenBlock(block, pages, opts = {}) {
+  block.innerHTML = '';
+  const status = opts.status || 'done';
+  const list = (Array.isArray(pages) ? pages : []).filter((p) => p && p.url);
+  block.className = `explored-block timeline-row open-row ${status}`;
+  block.dataset.status = status;
+  if (status === 'wip') block.setAttribute('aria-busy', 'true');
+  else block.removeAttribute('aria-busy');
+  const head = el('div', 'explored-head search-summary tl-open-head');
+  const icon = status === 'failed' ? '⚠' : status === 'wip' ? SPIN[spinIdx % SPIN.length] : '↗';
+  head.appendChild(el('span', 'explored-icon' + (status === 'wip' ? ' spin' : ''), icon));
+  const intro = status === 'failed'
+    ? t('timeline.openFailed')
+    : status === 'wip'
+      ? t('timeline.browsing')
+      : (list.length <= 1 ? t('timeline.onePage') : t('timeline.pages', { n: list.length }));
+  head.appendChild(el('span', 'explored-title', intro));
+  if (list.length) {
+    head.addEventListener('click', (e) => {
+      e.stopPropagation();
+      openSearchPanel(list.map((p) => ({ url: p.url, title: p.title || sourceHostname(p.url), snippet: p.snippet || '' })));
+    });
+  }
+  block.appendChild(head);
+  if (status !== 'failed' && list.length) {
+    const row = el('div', 'tl-pages');
+    list.slice(0, 5).forEach((page) => {
+      const a = document.createElement('a');
+      a.className = 'tl-page' + (page.status === 'failed' ? ' failed' : '');
+      a.href = page.url;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.dataset.url = page.url;
+      a.appendChild(el('span', 'tl-page-text', page.title || sourceHostname(page.url)));
+      a.appendChild(el('span', 'tl-page-icon', '↗'));
+      row.appendChild(a);
+    });
+    if (list.length > 5) {
+      const more = el('button', 'tl-chip tl-view-all', t('timeline.viewAllPages', { n: list.length }));
+      more.type = 'button';
+      more.addEventListener('click', () => openSearchPanel(list.map((p) => ({ url: p.url, title: p.title || sourceHostname(p.url) }))));
+      row.appendChild(more);
+    }
+    block.appendChild(row);
+  } else if (status === 'failed' && opts.detail) {
+    block.appendChild(el('div', 'explored-item error', String(opts.detail).slice(0, 240)));
+  }
+}
+
+/** DeepSeek ReplyArea FindRow：查找关键词 + 状态 chip（wip 空 / done ✓ / failed ✕） */
+function renderFindBlock(block, patterns, opts = {}) {
+  block.innerHTML = '';
+  const status = opts.status || 'done';
+  const list = Array.isArray(patterns) ? patterns : [];
+  const allFailed = list.length > 0 && list.every((p) => p.status === 'failed');
+  const wip = status === 'wip' || list.some((p) => p.status === 'wip');
+  block.className = `explored-block timeline-row find-row ${allFailed || status === 'failed' ? 'failed' : wip ? 'wip' : 'done'}`;
+  block.dataset.status = status;
+  const head = el('div', 'explored-head tl-find-head');
+  const icon = allFailed || status === 'failed' ? '⚠' : wip ? SPIN[spinIdx % SPIN.length] : '↗';
+  head.appendChild(el('span', 'explored-icon' + (wip ? ' spin' : ''), icon));
+  head.appendChild(el('span', 'explored-title', status === 'failed' || allFailed ? t('timeline.findFailed') : wip ? t('timeline.finding') : t('timeline.findIntro')));
+  block.appendChild(head);
+  const chips = el('div', 'tl-chips');
+  list.forEach((item) => {
+    const st = item.status || status;
+    const chip = el('span', 'tl-chip' + (st === 'failed' ? ' failed' : st === 'done' ? ' done' : ' wip'));
+    chip.dataset.pattern = String(item.pattern || '');
+    chip.dataset.status = st;
+    if (st === 'done') chip.appendChild(el('span', 'tl-chip-icon', '✓'));
+    else if (st === 'failed') chip.appendChild(el('span', 'tl-chip-icon', '✕'));
+    chip.appendChild(el('span', 'tl-chip-text', String(item.pattern || '')));
+    chips.appendChild(chip);
+  });
+  block.appendChild(chips);
+  if (opts.detail && (status === 'failed' || allFailed)) {
+    block.appendChild(el('div', 'explored-item error', String(opts.detail).slice(0, 240)));
+  }
+}
+
+/** DeepSeek ReplyArea ReadLinkRow：正在阅读链接（仅进行态显示，带页面链接） */
+function renderReadLinkBlock(block, links, opts = {}) {
+  block.innerHTML = '';
+  const status = opts.status || 'wip';
+  const list = (Array.isArray(links) ? links : []).filter((l) => l && l.url);
+  block.className = `explored-block timeline-row read-link-row ${status}`;
+  block.dataset.status = status;
+  const head = el('div', 'explored-head tl-read-link-head');
+  const icon = status === 'failed' ? '⚠' : status === 'wip' ? SPIN[spinIdx % SPIN.length] : '↗';
+  head.appendChild(el('span', 'explored-icon' + (status === 'wip' ? ' spin' : ''), icon));
+  head.appendChild(el('span', 'explored-title' + (status === 'wip' ? ' shimmer' : ''), status === 'failed' ? t('timeline.readLinkFailed') : t('timeline.readingLink')));
+  block.appendChild(head);
+  if (list.length) {
+    const row = el('div', 'tl-pages');
+    list.forEach((link) => {
+      const a = document.createElement('a');
+      a.className = 'tl-page' + (link.status === 'failed' ? ' failed' : '');
+      a.href = link.url;
+      a.target = '_blank';
+      a.rel = 'noreferrer';
+      a.dataset.url = link.url;
+      a.appendChild(el('span', 'tl-page-text', link.title || sourceHostname(link.url)));
+      a.appendChild(el('span', 'tl-page-icon', '↗'));
+      row.appendChild(a);
+    });
+    block.appendChild(row);
+  }
+  if (status === 'failed' && opts.detail) {
+    block.appendChild(el('div', 'explored-item error', String(opts.detail).slice(0, 240)));
+  }
+}
+function openSearchPanel(sources) {
+  const panel = $('#search-panel');
+  const body = $('#search-panel-body');
+  const scrim = $('#search-panel-scrim');
+  if (!panel || !body) return;
+  body.innerHTML = '';
+  const list = Array.isArray(sources) ? sources.filter((s) => s && /^https?:\/\//i.test(String(s.url || ''))) : [];
+  if (!list.length) body.appendChild(el('div', 'dir-empty', t('search.noSources')));
+  list.forEach((s, i) => {
+    const a = document.createElement('a');
+    a.className = 'source-card';
+    a.href = s.url;
+    a.target = '_blank';
+    a.rel = 'noreferrer';
+    a.dataset.index = String(i + 1);
+    const siteRow = el('div', 'source-site-row');
+    siteRow.appendChild(el('span', 'source-index', String(i + 1)));
+    siteRow.appendChild(el('span', 'source-site', sourceHostname(s.url)));
+    a.appendChild(siteRow);
+    a.appendChild(el('div', 'source-title', s.title || s.url));
+    if (s.snippet) a.appendChild(el('div', 'source-snippet', s.snippet));
+    body.appendChild(a);
+  });
+  panel.classList.remove('hidden');
+  scrim?.classList.remove('hidden');
+}
+function closeSearchPanel() {
+  $('#search-panel')?.classList.add('hidden');
+  $('#search-panel-scrim')?.classList.add('hidden');
+}
+$('#btn-close-search-panel')?.addEventListener('click', closeSearchPanel);
+$('#search-panel-scrim')?.addEventListener('click', closeSearchPanel);
+document.addEventListener('keydown', (e) => {
+  if (e.key !== 'Escape') return;
+  const panel = $('#search-panel');
+  if (!panel || panel.classList.contains('hidden')) return;
+  e.preventDefault();
+  e.stopPropagation();
+  closeSearchPanel();
+}, true);
 
 /* 工具卡片 */
 const SPIN = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
 let spinIdx = 0;
-function toolBlock(sessionId, data) {
+function toolBlock(sessionId, data, parent) {
   setEmptyState(false);
   const b = makeBlock('tool', sessionId);
   const wrap = el('div', 'msg');
   const name = data.name || 'tool';
-  const isExplored = name === 'read_file' || name === 'search_code' || name === 'list_directory' || name === 'web_fetch' || name === 'web_search';
+  const SEARCH_TOOL_NAMES = ['web_search', 'deep_search', 'image_search', 'deep_image_search'];
+  const SERVER_STEP_NAMES = ['web_open', 'web_find', 'web_read_link'];
+  const isExplored = name === 'read_file' || name === 'search_code' || name === 'list_directory' || name === 'web_fetch' || SEARCH_TOOL_NAMES.includes(name) || SERVER_STEP_NAMES.includes(name);
   const isEdit = name === 'write_file' || name === 'edit_file';
+  const isWebSearch = name === 'web_fetch' || SEARCH_TOOL_NAMES.includes(name);
 
   if (isExplored) {
+    const area = parent && parent._area ? parent._area : null;
+    // DeepSeek server_tool_use 桥接步骤（loop/历史将服务端块映射为这三个工具名）：
+    // open_page=OpenRow、find_in_page=FindRow、read_link=ReadLinkRow（仅进行态展示，完成后隐藏）。
+    if (name === 'web_open') {
+      const u = String(data.args?.url || data.argsPreview || '');
+      const block = el('div', 'explored-block');
+      const entry = area ? area.register({ type: 'open', pages: [{ url: u, title: u, status: 'wip' }], status: 'wip' }) : null;
+      renderOpenBlock(block, [{ url: u, title: u, status: 'wip' }], { status: 'wip' });
+      wrap.appendChild(block);
+      (parent || msgList()).appendChild(wrap);
+      b._card = block;
+      b._area = area;
+      b._entry = entry;
+      b.appendLive = () => {};
+      b.spin = (frame) => {
+        const elIcon = block.querySelector('.explored-icon');
+        if (elIcon) elIcon.textContent = frame;
+      };
+      b.result = (r) => {
+        const sources = Array.isArray(r.detail?.sources) ? r.detail.sources : [];
+        const st = r.ok ? 'done' : 'failed';
+        // 对齐 DeepSeek SourceRegistry prepass：普通 open_page/find_in_page/read_link 不登记引用来源编号；
+        // 仅配对 server_tool_use.kind=deep_search 的抓取结果登记（与 anthropic.ts 流式编号一致）
+        const isDeepFetch = String(data.args?.kind || '') === 'deep_search';
+        if (st === 'done' && area && isDeepFetch) {
+          area.registerSources?.(sources.length ? sources : (u ? [{ url: u, title: u }] : []));
+        }
+        const pages = sources.length
+          ? sources.map((s) => ({ url: s.url, title: s.title || sourceHostname(s.url), snippet: s.snippet || '', status: st }))
+          : (u ? [{ url: u, title: u, status: st }] : []);
+        if (entry) { entry.status = st; entry.pages = pages; }
+        renderOpenBlock(block, pages, { status: st, detail: r.ok ? '' : (r.error || (r.preview || [])[0] || '') });
+        if (area) area.updateTitle();
+        scrollBottom();
+      };
+      return b;
+    }
+    if (name === 'web_find') {
+      const pattern = String(data.args?.pattern || data.argsPreview || '');
+      const block = el('div', 'explored-block');
+      const entry = area ? area.register({ type: 'find', patterns: [{ pattern, status: 'wip' }] }) : null;
+      renderFindBlock(block, [{ pattern, status: 'wip' }], { status: 'wip' });
+      wrap.appendChild(block);
+      (parent || msgList()).appendChild(wrap);
+      b._card = block;
+      b._area = area;
+      b._entry = entry;
+      b.appendLive = () => {};
+      b.spin = (frame) => {
+        const elIcon = block.querySelector('.explored-icon');
+        if (elIcon) elIcon.textContent = frame;
+      };
+      b.result = (r) => {
+        const st = r.ok ? 'done' : 'failed';
+        if (entry) entry.patterns = [{ pattern, status: st }];
+        renderFindBlock(block, [{ pattern, status: st }], { status: st, detail: r.ok ? '' : (r.error || (r.preview || [])[0] || '') });
+        if (area) area.updateTitle();
+        scrollBottom();
+      };
+      return b;
+    }
+    if (name === 'web_read_link') {
+      const u = String(data.args?.url || data.argsPreview || '');
+      const block = el('div', 'explored-block');
+      const entry = area ? area.register({ type: 'read_link', links: [{ url: u, title: u, status: 'wip' }] }) : null;
+      renderReadLinkBlock(block, [{ url: u, title: u, status: 'wip' }], { status: 'wip' });
+      wrap.appendChild(block);
+      (parent || msgList()).appendChild(wrap);
+      b._card = block;
+      b._area = area;
+      b._entry = entry;
+      b.appendLive = () => {};
+      b.spin = (frame) => {
+        const elIcon = block.querySelector('.explored-icon');
+        if (elIcon) elIcon.textContent = frame;
+      };
+      b.result = () => {
+        // 阅读链接成功后隐藏（失败也不在时间线保留，对齐 DeepSeek view.ts 仅展示进行态）
+        if (entry) {
+          const st = 'done';
+          entry.links = [{ url: u, title: u, status: st }];
+          if (area) {
+            const idx = area.entries.indexOf(entry);
+            if (idx >= 0) area.entries.splice(idx, 1);
+          }
+        }
+        wrap.classList.add('hidden');
+        if (area) area.updateTitle();
+        scrollBottom();
+      };
+      return b;
+    }
+    if (name === 'web_fetch') {
+      const u = String(data.args?.url || data.argsPreview || '');
+      const block = el('div', 'explored-block');
+      const entry = area ? area.register({ type: 'open', pages: [{ url: u, title: u, status: 'wip' }], status: 'wip' }) : null;
+      renderReadLinkBlock(block, [{ url: u, title: u, status: 'wip' }], { status: 'wip' });
+      wrap.appendChild(block);
+      (parent || msgList()).appendChild(wrap);
+      b._card = block;
+      b._area = area;
+      b._entry = entry;
+      b.appendLive = () => {};
+      b.spin = (frame) => {
+        const elIcon = block.querySelector('.explored-icon');
+        if (elIcon) elIcon.textContent = frame;
+      };
+      b.result = (r) => {
+        const sources = Array.isArray(r.detail?.sources) ? r.detail.sources : parseWebSourcesClient((r.preview || []).join('\n'), name);
+        if (!r.ok) {
+          if (entry) { entry.status = 'failed'; entry.pages = [{ url: u, title: u, status: 'failed' }]; }
+          renderOpenBlock(block, [{ url: u, title: u, status: 'failed' }], { status: 'failed', detail: r.error || (r.preview || [])[0] || '' });
+        } else {
+          // 单一引用注册表：客户端 web_fetch 不登记 Anthropic citation 编号（仅服务端 prepass/citation 来源）
+          const pages = sources.length
+            ? sources.map((s) => ({ url: s.url, title: s.title || sourceHostname(s.url), snippet: s.snippet || '', status: 'done' }))
+            : (u ? [{ url: u, title: u, status: 'done' }] : []);
+          if (entry) { entry.status = 'done'; entry.pages = pages; }
+          renderOpenBlock(block, pages, { status: 'done' });
+        }
+        if (area) area.updateTitle();
+        scrollBottom();
+      };
+      return b;
+    }
+    if (name === 'search_code') {
+      const q = String(data.args?.query || data.args?.q || data.args?.pattern || data.argsPreview || '');
+      const block = el('div', 'explored-block');
+      const entry = area ? area.register({ type: 'find', patterns: [{ pattern: q, status: 'wip' }] }) : null;
+      renderFindBlock(block, [{ pattern: q, status: 'wip' }], { status: 'wip' });
+      wrap.appendChild(block);
+      (parent || msgList()).appendChild(wrap);
+      b._card = block;
+      b._area = area;
+      b._entry = entry;
+      b.appendLive = () => {};
+      b.spin = (frame) => {
+        const elIcon = block.querySelector('.explored-icon');
+        if (elIcon) elIcon.textContent = frame;
+      };
+      b.result = (r) => {
+        let matches = 0;
+        if (r.preview && r.preview.length) {
+          const first = r.preview[0] ?? '';
+          const m = first.match(/(\d+)\s*处/);
+          if (m) matches = parseInt(m[1], 10);
+          else matches = r.preview.filter((l) => l.trim() && !l.startsWith('…') && !l.includes('匹配结果')).length;
+        }
+        const label = matches > 0 ? `${q} (${matches})` : q;
+        const st = r.ok ? 'done' : 'failed';
+        if (entry) { entry.patterns = [{ pattern: label, status: st }]; }
+        renderFindBlock(block, [{ pattern: label, status: st }], { status: st, detail: r.error || '' });
+        if (area) area.updateTitle();
+        scrollBottom();
+      };
+      return b;
+    }
+    if (isWebSearch) {
+      const isFetchTool = name === 'web_fetch';
+      const q = isFetchTool ? '' : String(data.args?.query || data.args?.q || (Array.isArray(data.args?.queries) ? data.args.queries.join(' ') : '') || data.argsPreview || '');
+      const u = isFetchTool ? String(data.args?.url || (Array.isArray(data.args?.urls) ? data.args.urls[0] : '') || data.argsPreview || '') : '';
+      const kind = isFetchTool ? 'search' : searchKindFor(name, data.args);
+      const block = el('div', 'explored-block');
+      const entry = area ? area.register({
+        type: 'search', id: data.seq != null ? 'search-' + data.seq : b.id, kind,
+        action: 'search', queries: q ? [q] : [], results: [], status: 'wip',
+      }) : null;
+      renderSearchBlock(block, name, [], { status: 'wip', query: q, url: u, kind });
+      wrap.appendChild(block);
+      (parent || msgList()).appendChild(wrap);
+      b._card = block;
+      b._area = area;
+      b._entry = entry;
+      b.appendLive = () => {};
+      b.spin = (frame) => {
+        const elIcon = block.querySelector('.explored-icon');
+        if (elIcon) elIcon.textContent = frame;
+      };
+      b.result = (r) => {
+        const sources = Array.isArray(r.detail?.sources) ? r.detail.sources : parseWebSourcesClient((r.preview || []).join('\n'), 'web_search');
+        if (!r.ok) {
+          if (entry) entry.status = 'failed';
+          renderSearchBlock(block, name, [], { status: 'failed', detail: r.error || (r.preview || [])[0] || '', query: q, url: u, kind });
+        } else if (sources.length) {
+          if (entry) { entry.status = 'done'; entry.results = sources; }
+          // 单一引用注册表：客户端 web_search 不登记 Anthropic citation 编号（仅服务端 prepass/citation 来源）
+          renderSearchBlock(block, name, sources, { status: 'done', query: q, url: u, kind });
+        } else {
+          if (entry) entry.status = 'done';
+          renderSearchBlock(block, name, [], { status: 'empty', query: q, url: u, kind });
+        }
+        if (area) area.updateTitle();
+        scrollBottom();
+      };
+      return b;
+    }
     const block = el('div', 'explored-block running');
     const headText = name === 'read_file' ? 'Explored — 1 read' : name === 'web_fetch' ? 'Explored — 1 fetch' : 'Explored — 1 search';
     const head = el('div', 'explored-head');
@@ -2180,8 +3548,8 @@ function toolBlock(sessionId, data) {
 /* 从历史消息渲染已完成的 thinking 块（刷新恢复用：reasoning / reasoningMs 已随 assistant
  * 消息持久化）。reasoningMs = 思考耗时毫秒；旧会话（无该字段）→ 用 block 的 finish() 里
  * `_startTime → Date.now()` 兜底（即加载耗时，非原始），或 0。 */
-function renderHistoryThinking(sessionId, reasoning, reasoningMs) {
-  const b = thinkingBlock(sessionId);
+function renderHistoryThinking(sessionId, reasoning, reasoningMs, parent) {
+  const b = thinkingBlock(sessionId, parent);
   b._chars = String(reasoning || '').length;
   b._body.textContent = reasoning || '';
   // 有持久化的原始思考耗时 → 覆写 startTimer，让 finish() 算出正确原始耗时
@@ -2193,12 +3561,17 @@ function renderHistoryThinking(sessionId, reasoning, reasoningMs) {
 }
 
 /* 从历史消息渲染已完成的工具卡片（刷新恢复用） */
-function renderHistoryTool(sessionId, name, argsJson, output, callId) {
+function renderHistoryTool(sessionId, name, argsJson, output, callId, opts = {}) {
   setEmptyState(false);
+  // 服务端工具历史（assistant.serverTools 经 OmniTimeline.serverToolsToHistory 映射）：
+  // 与实时事件同口径渲染 Open/Find/ReadLink/Search 行；read_link 完成后不展示。
+  if (name === 'web_read_link' && opts.server) return makeBlock('tool', sessionId);
   const b = makeBlock('tool', sessionId);
   const wrap = el('div', 'msg');
-  const isExplored = name === 'read_file' || name === 'search_code' || name === 'list_directory' || name === 'web_fetch' || name === 'web_search';
+  const SEARCH_TOOL_NAMES = ['web_search', 'deep_search', 'image_search', 'deep_image_search'];
+  const isExplored = name === 'read_file' || name === 'search_code' || name === 'list_directory' || name === 'web_fetch' || name === 'web_open' || name === 'web_find' || SEARCH_TOOL_NAMES.includes(name);
   const isEdit = name === 'write_file' || name === 'edit_file';
+  const server = opts.server || null;
 
   let parsedArgs = {};
   try { parsedArgs = JSON.parse(argsJson || '{}'); } catch {}
@@ -2211,10 +3584,96 @@ function renderHistoryTool(sessionId, name, argsJson, output, callId) {
   }
   const preview = formatToolArgs(name, parsedArgs);
   const outStr = String(output || '');
-  const isErr = /^(错误|执行失败|已拦截)/.test(outStr.trim());
+  const isErr = server ? !server.ok : /^(错误|执行失败|已拦截)/.test(outStr.trim());
+  const serverError = server ? (server.error || outStr.trim().split('\n')[0] || '') : (outStr.trim().split('\n')[0] || '');
 
   if (isExplored) {
+    const appendTo = opts.parent || msgList();
     const block = el('div', 'explored-block');
+    if (name === 'web_open') {
+      const openUrl = String(parsedArgs.url || '');
+      const sources = server ? (Array.isArray(server.sources) ? server.sources : []) : (isErr ? [] : parseWebSourcesClient(outStr, 'web_fetch'));
+      const status = isErr ? 'failed' : 'done';
+      const pages = sources.length
+        ? sources.map((s) => ({ url: s.url, title: s.title || sourceHostname(s.url), snippet: s.snippet || '', status }))
+        : (openUrl ? [{ url: openUrl, title: openUrl, status }] : []);
+      if (opts.area) {
+        opts.area.register({ type: 'open', id: callId || b.id, pages, status });
+        // 对齐 DeepSeek SourceRegistry prepass：server_tool_use open_page 不登记引用来源编号
+      }
+      renderOpenBlock(block, pages, { status, detail: isErr ? serverError : '' });
+      wrap.appendChild(block);
+      appendTo.appendChild(wrap);
+      b._card = block;
+      return b;
+    }
+    if (name === 'web_find') {
+      const pattern = String(parsedArgs.pattern || parsedArgs.query || preview || '');
+      const status = isErr ? 'failed' : 'done';
+      if (opts.area) opts.area.register({ type: 'find', id: callId || b.id, patterns: [{ pattern, status }] });
+      renderFindBlock(block, [{ pattern, status }], { status, detail: isErr ? serverError : '' });
+      wrap.appendChild(block);
+      appendTo.appendChild(wrap);
+      b._card = block;
+      return b;
+    }
+    if (name === 'web_fetch') {
+      const openUrl = String(parsedArgs.url || '');
+      const sources = isErr ? [] : parseWebSourcesClient(outStr, name);
+      const pages = sources.length
+        ? sources.map((s) => ({ url: s.url, title: s.title || sourceHostname(s.url), snippet: s.snippet || '', status: 'done' }))
+        : (openUrl ? [{ url: openUrl, title: openUrl, status: isErr ? 'failed' : 'done' }] : []);
+      if (opts.area) {
+        opts.area.register({ type: 'open', id: callId || b.id, pages, status: isErr ? 'failed' : 'done' });
+        // 单一引用注册表：客户端 web_fetch 不登记 Anthropic citation 编号
+      }
+      renderOpenBlock(block, pages, { status: isErr ? 'failed' : 'done', detail: isErr ? (outStr.trim().split('\n')[0] || '') : '' });
+      wrap.appendChild(block);
+      appendTo.appendChild(wrap);
+      b._card = block;
+      return b;
+    }
+    if (name === 'search_code') {
+      const query = String(parsedArgs.query || parsedArgs.q || parsedArgs.pattern || preview || '');
+      let matches = 0;
+      if (outStr) {
+        const m = /(\d+)\s*处/.exec(outStr);
+        if (m) matches = parseInt(m[1], 10);
+      }
+      const label = matches > 0 ? `${query} (${matches})` : query;
+      const status = isErr ? 'failed' : 'done';
+      if (opts.area) {
+        opts.area.register({ type: 'find', id: callId || b.id, patterns: [{ pattern: label, status }] });
+      }
+      renderFindBlock(block, [{ pattern: label, status }], { status, detail: isErr ? (outStr.trim().split('\n')[0] || '') : '' });
+      wrap.appendChild(block);
+      appendTo.appendChild(wrap);
+      b._card = block;
+      return b;
+    }
+    if (name === 'web_search' || name === 'deep_search' || name === 'image_search' || name === 'deep_image_search') {
+      const query = String(parsedArgs.query || parsedArgs.q || preview || '');
+      const kind = searchKindFor(name, parsedArgs);
+      const sources = server ? (Array.isArray(server.sources) ? server.sources : []) : (isErr ? [] : parseWebSourcesClient(outStr, 'web_search'));
+      const status = isErr ? 'failed' : sources.length ? 'done' : 'empty';
+      if (opts.area) {
+        opts.area.register({
+          type: 'search', id: callId || b.id, kind, action: 'search',
+          queries: query ? [query] : [], results: sources, status: isErr ? 'failed' : 'done',
+        });
+        // 单一引用注册表：客户端 web_search 不登记 Anthropic citation 编号
+      }
+      renderSearchBlock(block, name, sources, {
+        status,
+        query,
+        kind,
+        detail: isErr ? serverError : '',
+      });
+      wrap.appendChild(block);
+      appendTo.appendChild(wrap);
+      b._card = block;
+      return b;
+    }
     const headText = name === 'read_file' ? 'Explored — 1 read' : name === 'web_fetch' ? 'Explored — 1 fetch' : 'Explored — 1 search';
     const head = el('div', 'explored-head');
     head.innerHTML = `<span class="explored-icon">→</span><span class="explored-title">${esc(headText)}</span>`;
@@ -2231,7 +3690,7 @@ function renderHistoryTool(sessionId, name, argsJson, output, callId) {
     block.appendChild(head);
     block.appendChild(item);
     wrap.appendChild(block);
-    msgList().appendChild(wrap);
+    appendTo.appendChild(wrap);
     b._card = block;
     return b;
   }
@@ -2288,7 +3747,13 @@ function formatToolArgs(name, a) {
   if (name === 'list_directory' && a.path) return a.path;
   if (name === 'search_code' && a.pattern) return a.pattern;
   if (name === 'web_fetch' && a.url) return `* Fetch ${a.url}`;
-  if (name === 'web_search' && a.query) return `* Search ${a.query}`;
+  if (name === 'web_open' && a.url) return `* Open ${a.url}`;
+  if (name === 'web_find' && a.pattern) return `* Find ${a.pattern}${a.url ? ` @ ${a.url}` : ''}`;
+  if (name === 'web_read_link' && a.url) return `* Read ${a.url}`;
+  if (name === 'web_search' && a.query) return `${a.deep === true ? '* Deep search' : '* Search'} ${a.query}`;
+  if (name === 'deep_search' && a.query) return `* Deep search ${a.query}`;
+  if (name === 'image_search' && a.query) return `* Image search ${a.query}`;
+  if (name === 'deep_image_search' && a.query) return `* Deep image search ${a.query}`;
   if (name === 'skill' && a.name) return `* Skill ${a.name}`;
   if (name === 'ask_user' && a.question) return `? ${String(a.question).split('\n').map((l) => l.trim()).find(Boolean) || ''}`;
   if (name === 'delegate' && a.task) return `→ ${a.agent ? `${a.agent} · ` : ''}${String(a.task).split('\n').map((l) => l.trim()).find(Boolean) || ''}`.slice(0, 120);
@@ -2319,6 +3784,26 @@ function sessionLabel(sid) {
   if (s?.project) return s.project.split('/').filter(Boolean).pop() || s.project;
   return String(sid || '').slice(0, 8) || t('session.unknown');
 }
+function normalizeInteractionQuestions(ev) {
+  if (Array.isArray(ev.questions) && ev.questions.length) {
+    return ev.questions.map((q) => ({
+      question: String(q.question || ''),
+      header: q.header ? String(q.header) : '',
+      multiple: q.multiple === true,
+      options: (Array.isArray(q.options) ? q.options : [])
+        .map((o) => (typeof o === 'string'
+          ? { label: o, description: '' }
+          : { label: String(o?.label ?? o?.title ?? o?.value ?? ''), description: o?.description ? String(o.description) : '' }))
+        .filter((o) => o.label),
+    })).filter((q) => q.question);
+  }
+  return [{
+    question: String(ev.question || ''),
+    header: '',
+    multiple: ev.multiple === true,
+    options: (Array.isArray(ev.options) ? ev.options : []).map((o) => ({ label: String(o), description: '' })),
+  }];
+}
 function interactionCard(ev) {
   if (state.waiters.has(`${ev.sessionId}:${ev.type}:${ev.id}`)) return;
   ensureBotExpanded();
@@ -2341,74 +3826,156 @@ function interactionCard(ev) {
     const acts = el('div', 'ic-actions');
     const allow = el('button', 'primary', t('approval.allow'));
     allow.type = 'button';
+    const remember = el('button', 'secondary-button', t('approval.remember'));
+    remember.type = 'button';
     const deny = el('button', 'danger', t('approval.deny'));
     deny.type = 'button';
-    const btns = [deny, allow];
-    allow.addEventListener('click', () => resolveInteraction(b.sid, 'approval', b.id, true, btns));
-    deny.addEventListener('click', () => resolveInteraction(b.sid, 'approval', b.id, false, btns));
-    acts.appendChild(deny); acts.appendChild(allow);
-    body.appendChild(acts);
-  } else {
-    body.appendChild(el('div', 'ic-question', ev.question));
-    b.selected = new Set();
-    const opts = el('div', 'ask-options');
-    const custom = el('div', 'ask-custom');
-    const inp = el('input');
-    inp.type = 'text';
-    inp.placeholder = t('ask.customPlaceholder');
-    const acts = el('div', 'ic-actions ask-actions');
-    const cancel = el('button', '', t('ask.cancel'));
-    cancel.type = 'button';
-    const submit = el('button', 'primary', t('ask.confirm'));
-    submit.type = 'button';
-    const updateSubmitState = () => {
-      submit.disabled = b.selected.size === 0 && !inp.value.trim();
-    };
-    ev.options.forEach((opt, i) => {
-      const row = el('button', 'ask-option');
-      row.type = 'button';
-      row.setAttribute('role', ev.multiple ? 'checkbox' : 'radio');
-      row.setAttribute('aria-checked', 'false');
-      row.innerHTML = `<span class="checkbox" aria-hidden="true"></span><span class="opt-text">${esc(opt)}</span>`;
-      row.addEventListener('click', () => {
-        if (ev.multiple) {
-          if (b.selected.has(i)) { b.selected.delete(i); row.classList.remove('selected'); row.setAttribute('aria-checked', 'false'); }
-          else { b.selected.add(i); row.classList.add('selected'); row.setAttribute('aria-checked', 'true'); }
-        } else {
-          b.selected = new Set([i]);
-          opts.querySelectorAll('.ask-option').forEach((r, j) => {
-            const on = j === i;
-            r.classList.toggle('selected', on);
-            r.setAttribute('aria-checked', on ? 'true' : 'false');
-          });
-        }
-        updateSubmitState();
-      });
-      opts.appendChild(row);
+    const feedbackToggle = el('button', 'danger', t('approval.denyFeedback'));
+    feedbackToggle.type = 'button';
+    const btns = [feedbackToggle, deny, remember, allow];
+    const fbWrap = el('div', 'approval-feedback hidden');
+    const fbInput = el('input');
+    fbInput.type = 'text';
+    fbInput.className = 'approval-feedback-input';
+    fbInput.placeholder = t('approval.feedbackPlaceholder');
+    const fbSend = el('button', 'danger');
+    fbSend.type = 'button';
+    fbSend.textContent = t('approval.feedbackSend');
+    const fbCancel = el('button', 'secondary-button');
+    fbCancel.type = 'button';
+    fbCancel.textContent = t('ask.cancel');
+    const fbBtns = [fbSend, fbCancel];
+    fbCancel.addEventListener('click', () => {
+      fbWrap.classList.add('hidden');
+      fbInput.value = '';
     });
-    body.appendChild(opts);
-    custom.appendChild(inp);
-    inp.addEventListener('input', updateSubmitState);
-    inp.addEventListener('keydown', (e) => {
+    fbInput.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
-      if (e.key === 'Enter') {
-        e.preventDefault();
-        if (!submit.disabled) submit.click();
+      if (e.key === 'Enter') { e.preventDefault(); fbSend.click(); }
+      else if (e.key === 'Escape') { e.stopPropagation(); fbWrap.classList.add('hidden'); fbInput.value = ''; }
+    });
+    allow.addEventListener('click', () => resolveInteraction(b.sid, 'approval', b.id, { allow: true }, [...btns, ...fbBtns]));
+    remember.addEventListener('click', () => resolveInteraction(b.sid, 'approval', b.id, { allow: true, remember: true }, [...btns, ...fbBtns]));
+    deny.addEventListener('click', () => resolveInteraction(b.sid, 'approval', b.id, { allow: false }, [...btns, ...fbBtns]));
+    feedbackToggle.addEventListener('click', () => {
+      fbWrap.classList.toggle('hidden');
+      if (!fbWrap.classList.contains('hidden')) fbInput.focus();
+    });
+    fbSend.addEventListener('click', () => {
+      const feedback = fbInput.value.trim();
+      resolveInteraction(b.sid, 'approval', b.id, { allow: false, ...(feedback ? { feedback } : {}) }, [...btns, ...fbBtns]);
+    });
+    acts.append(feedbackToggle, deny, remember, allow);
+    body.appendChild(acts);
+    fbWrap.append(fbInput, fbSend, fbCancel);
+    body.appendChild(fbWrap);
+  } else {
+    // 多问题工作流（OpenCode question / Codex request_user_input 对等）：
+    // 逐题作答（进度 n/total、header、选项描述、单选/多选、自定义输入），← 上一题保留草稿，提交 answers 矩阵。
+    const questions = normalizeInteractionQuestions(ev);
+    const drafts = questions.map(() => ({ selected: new Set(), custom: '' }));
+    const answers = questions.map(() => []);
+    let qIndex = 0;
+    const paintAsk = () => {
+      body.innerHTML = '';
+      const q = questions[qIndex] || { question: ev.question || '', options: [], multiple: false, header: '' };
+      if (questions.length > 1) {
+        const progress = el('div', 'ic-progress');
+        progress.textContent = t('ask.progress', { n: qIndex + 1, total: questions.length }) + (q.header ? ` · ${q.header}` : '');
+        body.appendChild(progress);
       }
-    });
-    const btns = [cancel, submit];
-    cancel.addEventListener('click', () => resolveInteraction(b.sid, 'ask', b.id, null, btns));
-    submit.addEventListener('click', () => {
-      const choices = [];
-      ev.options.forEach((o, i) => { if (b.selected.has(i)) choices.push(o); });
-      if (inp.value.trim()) choices.push(inp.value.trim());
-      if (!choices.length) return;
-      resolveInteraction(b.sid, 'ask', b.id, choices, btns);
-    });
-    updateSubmitState();
-    acts.appendChild(cancel); acts.appendChild(submit);
-    custom.appendChild(acts);
-    body.appendChild(custom);
+      body.appendChild(el('div', 'ic-question', q.question));
+      const draft = drafts[qIndex];
+      const opts = el('div', 'ask-options');
+      const custom = el('div', 'ask-custom');
+      const inp = el('input');
+      inp.type = 'text';
+      inp.className = 'ask-custom-input';
+      inp.placeholder = t('ask.customPlaceholder');
+      inp.value = draft.custom || '';
+      const acts = el('div', 'ic-actions ask-actions');
+      const btns = [];
+      const updateSubmitState = () => {
+        const has = draft.selected.size > 0 || inp.value.trim().length > 0;
+        submit.disabled = !has && !(questions.length > 1);
+      };
+      const syncOptions = () => {
+        opts.querySelectorAll('.ask-option').forEach((r, j) => {
+          const on = draft.selected.has(j);
+          r.classList.toggle('selected', on);
+          r.setAttribute('aria-checked', on ? 'true' : 'false');
+        });
+      };
+      q.options.forEach((opt, i) => {
+        const row = el('button', 'ask-option');
+        row.type = 'button';
+        row.setAttribute('role', q.multiple ? 'checkbox' : 'radio');
+        row.setAttribute('aria-checked', 'false');
+        row.innerHTML = `<span class="checkbox" aria-hidden="true"></span><span class="opt-text">${esc(opt.label)}</span>${opt.description ? `<span class="opt-desc">${esc(opt.description)}</span>` : ''}`;
+        row.addEventListener('click', () => {
+          if (q.multiple) {
+            if (draft.selected.has(i)) draft.selected.delete(i);
+            else draft.selected.add(i);
+          } else {
+            if (draft.selected.has(i)) draft.selected.delete(i);
+            else { draft.selected.clear(); draft.selected.add(i); }
+          }
+          syncOptions();
+          updateSubmitState();
+        });
+        opts.appendChild(row);
+      });
+      syncOptions();
+      body.appendChild(opts);
+      custom.appendChild(inp);
+      inp.addEventListener('input', () => { draft.custom = inp.value; updateSubmitState(); });
+      inp.addEventListener('keydown', (e) => {
+        if (e.isComposing || e.keyCode === 229) return;
+        if (e.key === 'Enter') { e.preventDefault(); if (!submit.disabled) submit.click(); }
+      });
+      const cancel = el('button', '', t('ask.cancel'));
+      cancel.type = 'button';
+      cancel.addEventListener('click', () => resolveInteraction(b.sid, 'ask', b.id, null, btns));
+      btns.push(cancel);
+      if (questions.length > 1 && qIndex > 0) {
+        const back = el('button', 'secondary-button', t('ask.back'));
+        back.type = 'button';
+        back.addEventListener('click', () => {
+          draft.custom = inp.value;
+          qIndex = Math.max(0, qIndex - 1);
+          paintAsk();
+        });
+        btns.push(back);
+        acts.appendChild(back);
+      }
+      const submit = el('button', 'primary', questions.length > 1 && qIndex < questions.length - 1 ? t('ask.next') : t('ask.confirm'));
+      submit.type = 'button';
+      btns.push(submit);
+      submit.addEventListener('click', () => {
+        draft.custom = inp.value;
+        const picked = [];
+        q.options.forEach((opt, i) => { if (draft.selected.has(i)) picked.push(opt.label); });
+        if (draft.custom.trim()) picked.push(draft.custom.trim());
+        if (picked.length === 0 && !(questions.length > 1)) return;
+        answers[qIndex] = picked;
+        if (qIndex < questions.length - 1) {
+          qIndex += 1;
+          paintAsk();
+          return;
+        }
+        const flat = answers.flat();
+        resolveInteraction(b.sid, 'ask', b.id, { answers, choices: flat.length ? flat : null }, btns);
+      });
+      updateSubmitState();
+      acts.appendChild(cancel);
+      acts.appendChild(submit);
+      custom.appendChild(acts);
+      body.appendChild(custom);
+      // keep original order: cancel/back + submit already appended; remove duplicate cancel? no
+      const first = opts.querySelector('.ask-option.selected') || inp;
+      if (first && first.focus) first.focus();
+    };
+    paintAsk();
   }
 
   card.appendChild(head); card.appendChild(body);
@@ -2447,10 +4014,18 @@ function resolveInteraction(sid, type, id, value, btns = []) {
   const url = type === 'approval'
     ? `/api/sessions/${sid}/approval`
     : `/api/sessions/${sid}/ask`;
+  let payload;
+  if (type === 'approval') {
+    payload = value && typeof value === 'object' ? { approvalId: id, ...value } : { approvalId: id, allow: value };
+  } else {
+    payload = value && typeof value === 'object' && !Array.isArray(value)
+      ? { askId: id, ...value }
+      : { askId: id, choices: value };
+  }
   return api(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify(type === 'approval' ? { approvalId: id, allow: value } : { askId: id, choices: value }),
+    body: JSON.stringify(payload),
   }).catch((e) => {
     btns.forEach((b) => { if (b) b.disabled = false; });
     notify(e.message || String(e), 'error');
@@ -2459,6 +4034,34 @@ function resolveInteraction(sid, type, id, value, btns = []) {
 }
 
 /* ---------------- 会话管理 ---------------- */
+/** DeepSeek chat-demo sessionGroups.ts 对等：按本地零点划分 今天 / 昨天 / 7 天内 / 30 天内 / 按月 */
+function sessionTimeBucket(updated, now) {
+  const DAY = 86_400_000;
+  const startOfDay = (time) => new Date(time).setHours(0, 0, 0, 0);
+  const diff = Math.floor((now - startOfDay(updated || 0)) / DAY);
+  if (diff <= 0) return { key: 'today', label: t('session.timeToday') };
+  if (diff <= 1) return { key: 'yesterday', label: t('session.timeYesterday') };
+  if (diff < 7) return { key: '7days', label: t('session.time7days') };
+  if (diff < 30) return { key: '30days', label: t('session.time30days') };
+  const d = new Date(updated || 0);
+  const key = Number.isNaN(d.getTime()) ? '' : `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
+  return { key, label: key };
+}
+/** 工作区内会话行投影：置顶项保持置顶在前且不参与时间分桶，其余按时间连续分桶插入标题 */
+function groupedSessionRows(items, now) {
+  const rows = [];
+  let currentKey = null;
+  for (const s of items) {
+    if (s.pinned) { rows.push({ item: s, label: null }); continue; }
+    const bucket = sessionTimeBucket(s.updated || s.created, now);
+    if (bucket.key !== currentKey) {
+      currentKey = bucket.key;
+      rows.push({ label: bucket.label || null });
+    }
+    rows.push({ item: s, label: null });
+  }
+  return rows;
+}
 function renderSessionList() {
   const list = $('#session-list');
   list.innerHTML = '';
@@ -2518,7 +4121,8 @@ function renderSessionList() {
     addBtn.title = t('ws.newIn', { name: projectName(project) });
     addBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      switchWorkspace(project).then(() => newSession()).catch((err) => notify(t('err.workspaceSwitch', { msg: err.message }), 'error'));
+      if (workspacePrefix) switchWorkspace(project).then(() => newSession()).catch((err) => notify(t('err.workspaceSwitch', { msg: err.message }), 'error'));
+      else newSession(project).catch((err) => notify(t('err.workspaceSwitch', { msg: err.message }), 'error'));
     });
     head.appendChild(addBtn);
     const moreBtn = el('span', 'ws-gadd', '⋯');
@@ -2536,9 +4140,15 @@ function renderSessionList() {
     list.appendChild(head);
 
     if (!expanded) continue;
-    // 组内容圆角容器（iOS insetGrouped 分组背景）
+    // 组内容圆角容器（iOS insetGrouped 分组背景）；组内按 DeepSeek 时间分桶（置顶优先后其余分桶）
     const body = el('div', 'ws-section-body');
-    for (const s of items) {
+    const now = Date.now();
+    for (const row of groupedSessionRows(items, now)) {
+      if (row.label !== null) {
+        body.appendChild(el('div', 'session-time-label', row.label));
+        continue;
+      }
+      const s = row.item;
       const item = el('div', 'session-item' + (s.id === state.session ? ' active' : ''));
       if (s.archived) item.classList.add('archived');
       // 运行中：不加绿点——左侧竖条改为彩色呼吸（.running::before；当前会话仍以背景高亮区分）
@@ -2554,6 +4164,14 @@ function renderSessionList() {
       meta.appendChild(el('span', '', ts));
       copy.appendChild(meta);
       item.appendChild(copy);
+      const unreadNotes = state.notifications.filter((n) => !n.read && n.sessionId === s.id);
+      if (unreadNotes.length) {
+        const unreadBadge = el('span', 'session-unread');
+        const uniqCats = [...new Set(unreadNotes.map((n) => n.category))];
+        unreadBadge.textContent = uniqCats.slice(0, 2).map((c) => NOTIF_ICONS[c] || '•').join('');
+        unreadBadge.title = t('notif.unread', { n: unreadNotes.length });
+        item.appendChild(unreadBadge);
+      }
       const more = el('span', 'session-more', '⋯');
       more.title = t('session.actions');
       more.addEventListener('click', (e) => {
@@ -2561,13 +4179,9 @@ function renderSessionList() {
         showSessionActions(e, s);
       });
       item.appendChild(more);
-      // 点击跨工作区的会话：先切到该工作区（工具/记忆/系统提示跟随），再加载对话
+      // 点击跨工作区的会话：直接加载（会话级 cwd 独立绑定，不切全局工作区；共享 Server 路由切换由 selectSession 处理）
       item.addEventListener('click', () => {
-        const target = s.project && s.project !== t('ws.unknown') ? s.project : null;
-        const needSwitch = target && target !== (state.status?.cwd || '');
-        const doSelect = () => selectSession(s.id).catch((e) => console.error(e));
-        if (needSwitch) switchWorkspace(target).then(doSelect).catch((err) => notify(t('err.openSession', { msg: err.message }), 'error'));
-        else doSelect();
+        selectSession(s.id).catch((e) => console.error(e));
       });
       body.appendChild(item);
     }
@@ -2634,7 +4248,7 @@ function showChatActions(e) {
     }
   });
   const forkB = mk(t('session.fork'), (id) => openForkDialog({ id }));
-  const exp = mk(t('session.export'), (id) => window.open(workspaceUrl(`/api/sessions/${id}/export`), '_blank'));
+  const exp = mk(t('session.export'), (id) => openExportDialog(id));
   const rw = mk(t('session.rewind'), (id) => openRewindModal(id));
   const del = mk(t('session.delete'), async (id) => {
     if (!(await uiConfirm(t('session.deleteConfirm')))) return;
@@ -2649,22 +4263,282 @@ function showChatActions(e) {
   }, 0);
 }
 
-/** /fork 对话框：输入保留前 N 条消息 */
+/** 动态模态框（Esc 由全局处理器按 .modal.dynamic-modal 栈关闭；overlay 点击关闭） */
+function openDynamicModal(titleText, opts = {}) {
+  if (opts.replaceExisting !== false) {
+    [...document.querySelectorAll('.modal.dynamic-modal:not(.hidden)')].forEach((m) => {
+      if (m._closeModal) m._closeModal(); else m.remove();
+    });
+  }
+  ensureBotExpanded();
+  closeAllComposerPops();
+  const overlay = el('div', 'modal dynamic-modal');
+  const card = el('div', 'modal-card' + (opts.cardClass ? ' ' + opts.cardClass : ''));
+  const head = el('div', 'modal-head');
+  head.appendChild(el('h2', '', titleText));
+  const closeBtn = el('button', 'icon-button');
+  closeBtn.type = 'button';
+  closeBtn.setAttribute('aria-label', t('export.close'));
+  closeBtn.title = t('export.close');
+  closeBtn.innerHTML = '<svg><use href="#i-x"/></svg>';
+  head.appendChild(closeBtn);
+  const body = el('div', 'modal-body');
+  body.style.padding = '0';
+  card.append(head, body);
+  overlay.appendChild(card);
+  document.body.appendChild(overlay);
+  let closed = false;
+  const close = () => {
+    if (closed) return;
+    closed = true;
+    overlay.remove();
+    if (typeof opts.onClose === 'function') opts.onClose();
+  };
+  overlay._closeModal = close;
+  closeBtn.addEventListener('click', close);
+  overlay.addEventListener('click', (e) => { if (e.target === overlay) close(); });
+  return { overlay, card, body, close, titleEl: head.querySelector('h2') };
+}
+
+/** 会话导出（OpenCode dialog-export-options / dialog-export-result 对等）
+ *  格式 Markdown/JSON、位置 project/temp、Markdown 思考/工具开关、JSON 脱敏；复制或保存到文件。 */
+function sessionExportQuery(st) {
+  return new URLSearchParams({
+    format: st.format,
+    thinking: st.thinking ? '1' : '0',
+    tools: st.tools ? '1' : '0',
+    sanitize: st.sanitize ? '1' : '0',
+  }).toString();
+}
+async function fetchSessionExportText(sessionId, st) {
+  const res = await fetch(`/api/sessions/${encodeURIComponent(sessionId)}/export?${sessionExportQuery(st)}`);
+  if (!res.ok) {
+    const data = await res.json().catch(() => ({}));
+    throw new Error(data.error || `HTTP ${res.status}`);
+  }
+  return res.text();
+}
+function showExportResult(filePath) {
+  const modal = openDynamicModal(t('export.resultTitle'), { cardClass: 'export-modal-card' });
+  const pathEl = el('div', 'export-result-path');
+  pathEl.textContent = `${t('export.saved')} ${filePath}`;
+  const footer = el('div', 'export-footer');
+  const hint = el('span', 'export-hint', t('export.copyPath'));
+  const copyBtn = el('button', 'secondary-button', t('export.copyPath'));
+  copyBtn.type = 'button';
+  copyBtn.addEventListener('click', () => {
+    copyText(filePath || '');
+    copyBtn.textContent = `✓ ${t('export.pathCopied')}`;
+  });
+  const closeBtn = el('button', 'primary-button', t('export.close'));
+  closeBtn.type = 'button';
+  closeBtn.addEventListener('click', () => modal.close());
+  const actions = el('div', 'export-actions');
+  actions.append(copyBtn, closeBtn);
+  footer.append(hint, actions);
+  modal.body.append(pathEl, footer);
+  copyBtn.focus?.();
+}
+function openExportDialog(sessionOrId) {
+  const sid = typeof sessionOrId === 'string' ? sessionOrId : sessionOrId?.id;
+  if (!sid) return;
+  const st = { format: 'markdown', location: 'project', thinking: true, tools: true, sanitize: false, selected: 'format' };
+  let onKey = null;
+  const modal = openDynamicModal(t('export.title'), {
+    cardClass: 'export-modal-card',
+    onClose: () => { if (onKey) document.removeEventListener('keydown', onKey, true); },
+  });
+  const rowsEl = el('div', 'export-options');
+  const footer = el('div', 'export-footer');
+  const hint = el('span', 'export-hint', t('export.hint'));
+  const copyBtn = el('button', 'secondary-button', t('export.copy'));
+  const saveBtn = el('button', 'primary-button', t('export.save'));
+  copyBtn.type = 'button';
+  saveBtn.type = 'button';
+  let rowEls = [];
+  const optionList = () => {
+    const include = (v) => t(v ? 'export.include' : 'export.exclude');
+    const list = [
+      { id: 'format', title: t('export.format'), value: st.format === 'markdown' ? t('export.markdown') : t('export.json') },
+      { id: 'location', title: t('export.location'), value: st.location === 'project' ? t('export.project') : t('export.temp') },
+    ];
+    if (st.format === 'markdown') {
+      list.push({ id: 'thinking', title: t('export.thinking'), value: include(st.thinking), category: t('export.options') });
+      list.push({ id: 'tools', title: t('export.tools'), value: include(st.tools), category: '' });
+    } else {
+      list.push({ id: 'sanitize', title: t('export.sanitize'), value: t(st.sanitize ? 'export.on' : 'export.off'), category: t('export.options') });
+    }
+    return list;
+  };
+  const renderRows = () => {
+    rowsEl.innerHTML = '';
+    rowEls = [];
+    const list = optionList();
+    if (!list.some((r) => r.id === st.selected)) st.selected = list[0].id;
+    let lastCat = null;
+    list.forEach((row) => {
+      if (row.category && row.category !== lastCat) {
+        rowsEl.appendChild(el('div', 'export-category', row.category));
+        lastCat = row.category;
+      }
+      const b = el('button', 'export-row' + (row.id === st.selected ? ' selected' : ''));
+      b.type = 'button';
+      b.dataset.row = row.id;
+      b.appendChild(el('span', 'export-row-label', row.title));
+      b.appendChild(el('span', 'export-row-value', row.value));
+      b.addEventListener('click', () => { st.selected = row.id; changeRow(row.id); });
+      rowsEl.appendChild(b);
+      rowEls.push({ id: row.id, el: b });
+    });
+  };
+  const changeRow = (id) => {
+    if (id === 'format') {
+      st.format = st.format === 'markdown' ? 'json' : 'markdown';
+      if (st.selected === 'thinking' || st.selected === 'tools' || st.selected === 'sanitize') st.selected = 'format';
+    } else if (id === 'location') st.location = st.location === 'project' ? 'temp' : 'project';
+    else if (id === 'thinking') st.thinking = !st.thinking;
+    else if (id === 'tools') st.tools = !st.tools;
+    else if (id === 'sanitize') st.sanitize = !st.sanitize;
+    renderRows();
+  };
+  const moveSel = (delta) => {
+    const ids = rowEls.map((r) => r.id);
+    if (!ids.length) return;
+    const i = Math.max(0, ids.indexOf(st.selected));
+    st.selected = ids[(i + delta + ids.length) % ids.length];
+    renderRows();
+  };
+  const doCopy = async () => {
+    try {
+      const text = await fetchSessionExportText(sid, st);
+      copyText(text);
+      notify(t('export.copied'), 'success');
+      modal.close();
+    } catch (e) { notify(t('export.failed', { msg: e.message }), 'error'); }
+  };
+  const doSave = async () => {
+    try {
+      const q = `${sessionExportQuery(st)}&location=${encodeURIComponent(st.location)}`;
+      const res = await api(`/api/sessions/${encodeURIComponent(sid)}/export?${q}`);
+      modal.close();
+      showExportResult(res?.path || '');
+    } catch (e) { notify(t('export.failed', { msg: e.message }), 'error'); }
+  };
+  copyBtn.addEventListener('click', () => { void doCopy(); });
+  saveBtn.addEventListener('click', () => { void doSave(); });
+  const actions = el('div', 'export-actions');
+  actions.append(copyBtn, saveBtn);
+  footer.append(hint, actions);
+  modal.body.append(rowsEl, footer);
+  renderRows();
+  onKey = (e) => {
+    if (e.defaultPrevented || e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Escape') return;
+    if (e.key === 'ArrowDown') { e.preventDefault(); moveSel(1); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); moveSel(-1); }
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowRight' || e.key === ' ') { e.preventDefault(); changeRow(st.selected); }
+    else if (e.key === 'Enter') { e.preventDefault(); void doSave(); }
+    else if (e.key === 'c' || e.key === 'C') { e.preventDefault(); void doCopy(); }
+  };
+  document.addEventListener('keydown', onKey, true);
+  (rowEls.find((r) => r.id === st.selected)?.el || saveBtn).focus?.();
+}
+
+/** 消息级 fork（OpenCode DialogFork / dialog-fork.tsx 对等）：
+ *  完整会话或倒序用户消息列表；选中后在指定提问之前分叉，并把该提问（含附件）恢复到新会话输入框。 */
+function sessionUserPromptView(m) {
+  const parsed = parseUserContent(m?.content);
+  const text = String(parsed.text || '').replace(/\s+/g, ' ').trim();
+  return { text: text || t('rewind.noText'), attachments: parsed.attachments || [] };
+}
+function restorePromptToComposer(prompt) {
+  if (!prompt) return;
+  input.value = prompt.text || '';
+  const atts = Array.isArray(prompt.attachments) ? prompt.attachments.map((a) => {
+    const out = { ...a, id: attachId() };
+    if (out.kind === 'image') out.name = out.name || t('attach.image');
+    if (out.kind === 'text' && out.size === undefined && typeof out.content === 'string') out.size = out.content.length;
+    if (out.kind === 'path') out.name = out.name || t('attach.path');
+    return out;
+  }) : [];
+  state.attachments = atts;
+  renderAttachList();
+  autoResize();
+  updateComposer();
+  input.focus();
+  try { input.setSelectionRange(input.value.length, input.value.length); } catch { /* ignore */ }
+}
+async function forkSessionBefore(sessionId, body) {
+  const res = await api(`/api/sessions/${encodeURIComponent(sessionId)}/fork`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  await refreshSessions();
+  if (res?.id) {
+    await selectSession(res.id);
+    if (res.prompt) restorePromptToComposer(res.prompt);
+    notify(t('fork.done'), 'success');
+  }
+  return res;
+}
+async function forkFromMessageIndex(sessionId, msgIndex) {
+  if (!sessionId || !Number.isInteger(msgIndex)) return;
+  try { await forkSessionBefore(sessionId, { beforeIndex: msgIndex }); }
+  catch (e) { notify(t('err.fork', { msg: e.message }), 'error'); }
+}
 function openForkDialog(s) {
-  api(`/api/sessions/${s.id}/messages`).then(async (data) => {
-    const maxN = data.messages.length;
-    const raw = await uiPrompt(t('fork.prompt', { max: maxN }), String(Math.max(1, Math.min(maxN, 4))));
-    if (raw === null) return;
-    const n = Number(raw);
-    if (!Number.isInteger(n) || n < 1 || n > maxN) { notify(t('fork.invalid', { max: maxN }), 'error'); return; }
-    api(`/api/sessions/${s.id}/fork`, {
-      method: 'POST',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({ n }),
-    })
-      .then(() => refreshSessions())
-      .catch((err) => notify(t('err.fork', { msg: err.message }), 'error'));
-  }).catch(() => {});
+  const sid = typeof s === 'string' ? s : s?.id;
+  if (!sid) return;
+  const modal = openDynamicModal(t('fork.title'));
+  const list = el('div', 'fork-list');
+  list.innerHTML = `<div class="fork-pending">${esc(t('rewind.loading'))}</div>`;
+  modal.body.appendChild(list);
+  api(`/api/sessions/${encodeURIComponent(sid)}/messages`).then((data) => {
+    const msgs = Array.isArray(data.messages) ? data.messages : [];
+    list.innerHTML = '';
+    const pending = el('div', 'fork-pending hidden', t('fork.pending'));
+    list.appendChild(pending);
+    const run = async (body) => {
+      list.querySelectorAll('.fork-row').forEach((n) => { n.disabled = true; });
+      pending.classList.remove('hidden');
+      try {
+        await forkSessionBefore(sid, body);
+        modal.close();
+      } catch (e) {
+        pending.classList.add('hidden');
+        list.querySelectorAll('.fork-row').forEach((n) => { n.disabled = false; });
+        notify(t('err.fork', { msg: e.message }), 'error');
+      }
+    };
+    const fullRow = el('button', 'fork-row');
+    fullRow.type = 'button';
+    fullRow.dataset.fork = 'full';
+    fullRow.appendChild(el('span', 'fork-row-title', t('fork.full')));
+    fullRow.addEventListener('click', () => {
+      if (!msgs.length) { notify(t('fork.empty'), 'info'); return; }
+      void run({ n: msgs.length });
+    });
+    list.appendChild(fullRow);
+    const users = [];
+    msgs.forEach((m, i) => { if (m.role === 'user') users.push({ m, i }); });
+    users.reverse().forEach(({ m, i }) => {
+      const view = sessionUserPromptView(m);
+      const btn = el('button', 'fork-row');
+      btn.type = 'button';
+      btn.dataset.forkIndex = String(i);
+      const title = view.text + (view.attachments.length ? ' ' + t('fork.attachments', { n: view.attachments.length }) : '');
+      btn.appendChild(el('span', 'fork-row-title', title));
+      const ts = m.created || m.timestamp || m.time;
+      if (ts) btn.appendChild(el('span', 'fork-row-time', new Date(ts).toLocaleString()));
+      btn.addEventListener('click', () => { void run({ beforeIndex: i }); });
+      list.appendChild(btn);
+    });
+    if (!users.length) list.appendChild(el('div', 'fork-pending', t('fork.empty')));
+  }).catch((e) => {
+    list.innerHTML = '';
+    list.appendChild(el('div', 'fork-pending', t('err.fork', { msg: e.message })));
+  });
 }
 
 /** /rewind 面板：列出检查点（附与当前工作区差异），三模式回滚 */
@@ -2933,6 +4807,9 @@ $('#sw-search').addEventListener('keydown', (e) => {
 function showWorkspaceActions(e, project, count) {
   closeSessionActions();
   const menu = el('div', 'ctx-menu');
+  const wtBtn = el('button', 'ctx-item', t('ws.worktrees'));
+  wtBtn.type = 'button';
+  wtBtn.addEventListener('click', () => { closeSessionActions(); openWorktreesModal(); });
   const del = el('button', 'ctx-item danger', t('ws.remove'));
   del.type = 'button';
   del.addEventListener('click', async () => {
@@ -2964,6 +4841,7 @@ function showWorkspaceActions(e, project, count) {
       })
       .catch((err) => notify(t('err.remove', { msg: err.message }), 'error'));
   });
+  if (!state.status?.cwd || project === state.status.cwd) menu.append(wtBtn);
   menu.append(del);
   document.body.appendChild(menu);
   positionContextMenu(menu, e);
@@ -2971,6 +4849,309 @@ function showWorkspaceActions(e, project, count) {
     document.addEventListener('click', closeSessionActions, true);
     document.addEventListener('keydown', escSessionActions, true);
   }, 0);
+}
+
+/** 定时自动化面板（OpenCode `/automations` 对等）：列表 + 暂停/恢复/立即执行/删除 + 创建 */
+function autoFormatTime(ts) {
+  if (!ts) return '';
+  try { return new Date(ts).toLocaleString(); } catch { return String(ts); }
+}
+function autoTriggerText(t) {
+  if (!t || typeof t !== 'object') return '';
+  if (t.type === 'every') return `every ${t.every}`;
+  if (t.type === 'at') return `at ${t.at}`;
+  if (t.type === 'cron') return `cron ${t.cron}`;
+  if (t.type === 'event') return `event ${t.server}/${t.event}`;
+  return JSON.stringify(t);
+}
+function autoActionText(a) {
+  if (!a || typeof a !== 'object') return '';
+  if (a.type === 'prompt') return `prompt: ${a.prompt}`;
+  if (a.type === 'shell') return `shell: ${a.command}`;
+  if (a.type === 'code') return `code: ${String(a.code || '').split('\n')[0]}`;
+  return JSON.stringify(a);
+}
+async function openAutomationsModal() {
+  const modal = openDynamicModal(t('auto.title'), { cardClass: 'auto-card' });
+  const body = modal.body;
+  const desc = el('div', 'auto-desc', t('auto.desc'));
+  const list = el('div', 'auto-list');
+  const form = el('div', 'auto-form');
+  const nameIn = document.createElement('input');
+  nameIn.className = 'cfg-text';
+  nameIn.placeholder = t('auto.newName');
+  const trigSel = document.createElement('select');
+  trigSel.className = 'cfg-select';
+  [['every', 'every'], ['at', 'at'], ['cron', 'cron'], ['event', 'event']].forEach(([v, label]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = label; trigSel.appendChild(o);
+  });
+  const trigIn = document.createElement('input');
+  trigIn.className = 'cfg-text';
+  trigIn.value = '5m';
+  trigIn.placeholder = t('auto.triggerValue');
+  const actSel = document.createElement('select');
+  actSel.className = 'cfg-select';
+  [['prompt', t('auto.prompt') || 'Prompt'], ['shell', 'Shell'], ['code', 'Code']].forEach(([v, label]) => {
+    const o = document.createElement('option'); o.value = v; o.textContent = label; actSel.appendChild(o);
+  });
+  const actIn = document.createElement('input');
+  actIn.className = 'cfg-text';
+  actIn.placeholder = t('auto.actionValue');
+  const createBtn = el('button', 'primary-button', t('auto.create'));
+  createBtn.type = 'button';
+  const formRow1 = el('div', 'auto-form-row');
+  formRow1.append(nameIn, trigSel, trigIn);
+  const formRow2 = el('div', 'auto-form-row');
+  formRow2.append(actSel, actIn, createBtn);
+  form.append(formRow1, formRow2);
+  const foot = el('div', 'export-footer');
+  const hint = el('span', 'export-hint', '');
+  const refreshBtn = el('button', 'secondary-button', t('wt.refresh'));
+  refreshBtn.type = 'button';
+  const closeBtn = el('button', 'primary-button', t('export.close'));
+  closeBtn.type = 'button';
+  closeBtn.addEventListener('click', () => modal.close());
+  const actions = el('div', 'export-actions');
+  actions.append(refreshBtn, closeBtn);
+  foot.append(hint, actions);
+  body.append(desc, list, form, foot);
+  const render = async () => {
+    list.innerHTML = '';
+    list.appendChild(el('div', 'dir-empty', t('wt.refresh') + '…'));
+    try {
+      const dir = state.status?.cwd || '';
+      const data = await api(`/api/automations${dir ? `?directory=${encodeURIComponent(dir)}` : ''}`);
+      const items = Array.isArray(data?.automations) ? data.automations : [];
+      list.innerHTML = '';
+      hint.textContent = t('auto.runs', { n: items.length });
+      if (!items.length) { list.appendChild(el('div', 'dir-empty', t('auto.empty'))); return; }
+      for (const rec of items) {
+        const row = el('div', 'auto-item');
+        row.dataset.id = rec.id;
+        row.dataset.status = rec.status;
+        const main = el('div', 'auto-main');
+        const title = el('div', 'auto-name');
+        title.appendChild(el('span', '', rec.name));
+        title.appendChild(el('span', 'auto-badge ' + rec.status, t('auto.status.' + rec.status)));
+        title.appendChild(el('span', 'auto-runs', t('auto.runs', { n: rec.runCount || 0 })));
+        main.appendChild(title);
+        main.appendChild(el('div', 'auto-meta', `${autoTriggerText(rec.trigger)} · ${autoActionText(rec.action)}`));
+        const nextTxt = rec.nextDueAt ? t('auto.next', { time: autoFormatTime(rec.nextDueAt) }) : '';
+        const lastTxt = rec.lastRunAt ? t('auto.last', { time: autoFormatTime(rec.lastRunAt), outcome: rec.lastOutcome || '' }) : t('auto.never');
+        main.appendChild(el('div', 'auto-sub', `${nextTxt}${nextTxt ? ' · ' : ''}${lastTxt}${rec.lastOutput ? ` · ${String(rec.lastOutput).slice(0, 120)}` : ''}`));
+        row.appendChild(main);
+        const rowActs = el('div', 'auto-actions');
+        if (rec.status !== 'done') {
+          const toggle = el('button', 'secondary-button', rec.status === 'paused' ? t('auto.resume') : t('auto.pause'));
+          toggle.type = 'button';
+          toggle.addEventListener('click', async () => {
+            try {
+              const act = rec.status === 'paused' ? 'resume' : 'pause';
+              await api(`/api/automations/${encodeURIComponent(rec.id)}/${act}`, { method: 'POST' });
+              notify(t(act === 'resume' ? 'auto.resumed' : 'auto.paused', { name: rec.name }), 'success');
+              await render();
+            } catch (e) { notify(t('auto.failed', { msg: e.message || String(e) }), 'error'); }
+          });
+          rowActs.appendChild(toggle);
+        }
+        if (rec.status === 'active') {
+          const runBtn = el('button', 'secondary-button', t('auto.run'));
+          runBtn.type = 'button';
+          runBtn.addEventListener('click', async () => {
+            try {
+              const res = await api(`/api/automations/${encodeURIComponent(rec.id)}/run`, { method: 'POST' });
+              notify(t('auto.ran', { name: rec.name, outcome: res?.automation?.lastOutcome || 'fired' }), res?.automation?.lastOutcome === 'failed' ? 'error' : 'success');
+              await render();
+            } catch (e) { notify(t('auto.failed', { msg: e.message || String(e) }), 'error'); }
+          });
+          rowActs.appendChild(runBtn);
+        }
+        const delBtn = el('button', 'secondary-button danger', t('auto.delete'));
+        delBtn.type = 'button';
+        delBtn.addEventListener('click', async () => {
+          if (!(await uiConfirm(t('auto.deleteConfirm', { name: rec.name })))) return;
+          try {
+            await api(`/api/automations/${encodeURIComponent(rec.id)}/delete`, { method: 'POST' });
+            notify(t('auto.deleted', { name: rec.name }), 'success');
+            await render();
+          } catch (e) { notify(t('auto.failed', { msg: e.message || String(e) }), 'error'); }
+        });
+        rowActs.appendChild(delBtn);
+        row.appendChild(rowActs);
+        list.appendChild(row);
+      }
+    } catch (e) {
+      list.innerHTML = '';
+      list.appendChild(el('div', 'dir-empty error', t('auto.loadFailed', { msg: e.message || String(e) })));
+    }
+  };
+  const doCreate = async () => {
+    const name = nameIn.value.trim();
+    const tv = trigIn.value.trim();
+    const av = actIn.value.trim();
+    if (!name || !tv || !av) { notify(t('auto.failed', { msg: 'missing fields' }), 'info'); return; }
+    createBtn.disabled = true;
+    try {
+      let trigger;
+      if (trigSel.value === 'every') trigger = { type: 'every', every: tv };
+      else if (trigSel.value === 'at') trigger = { type: 'at', at: tv };
+      else if (trigSel.value === 'event') {
+        const [srv = '', evt = ''] = tv.split(/\s+/);
+        trigger = { type: 'event', server: srv, event: evt };
+      } else trigger = { type: 'cron', cron: tv };
+      const action = actSel.value === 'shell' ? { type: 'shell', command: av }
+        : actSel.value === 'code' ? { type: 'code', code: av }
+        : { type: 'prompt', prompt: av };
+      await api('/api/automations', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ name, trigger, action, directory: state.status?.cwd || undefined, sessionId: state.session || undefined }),
+      });
+      notify(t('auto.created', { name }), 'success');
+      nameIn.value = '';
+      actIn.value = '';
+      await render();
+    } catch (e) { notify(t('auto.failed', { msg: e.message || String(e) }), 'error'); }
+    finally { createBtn.disabled = false; }
+  };
+  createBtn.addEventListener('click', () => void doCreate());
+  refreshBtn.addEventListener('click', () => void render());
+  await render();
+  nameIn.focus();
+}
+
+/** 托管 worktree 面板（Codex managed worktree / OpenCode Worktrees 对等）：列表/新建/切换/删除 */
+async function openWorktreesModal() {
+  const modal = openDynamicModal(t('wt.title'), { cardClass: 'wt-card' });
+  const body = modal.body;
+  const desc = el('div', 'wt-desc', t('wt.desc'));
+  const createRow = el('div', 'wt-create');
+  const nameInput = document.createElement('input');
+  nameInput.type = 'text';
+  nameInput.className = 'cfg-text';
+  nameInput.placeholder = t('wt.namePlaceholder');
+  nameInput.autocomplete = 'off';
+  nameInput.spellcheck = false;
+  const createBtn = el('button', 'primary-button', t('wt.create'));
+  createBtn.type = 'button';
+  createRow.append(nameInput, createBtn);
+  const meta = el('div', 'wt-meta');
+  const listEl = el('div', 'wt-list');
+  const foot = el('div', 'export-footer');
+  const hint = el('span', 'export-hint', '');
+  const refreshBtn = el('button', 'secondary-button', t('wt.refresh'));
+  refreshBtn.type = 'button';
+  const closeBtn = el('button', 'primary-button', t('export.close'));
+  closeBtn.type = 'button';
+  closeBtn.addEventListener('click', () => modal.close());
+  const actions = el('div', 'export-actions');
+  actions.append(refreshBtn, closeBtn);
+  foot.append(hint, actions);
+  body.append(desc, createRow, meta, listEl, foot);
+  /** 会话级 worktree 绑定：有活动会话时只改该会话 cwd（其它会话可并行），无会话回退全局工作区切换 */
+  const activateWorktree = async (targetPath) => {
+    if (state.session) {
+      const res = await api(`/api/sessions/${encodeURIComponent(state.session)}/workspace`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ dir: targetPath }),
+      });
+      const cwd = (res && res.cwd) || targetPath;
+      const s = state.sessions.find((x) => x.id === state.session);
+      if (s) s.project = cwd;
+      try { renderSessionList(); } catch { /* ignore */ }
+      await refreshStatus().catch(() => {});
+      return;
+    }
+    await switchWorkspace(targetPath);
+  };
+  const render = async () => {
+    listEl.innerHTML = '';
+    listEl.appendChild(el('div', 'dir-empty', t('wt.refresh') + '…'));
+    try {
+      const info = await api('/api/worktrees');
+      listEl.innerHTML = '';
+      if (info.root) meta.textContent = t('wt.root', { root: info.root });
+      else meta.textContent = t('wt.notRepo');
+      const list = Array.isArray(info.worktrees) ? info.worktrees : [];
+      if (!list.length) {
+        listEl.appendChild(el('div', 'dir-empty', t('wt.empty')));
+        return;
+      }
+      list.forEach((wtItem) => {
+        const row = el('div', 'wt-row' + (wtItem.current ? ' current' : ''));
+        const main = el('div', 'wt-main');
+        const title = el('div', 'wt-name');
+        title.appendChild(el('span', '', wtItem.name));
+        title.appendChild(el('span', 'wt-branch', wtItem.branch || ''));
+        if (wtItem.current) title.appendChild(el('span', 'wt-badge current', t('wt.current')));
+        if (wtItem.dirty) title.appendChild(el('span', 'wt-badge dirty', t('wt.dirty')));
+        main.appendChild(title);
+        main.appendChild(el('div', 'wt-path', wtItem.path || ''));
+        row.appendChild(main);
+        const rowActs = el('div', 'wt-actions');
+        const sw = el('button', 'secondary-button', t('wt.switch'));
+        sw.type = 'button';
+        sw.disabled = !!wtItem.current;
+        sw.addEventListener('click', async () => {
+          try {
+            modal.close();
+            await activateWorktree(wtItem.path);
+            notify(t('wt.switched', { name: wtItem.name }), 'success');
+          } catch (e) { notify(t('wt.failed', { msg: e.message || String(e) }), 'error'); }
+        });
+        const del = el('button', 'secondary-button danger', t('wt.delete'));
+        del.type = 'button';
+        del.addEventListener('click', async () => {
+          const ok = await uiConfirm(t(wtItem.dirty ? 'wt.deleteDirtyConfirm' : 'wt.deleteConfirm', { name: wtItem.name }));
+          if (!ok) return;
+          try {
+            const res = await api('/api/worktrees/remove', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ name: wtItem.name, force: !!wtItem.dirty }),
+            });
+            notify(t('wt.removed', { name: wtItem.name }), 'success');
+            if (res.switched) { await refreshStatus(); state.sessions = await api('/api/sessions'); renderSessionList(); }
+            await render();
+          } catch (e) { notify(t('wt.failed', { msg: e.message || String(e) }), 'error'); }
+        });
+        rowActs.append(sw, del);
+        row.appendChild(rowActs);
+        listEl.appendChild(row);
+      });
+    } catch (e) {
+      listEl.innerHTML = '';
+      listEl.appendChild(el('div', 'dir-empty error', t('wt.loadFailed', { msg: e.message || String(e) })));
+    }
+  };
+  const doCreate = async () => {
+    const name = nameInput.value.trim();
+    if (!name) { notify(t('wt.nameRequired'), 'info'); nameInput.focus(); return; }
+    createBtn.disabled = true;
+    try {
+      const res = await api('/api/worktrees', {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ name }),
+      });
+      const wtName = res.worktree?.name || name;
+      notify(t('wt.created', { name: wtName }), 'success');
+      const target = res.worktree?.path;
+      modal.close();
+      if (target) {
+        await activateWorktree(target);
+        notify(t('wt.switched', { name: wtName }), 'success');
+      }
+    } catch (e) {
+      createBtn.disabled = false;
+      notify(t('wt.failed', { msg: e.message || String(e) }), 'error');
+    }
+  };
+  createBtn.addEventListener('click', () => void doCreate());
+  nameInput.addEventListener('keydown', (e) => {
+    if (e.isComposing || e.keyCode === 229) return;
+    if (e.key === 'Enter') { e.preventDefault(); void doCreate(); }
+  });
+  refreshBtn.addEventListener('click', () => void render());
+  await render();
+  nameInput.focus();
 }
 
 function showSessionActions(e, s) {
@@ -3025,7 +5206,7 @@ function showSessionActions(e, s) {
     forkB.addEventListener('click', () => { closeSessionActions(); openForkDialog(s); });
     const exp = el('button', 'ctx-item', t('session.export'));
     exp.type = 'button';
-    exp.addEventListener('click', () => { closeSessionActions(); window.open(workspaceUrl(`/api/sessions/${s.id}/export`), '_blank'); });
+    exp.addEventListener('click', () => { closeSessionActions(); openExportDialog(s.id); });
     const rw = el('button', 'ctx-item', t('session.rewind'));
     rw.type = 'button';
     rw.addEventListener('click', () => { closeSessionActions(); openRewindModal(s.id); });
@@ -3076,6 +5257,7 @@ function clearMessages() {
     currentAssistant._paintTimer = null;
   }
   currentThinking = null;
+  currentReplyArea = null;
   currentAssistant = null;
   lastAnswerBlock = null;
   currentTools.clear();
@@ -3097,11 +5279,24 @@ function clearMessages() {
 /** 清空当前会话的待发送队列（切换会话 / 新建 / 删除时调用，避免消息错发到别的会话） */
 function clearPendingMessages() {
   state.messageQueue = [];
+  state.inbox = [];
   state.steerText = null;
   state.delegateRuns.length = 0; // delegate 面板同属「当前会话运行中」的临时 UI
   const ql = $('#queue-list'); if (ql) { ql.classList.add('hidden'); ql.innerHTML = ''; }
   renderDelegatePanel();
   updateComposer();
+}
+/** 读取当前会话的服务端持久队列（断线/切换/刷新后恢复） */
+async function refreshInbox(sid) {
+  if (!sid) return;
+  try {
+    const d = await api(`/api/sessions/${sid}/inbox`);
+    if (state.session !== sid) return;
+    state.inbox = Array.isArray(d.items) ? d.items : [];
+    renderQueueList();
+    updateComposer();
+    updateStatusText();
+  } catch { /* ignore */ }
 }
 
 function renderWelcome() {
@@ -3143,6 +5338,33 @@ function updateDetails() {
   $('#composer-mode').textContent = state.planMode ? t('composer.planMode') : t('composer.standardMode');
   updatePermissionPill();
   updateContextRing();
+  updateComposerToggles();
+}
+
+/** DeepSeek 对等：输入区「深度思考 / 智能搜索」开关态（随 status 同步；无能力时隐藏） */
+function updateComposerToggles() {
+  const st = state.status || {};
+  const think = $('#deep-think-toggle');
+  if (think) {
+    const efforts = Array.isArray(st.reasoningEffortOptions)
+      ? st.reasoningEffortOptions.filter((x) => typeof x === 'string' && x && x !== 'none')
+      : [];
+    const active = !!(st.reasoningEffort && st.reasoningEffort !== 'none');
+    const available = efforts.length > 0 || active;
+    think.classList.toggle('hidden', !available);
+    think.classList.toggle('active', active);
+    think.setAttribute('aria-pressed', String(active));
+    think.disabled = !available;
+  }
+  const search = $('#web-search-toggle');
+  if (search) {
+    const tools = Array.isArray(st.tools) ? st.tools : null;
+    const available = !tools || tools.includes('web_search');
+    const active = st.webSearch !== false;
+    search.classList.toggle('hidden', !available);
+    search.classList.toggle('active', active);
+    search.setAttribute('aria-pressed', String(active));
+  }
 }
 
 /** 更新模型胶囊内的会话平均速率（`· 167 tok/s`；无数据时隐藏） */
@@ -3453,7 +5675,8 @@ async function renderSessionHistory(id, opts = {}) {
     // 切换到正在运行的会话：预建 thinking 块，后续 SSE 事件实时流入
     if (state.runningSessions.has(id)) {
       if (currentThinking) { currentThinking.finish(); currentThinking = null; }
-      currentThinking = thinkingBlock(id);
+      currentReplyArea = null;
+      currentThinking = startLiveThinking(id);
       if (!opts.keepPosition) scrollBottom();
     }
   } catch (e) {
@@ -3530,13 +5753,15 @@ function paintHistoryFromCache(id, keepPosition = false) {
     };
 
     const view = msgs.slice(start);
+    let messageIndex = start - 1;
     view.forEach((m) => {
+      messageIndex++;
       const txt = typeof m.content === 'string' ? m.content : '';
       if (m.role === 'user') {
         flushTurnFooter(); // 遇到新一轮用户消息：先结算并渲染上一轮的 turn-footer
         // 数组 content（图片/文本附件）：解析为附件 chips + 正文（历史恢复最小渲染）
         const parsed = parseUserContent(m.content);
-        userBlock(id, parsed.text, parsed.attachments, { noScroll: true });
+        userBlock(id, parsed.text, parsed.attachments, { noScroll: true, messageIndex, branch: m._branch });
       } else if (m.role === 'assistant') {
         if (m.usage) currentTurnUsages.push({ ...m.usage, generation: requestGeneration(m.usage, m.durMs || 0) });
         if (m.model) currentTurnModel = m.model;
@@ -3548,8 +5773,20 @@ function paintHistoryFromCache(id, keepPosition = false) {
         }
 
         // 先恢复 thinking（reasoning + reasoningMs 已持久化，恢复耗时），再恢复工具卡片，
-        // 最后正文——与实时 SSE 渲染顺序一致（user → thinking → tool → answer）
-        if (m.reasoning) renderHistoryThinking(id, m.reasoning, m.reasoningMs);
+        // 最后正文——与实时 SSE 渲染顺序一致（user → thinking → tool → answer）。
+        // DeepSeek ReplyArea 对等：思考 + 搜索/探索工具收进同一 .reply-area 时间线，
+        // 标题显示「已思考（用时 N 秒）」；仅搜索没有思考时隐藏标题。
+        let area = null;
+        let areaHasThinking = false;
+        if (m.reasoning) {
+          area = replyTimelineArea(id, { hasResponse: true });
+          areaHasThinking = true;
+          area.register({
+            type: 'thinking',
+            elapsedSeconds: typeof m.reasoningMs === 'number' && m.reasoningMs > 0 ? m.reasoningMs / 1000 : undefined,
+          });
+          renderHistoryThinking(id, m.reasoning, m.reasoningMs, area.stepsEl);
+        }
         if (m.tool_calls) {
           for (const tc of m.tool_calls) {
             // 找到对应的 tool result 消息（只在本页视图内找；被截掉的结果显示无输出）
@@ -3558,14 +5795,46 @@ function paintHistoryFromCache(id, keepPosition = false) {
               (mm) => mm.role === 'tool' && mm.tool_call_id === tc.id
             );
             const toolTxt = typeof toolMsg?.content === 'string' ? toolMsg.content : '';
-            renderHistoryTool(id, tc.function?.name || 'tool', tc.function?.arguments || '', toolTxt, tc.id);
+            const toolName = tc.function?.name || 'tool';
+            if (TIMELINE_TOOL_NAMES.has(toolName)) {
+              if (!area) area = replyTimelineArea(id, { hasResponse: true });
+              renderHistoryTool(id, toolName, tc.function?.arguments || '', toolTxt, tc.id, { parent: area.stepsEl, area });
+            } else {
+              if (area && !areaHasThinking) { area.hideTitle = true; area.updateTitle(); }
+              area = null;
+              areaHasThinking = false;
+              renderHistoryTool(id, toolName, tc.function?.arguments || '', toolTxt, tc.id);
+            }
           }
         }
+        // DeepSeek 服务端工具块回放（assistant.serverTools：搜索/深搜/图搜/打开网页/查找/阅读链接）
+        const msgCitations = Array.isArray(m.citations) ? m.citations : [];
+        const hasServerToolBlocks = Array.isArray(m.serverTools) && m.serverTools.length > 0;
+        if ((hasServerToolBlocks || msgCitations.length > 0) && (window.OmniTimeline?.serverToolsToHistory || msgCitations.length > 0)) {
+          const serverItems = hasServerToolBlocks && window.OmniTimeline?.serverToolsToHistory
+            ? window.OmniTimeline.serverToolsToHistory(m.serverTools)
+            : [];
+          if (serverItems.length || msgCitations.length) {
+            if (!area) area = replyTimelineArea(id, { hasResponse: true });
+            // DeepSeek SourceRegistry prepass：先按 server_tool_use 配对登记服务端来源，再按 citation 顺序追加引用 URL
+            if (window.OmniTimeline.collectServerCitationSources) {
+              const preSources = window.OmniTimeline.collectServerCitationSources(hasServerToolBlocks ? m.serverTools : [], msgCitations);
+              if (preSources.length) area.registerSources?.(preSources);
+            }
+            for (const item of serverItems) {
+              renderHistoryTool(id, item.name, item.argsJson, item.output, item.id, { parent: area.stepsEl, area, server: item });
+            }
+          }
+        }
+        if (area && !areaHasThinking) { area.hideTitle = true; area.updateTitle(); }
         if (txt) {
-          const b = assistantBlock(id);
+          const b = assistantBlock(id, { messageIndex, branch: m._branch, sources: area?.sources || [] });
           b._text = txt;
           b._streaming = false;
           b.paint();
+          b.showActions(); // DeepSeek 对等：历史每条回答都可复制/重新生成
+          // 仅最后一条、有正文且不含工具调用的回答提供「继续生成」（与 chat-demo canContinueReply 对齐）
+          if (messageIndex === msgs.length - 1 && !m.tool_calls) b.enableContinue();
         }
       }
       // tool 消息已在 assistant 的 tool_calls 分支处理，跳过
@@ -3591,6 +5860,7 @@ async function selectSession(id, silent) {
     await switchWorkspace(target.project, id); return;
   }
   state.session = id;
+  markSessionNotificationsRead(id);
   void desktop?.setSession?.(id);
   petWidget?.setSession(id);
   clearPendingMessages(); // 待发送消息属于上一个会话，切换后清空避免错发
@@ -3602,6 +5872,7 @@ async function selectSession(id, silent) {
   state._restoredMidRun = state.runningSessions.has(id);
   await renderSessionHistory(id);
   if (state.session !== id) return;
+  void refreshInbox(id);
   refreshStatus().catch(() => {});
   updateDetails();
   updateComposer();
@@ -3611,17 +5882,21 @@ async function selectSession(id, silent) {
 
 /** 新会话：仅进入草稿态（不落盘）——首条消息发出时才真正创建会话文件，
  *  避免反复点「新会话」/ Cmd+K 在磁盘上积累大量空会话 */
-async function newSession() {
+async function newSession(cwdArg) {
   closeAllComposerPops();
   state.session = null;
+  state.draftCwd = typeof cwdArg === 'string' && cwdArg
+    ? cwdArg
+    : (state.status?.cwd || null);
   void desktop?.setSession?.(null);
   petWidget?.setSession(null);
   state.historyCache = null; // 草稿态无历史：旧缓存作废，避免“加载更多”串会话
   clearPendingMessages();
+  state.inbox = [];
   clearMessages();
   updateWaiterHeaders();
   $('#chat-title').textContent = t('session.new');
-  const cwd = state.status?.cwd;
+  const cwd = state.draftCwd || state.status?.cwd;
   if (cwd) $('#hero-workspace-name').textContent = cwd.split('/').filter(Boolean).pop() || t('ws.current');
   renderSessionList();
   renderWelcome();
@@ -3650,8 +5925,10 @@ function updateStatusText() {
   }
 }
 
-/* ---------------- 主题（设置 → 主题 tab：亮色 / 暗色 / 跟随系统） ---------------- */
+/* ---------------- 主题（设置 → 主题 tab：亮色/暗色/跟随系统 + 命名主题目录，与 TUI 共享） ---------------- */
 const THEME_KEY = 'omni-web-theme';
+const THEME_NAME_KEY = 'omni-web-theme-name';
+const THEME_CSS_VARS = ['--bg', '--sidebar', '--surface', '--surface-muted', '--text', '--text-secondary', '--text-tertiary', '--text-caption', '--line', '--line-2', '--blue', '--blue-fill', '--blue-hover'];
 const THEME_OPTIONS = [
   { v: 'light', key: 'settings.themeLight' },
   { v: 'dark', key: 'settings.themeDark' },
@@ -3663,20 +5940,61 @@ function getStoredTheme() {
 function storeTheme(t) {
   try { localStorage.setItem(THEME_KEY, t); } catch { /* 隐私模式等场景忽略 */ }
 }
+function getStoredThemeName() {
+  try { return localStorage.getItem(THEME_NAME_KEY); } catch { return null; }
+}
+function storeThemeName(n) {
+  try { localStorage.setItem(THEME_NAME_KEY, n); } catch { /* ignore */ }
+}
 function currentDark(theme) {
   if (theme === 'dark') return true;
   if (theme === 'light') return false;
   return window.matchMedia('(prefers-color-scheme: dark)').matches;
 }
-/** 应用主题：<html> 加 theme-light/theme-dark 类（无类 = 跟随系统，由 CSS 自动处理）；
- *  同步 theme-color meta（浏览器地址栏/标题栏）与设置面板选项高亮。 */
-function applyTheme(theme) {
+function activeThemeMode() {
+  return getStoredTheme() || state.status?.webTheme || 'system';
+}
+/** 命名主题色板 → CSS 变量（OpenCode 主题系统 Web 对等；opencode 清空覆盖回默认样式） */
+function applyThemePalette(mode, name) {
+  const root = document.documentElement;
+  for (const v of THEME_CSS_VARS) root.style.removeProperty(v);
+  const def = (state.themes || []).find((d) => d.name === name);
+  if (!def || name === 'opencode') {
+    root.removeAttribute('data-theme-name');
+    return null;
+  }
+  root.setAttribute('data-theme-name', name);
+  const dark = currentDark(mode);
+  const p = (dark ? def.dark : def.light) || def.dark || def.light;
+  if (!p) return null;
+  const set = (k, v) => { if (typeof v === 'string' && v) root.style.setProperty(k, v); };
+  set('--bg', p.bg);
+  set('--sidebar', p.panel || p.bg);
+  set('--surface', p.surface || p.panel || p.bg);
+  set('--surface-muted', p.surfaceMuted || p.panel);
+  set('--text', p.text);
+  set('--text-secondary', p.textMuted || p.text);
+  set('--text-tertiary', p.textDim || p.textMuted);
+  set('--text-caption', p.textDim || p.textMuted);
+  set('--line', p.border);
+  set('--line-2', p.borderSubtle || p.border);
+  set('--blue', p.primary);
+  set('--blue-fill', p.primary);
+  set('--blue-hover', p.primary);
+  return p;
+}
+/** 应用主题：<html> 加 theme-light/theme-dark 类（无类 = 跟随系统）+ data-theme-name 与命名色板变量；
+ *  同步 theme-color meta（浏览器地址栏/标题栏）与设置面板选项/主题列表高亮。 */
+function applyTheme(theme, themeName) {
   const t = theme && THEME_OPTIONS.some((o) => o.v === theme) ? theme : (getStoredTheme() || 'system');
+  const name = themeName || state.themeName || getStoredThemeName() || 'opencode';
   const root = document.documentElement;
   root.classList.toggle('theme-light', t === 'light');
   root.classList.toggle('theme-dark', t === 'dark');
-  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', currentDark(t) ? '#0f1115' : '#ffffff');
+  const palette = applyThemePalette(t, name);
+  document.querySelector('meta[name="theme-color"]')?.setAttribute('content', palette?.bg || (currentDark(t) ? '#0f1115' : '#ffffff'));
   renderThemeOptions(t);
+  renderThemeList();
   return t;
 }
 function renderThemeOptions(cur) {
@@ -3689,7 +6007,7 @@ function renderThemeOptions(cur) {
     b.addEventListener('click', () => {
       if (o.v === cur) return;
       const prev = cur;
-      applyTheme(o.v);
+      applyTheme(o.v, state.themeName);
       storeTheme(o.v);
       // 后端持久化（配置文件 webTheme 字段，重启 web 仍生效）+ 广播 status
       api('/api/settings', {
@@ -3697,7 +6015,7 @@ function renderThemeOptions(cur) {
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({ webTheme: o.v }),
       }).catch((err) => {
-        applyTheme(prev);
+        applyTheme(prev, state.themeName);
         storeTheme(prev);
         notify(t('err.settings', { msg: err.message }), 'error');
       });
@@ -3705,16 +6023,116 @@ function renderThemeOptions(cur) {
     box.appendChild(b);
   });
 }
-// 跟随系统时监听 OS 深浅色变化，刷新浏览器标题栏颜色
+function filteredThemes() {
+  const q = String(state.themeListQuery || '').trim().toLowerCase();
+  const list = Array.isArray(state.themes) ? state.themes : [];
+  if (!q) return list;
+  return list.filter((d) => `${d.name} ${d.label || ''}`.toLowerCase().includes(q));
+}
+function previewThemeIndex(idx) {
+  const list = filteredThemes();
+  if (!list.length) { state.themePreviewIndex = -1; renderThemeList(); return; }
+  state.themePreviewIndex = ((idx % list.length) + list.length) % list.length;
+  const def = list[state.themePreviewIndex];
+  if (def) applyTheme(activeThemeMode(), def.name);
+  renderThemeList();
+}
+function renderThemeList() {
+  const box = $('#theme-list');
+  if (!box) return;
+  const list = filteredThemes();
+  box.innerHTML = '';
+  if (!list.length) {
+    box.appendChild(el('div', 'dir-empty', t('model.none') === '当前无可用模型' ? '无匹配主题' : 'No matching themes'));
+    return;
+  }
+  list.forEach((def, idx) => {
+    const dark = currentDark(activeThemeMode());
+    const pal = (dark ? def.dark : def.light) || def.dark || def.light || {};
+    const row = el('button', 'theme-item' + (def.name === state.themeName ? ' active' : '') + (idx === state.themePreviewIndex ? ' preview' : ''));
+    row.type = 'button';
+    row.dataset.theme = def.name;
+    row.setAttribute('aria-pressed', def.name === state.themeName ? 'true' : 'false');
+    const sw = el('span', 'theme-swatch');
+    sw.style.background = `linear-gradient(135deg, ${pal.bg || '#888'} 50%, ${pal.primary || '#4176e6'} 50%)`;
+    row.appendChild(sw);
+    row.appendChild(el('span', 'theme-label', def.name === (def.label || def.name) ? def.name : `${def.name} · ${def.label}`));
+    if (def.source && def.source !== 'builtin') {
+      row.appendChild(el('span', 'theme-meta', def.source === 'project' ? t('theme.project') : t('theme.custom')));
+    }
+    row.addEventListener('mouseenter', () => { previewThemeIndex(idx); });
+    row.addEventListener('focus', () => { previewThemeIndex(idx); });
+    row.addEventListener('click', () => { void commitThemeName(def.name); });
+    box.appendChild(row);
+  });
+}
+async function commitThemeName(name) {
+  const prev = state.themeName;
+  applyTheme(activeThemeMode(), name);
+  storeThemeName(name);
+  state.themeName = name;
+  if (state.status) state.status.themeName = name;
+  state.themePreviewIndex = -1;
+  renderThemeList();
+  try {
+    await api('/api/settings', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ themeName: name }),
+    });
+  } catch (err) {
+    applyTheme(activeThemeMode(), prev);
+    storeThemeName(prev);
+    state.themeName = prev;
+    renderThemeList();
+    notify(t('err.settings', { msg: err.message }), 'error');
+  }
+}
+async function loadThemes() {
+  try {
+    const d = await api('/api/themes');
+    if (Array.isArray(d.themes)) state.themes = d.themes;
+  } catch { /* 旧服务端/探针无 /api/themes 时保留空目录（仍可切换模式） */ }
+  applyTheme(activeThemeMode(), state.themeName || getStoredThemeName() || 'opencode');
+}
+(function initThemePicker() {
+  const search = $('#theme-search');
+  if (!search) return;
+  search.addEventListener('input', () => {
+    state.themeListQuery = search.value;
+    const list = filteredThemes();
+    if (state.themeListQuery.trim() && list.length) previewThemeIndex(0);
+    else { state.themePreviewIndex = -1; applyTheme(activeThemeMode(), state.themeName); renderThemeList(); }
+  });
+  search.addEventListener('keydown', (e) => {
+    const list = filteredThemes();
+    if (e.key === 'ArrowDown' || e.key === 'ArrowUp') {
+      e.preventDefault(); e.stopPropagation();
+      if (!list.length) return;
+      const base = state.themePreviewIndex < 0 ? (e.key === 'ArrowDown' ? 0 : list.length - 1) : state.themePreviewIndex + (e.key === 'ArrowDown' ? 1 : -1);
+      previewThemeIndex(base);
+    } else if (e.key === 'Enter') {
+      e.preventDefault(); e.stopPropagation();
+      const def = list[state.themePreviewIndex >= 0 ? state.themePreviewIndex : 0];
+      if (def) void commitThemeName(def.name);
+    } else if (e.key === 'Escape') {
+      e.preventDefault(); e.stopPropagation();
+      search.value = '';
+      state.themeListQuery = '';
+      state.themePreviewIndex = -1;
+      applyTheme(activeThemeMode(), state.themeName);
+      renderThemeList();
+    }
+  });
+})();
+// 跟随系统时监听 OS 深浅色变化，刷新浏览器标题栏颜色与命名主题色板
 window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
   const t = getStoredTheme() || 'system';
-  if (t === 'system') {
-    document.querySelector('meta[name="theme-color"]')?.setAttribute('content', currentDark('system') ? '#0f1115' : '#ffffff');
-  }
+  if (t === 'system') applyTheme('system', state.themeName);
 });
 
-function refreshStatus() {
-  const q = state.session ? `?sessionId=${encodeURIComponent(state.session)}` : '';
+function refreshStatus(globalOnly = false) {
+  const q = !globalOnly && state.session ? `?sessionId=${encodeURIComponent(state.session)}` : '';
   return api('/api/status' + q).then((s) => {
     state.status = s;
     syncRunningSessions(s);
@@ -3733,15 +6151,20 @@ function refreshStatus() {
     // 成本展示开关（默认开；关则状态行/回合统计隐藏价格，用量照常累计）
     const scost = $('#set-show-cost');
     if (scost) scost.checked = s.showCost !== false;
+    updateSystemNotifyCheckbox();
     const sc = $('#set-concurrency');
     if (sc) sc.value = String(s.concurrency || 3);
     updateConcurrencySlider(s.concurrency || 3); // 并发滑条填充/刻度/读数同步
     fillModelConfigForm(s);
     const nextLang = s.language === 'en' ? 'en' : 'zh';
     if (!state._langInitialized || nextLang !== state.language) applyLanguage(nextLang);
-    // 主题：后端配置优先（覆盖本地缓存），并同步本地缓存
-    const theme = applyTheme(s.webTheme || 'system');
+    // 主题：后端配置优先（覆盖本地缓存），并同步本地缓存；命名主题与 TUI 共享 config.theme.name
+    const themeName = (typeof s.themeName === 'string' && s.themeName) || state.themeName || getStoredThemeName() || 'opencode';
+    state.themeName = themeName;
+    storeThemeName(themeName);
+    const theme = applyTheme(s.webTheme || 'system', themeName);
     storeTheme(theme);
+    if (!state.themes || state.themes.length === 0) void loadThemes();
     const workspaceName = s.cwd ? s.cwd.split('/').filter(Boolean).pop() || t('ws.current') : t('ws.current');
     $('#hero-workspace-name').textContent = workspaceName;
     updateDetails();
@@ -3971,7 +6394,7 @@ async function switchWorkspace(dir, sessionId) {
     }
     location.assign(dest.href); return;
   }
-  await refreshStatus();
+  await refreshStatus(true);
   state.sessions = await api('/api/sessions');
   renderSessionList();
 }
@@ -4049,7 +6472,10 @@ function startEventPolling() {
           cursor = lastEventSeq = j.seq;
         }
         for (const e of (j.reset ? [] : (j.events || []))) {
-          try { bus.emit(e.type, e.data); } catch { /* ignore malformed */ }
+          try {
+            const payload = e && typeof e.id === 'number' ? { ...e.data, _seq: e.id } : e.data;
+            bus.emit(e.type, payload);
+          } catch { /* ignore malformed */ }
         }
       } catch {
         failCount++;
@@ -4091,16 +6517,18 @@ function connectSSE() {
       const seq = Number(m.lastEventId);
       if (m.lastEventId && lastEventSeq !== null && seq <= lastEventSeq) return;
       if (m.lastEventId) lastEventSeq = seq;
-      bus.emit(name, JSON.parse(m.data));
+      const payload = JSON.parse(m.data);
+      if (m.lastEventId) payload._seq = seq;
+      bus.emit(name, payload);
     } catch (e) { /* ignore malformed */ }
   });
   [
     'status', 'session.created', 'user.message', 'thinking.start', 'thinking.chunk',
-    'thinking.end', 'tool.start', 'tool.result', 'tool.output', 'answer.chunk', 'answer.end',
+    'thinking.end', 'tool.start', 'tool.result', 'tool.output', 'answer.chunk', 'answer.end', 'citation', 'continue.start', 'branch.changed', 'inbox.updated', 'mcp.gap',
     'stream.progress', 'turn.step', 'lap', 'toolsLap', 'usage', 'subagent', 'subagent.background', 'hook.output', 'auto.review',
     'error', 'run.end', 'approval.request', 'approval.resolved',
     'ask.request', 'ask.resolved', 'title', 'meta.add', 'clear',
-    'workspace.changed', 'session.deleted', 'pet.changed', 'tasks.changed',
+    'workspace.changed', 'session.deleted', 'pet.changed', 'tasks.changed', 'session.workspace', 'notifications.updated',
   ].forEach(on);
   es.onerror = () => {
     const topDot = $('#top-status-dot');
@@ -4132,10 +6560,20 @@ function connectSSE() {
 
 /* ---------------- 事件处理 ---------------- */
 
+bus.on('notifications.updated', (ev) => {
+  if (ev && Array.isArray(ev.notifications)) mergeServerNotifications(ev.notifications);
+});
 bus.on('ready', () => {});
 bus.on('pet.changed', () => {
   petWidget?.refresh();
   if (isSettingsPaneActive('pet')) void loadPetPane();
+});
+bus.on('session.workspace', (ev) => {
+  if (!ev || typeof ev.sessionId !== 'string' || typeof ev.cwd !== 'string') return;
+  const s = state.sessions.find((x) => x.id === ev.sessionId);
+  if (s) s.project = ev.cwd;
+  try { renderSessionList(); } catch { /* ignore */ }
+  if (state.session === ev.sessionId) void refreshStatus().catch(() => {});
 });
 const syncRunningSessions = (st) => {
   const list = Array.isArray(st?.runningSessions) ? st.runningSessions : (st?.running && st.runningSession ? [st.runningSession] : []);
@@ -4158,13 +6596,18 @@ bus.on('status', (s) => {
   if (sar) sar.checked = !!s.autoReview;
   const scost = $('#set-show-cost');
   if (scost) scost.checked = s.showCost !== false;
+  updateSystemNotifyCheckbox();
   const sc = $('#set-concurrency');
   if (sc) sc.value = String(s.concurrency || 3);
   updateConcurrencySlider(s.concurrency || 3);
   const nextLang = s.language === 'en' ? 'en' : 'zh';
   if (!state._langInitialized || nextLang !== state.language) applyLanguage(nextLang);
-  const theme = applyTheme(s.webTheme || 'system');
+  const themeNameNow = (typeof s.themeName === 'string' && s.themeName) || state.themeName || getStoredThemeName() || 'opencode';
+  state.themeName = themeNameNow;
+  storeThemeName(themeNameNow);
+  const theme = applyTheme(s.webTheme || 'system', themeNameNow);
   storeTheme(theme);
+  if (!state.themes || state.themes.length === 0) void loadThemes();
   renderSessionList(); // 运行中状态条随 status 广播实时刷新
   updateDetails();
   updateComposer();
@@ -4225,7 +6668,7 @@ bus.on('thinking.start', (ev) => {
     currentThinking.finish();
     currentThinking = null;
   }
-  currentThinking = thinkingBlock(ev.sessionId);
+  currentThinking = startLiveThinking(ev.sessionId);
   currentThinking._claimed = true;
 });
 bus.on('thinking.chunk', (ev) => {
@@ -4233,7 +6676,7 @@ bus.on('thinking.chunk', (ev) => {
   noteTokenChunk(ev.text.length);
   if (!currentThinking || !currentThinking._claimed) {
     if (currentThinking) currentThinking.finish(); // 预建空块（未认领）→ 移除，新建真实块
-    currentThinking = thinkingBlock(ev.sessionId);
+    currentThinking = startLiveThinking(ev.sessionId);
     currentThinking._claimed = true;
   }
   currentThinking._chars += ev.text.length;
@@ -4255,6 +6698,64 @@ bus.on('thinking.end', (ev) => {
 
 let lastAnswerBlock = null; // 最近一个回答块（终答才挂拷贝/重新处理按钮）：run.end/error/cancel/历史加载时消费
 let currentAssistant = null;
+/* 继续生成：服务端移除旧回答前缀后广播 continue.start；客户端用带前缀的新回答块替换旧块，
+ * 随后 answer.chunk 追加续写增量（run.end 时正常挂操作按钮与继续按钮）。 */
+/* 服务端持久队列变更（本端/其它窗口/服务端消费）：按 sessionId 同步当前会话队列视图 */
+bus.on('inbox.updated', (ev) => {
+  if (ev.sessionId !== state.session) return;
+  state.inbox = Array.isArray(ev.items) ? ev.items : [];
+  renderQueueList();
+  updateComposer();
+  updateStatusText();
+});
+/* 消息版本分支切换完成（本端/其它端编辑、重新生成或切换版本后）：空闲时重渲染历史带出版本箭头 */
+let branchRefreshTimer = null;
+bus.on('branch.changed', (ev) => {
+  if (ev.sessionId !== state.session) return;
+  clearTimeout(branchRefreshTimer);
+  branchRefreshTimer = setTimeout(() => {
+    if (state.session !== ev.sessionId) return;
+    if (sessionRunning() || state._sending) return;
+    renderSessionHistory(ev.sessionId).catch(() => {});
+  }, 60);
+});
+bus.on('continue.start', (ev) => {
+  if (ev.sessionId !== state.session) return;
+  let old = null;
+  if (ev.messageIndex !== undefined) old = msgList().querySelector(`.msg.assistant[data-msg-index="${Number(ev.messageIndex)}"]`);
+  if (!old) {
+    const all = msgList().querySelectorAll('.msg.assistant');
+    old = all.length ? all[all.length - 1] : null;
+  }
+  if (old) old.remove();
+  if (currentAssistant) { currentAssistant._streaming = false; if (currentAssistant._paintTimer) { clearTimeout(currentAssistant._paintTimer); currentAssistant._paintTimer = null; } currentAssistant = null; }
+  const b = assistantBlock(ev.sessionId, ev.messageIndex !== undefined ? { messageIndex: Number(ev.messageIndex) } : undefined);
+  b._text = String(ev.prefix || '');
+  b._streaming = true;
+  b.paint();
+  currentAssistant = b;
+});
+// Anthropic 流引用来源：早于正文 [citation:N] 标记到达；更新当前实时回答来源注册表（或待建 reply area）
+bus.on('citation', (ev) => {
+  if (ev.sessionId !== state.session) return;
+  if (!ev || typeof ev.url !== 'string' || !/^https?:\/\//i.test(ev.url)) return;
+  const src = { url: ev.url, title: ev.title || sourceHostname(ev.url) };
+  if (currentAssistant) {
+    if (!currentAssistant._sources.some((x) => x.url === src.url)) {
+      currentAssistant._sources.push(src);
+      currentAssistant.paint();
+    }
+    return;
+  }
+  const area = currentReplyArea || ensureLiveReplyArea(ev.sessionId);
+  area.registerSources?.([src]);
+});
+// MCP 事件流缺口（active/truncated 或 poll truncated）：通知 toast + 当前会话时间线警示（通知中心由服务端 notifications.updated 同步）
+bus.on('mcp.gap', (ev) => {
+  const text = ev.text || t('notif.mcpGap', { server: ev.server || '?', event: ev.event || '?' });
+  notify(text, 'info');
+  if (state.session) metaLine(state.session, [`⚠ ${text}`]);
+});
 bus.on('answer.chunk', (ev) => {
   if (ev.sessionId !== state.session) return;
   noteTokenChunk(ev.text.length);
@@ -4309,7 +6810,15 @@ bus.on('tool.start', (ev) => {
     updateComposerMeta();
     return;
   }
-  const block = toolBlock(ev.sessionId, ev);
+  let block;
+  if (ev.name === 'web_search' || ev.name === 'web_fetch') {
+    const area = ensureLiveReplyArea(ev.sessionId);
+    block = toolBlock(ev.sessionId, ev, area.stepsEl);
+  } else {
+    // 非时间线工具（编辑/命令/读文件等）另起位置：已有时间线收口（思考已完成）
+    if (currentReplyArea) closeLiveReplyArea({ streaming: false, hasResponse: true });
+    block = toolBlock(ev.sessionId, ev);
+  }
   currentTools.set(ev.seq ?? `f${currentTools.size}`, block);
   state.inFlight++;
   updateComposerMeta();
@@ -4549,6 +7058,12 @@ function delegateResultBlock(sessionId, r, run) {
 }
 
 bus.on('run.end', async (ev) => {
+  if (ev.sessionId && ev.reason === 'completed') {
+    pushWebNotification({
+      category: 'done', sessionId: ev.sessionId, text: t('notif.doneText'),
+      ...(ev._seq != null ? { key: 'event:' + (state.status?.notifNamespace ? state.status.notifNamespace + ':' : '') + ev._seq + ':done' } : {}),
+    });
+  }
   state.runningSessions.delete(ev.sessionId);
   state._localRunning.delete(ev.sessionId);
   statsOf(ev.sessionId).turns += 1; // 状态行：轮次累计
@@ -4558,13 +7073,15 @@ bus.on('run.end', async (ev) => {
   // 回合结束兜底：delegate 面板清空（正常路径 tool.result 已逐个移除；取消/异常时残留）
   state.delegateRuns.length = 0;
   renderDelegatePanel();
-  if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+  const endStopped = ev.reason !== 'completed';
+  if (currentThinking) { currentThinking.finish({ stopped: endStopped }); currentThinking = null; }
   if (currentAssistant) {
     if (currentAssistant._paintTimer) { clearTimeout(currentAssistant._paintTimer); currentAssistant._paintTimer = null; }
     currentAssistant._streaming = false;
     currentAssistant.paint();
     currentAssistant = null;
   }
+  if (currentReplyArea) closeLiveReplyArea({ streaming: false, hasResponse: !endStopped, stopped: endStopped });
   // 刷新/切回期间恢复的会话（_restoredMidRun）：此时本轮已完整落盘——从历史重渲染，
   // 补齐刷新前已发出但未持久化的 thinking/tool 块（先于统计行，避免被覆盖）
   if (state._restoredMidRun) {
@@ -4598,11 +7115,12 @@ bus.on('run.end', async (ev) => {
   refreshSessions().then(updateDetails);
   scrollBottom(false);
 
-  // 消费 steer（优先）→ queue → 下一轮自动发送；仅「成功完成」的轮次自动续发——
-  // 出错/取消/超步数后不自动消费队列（避免同一 500 连环触发），留待用户手动重试
+  // 服务端持久队列在 run.end（completed）后自动出队并启动下一轮（OpenCode inbox 对等）；
+  // 客户端仅保留 steerText 本地兜底（服务端未消费的打断消息），不再自行消费 queue。
+  // 出错/取消/超步数后服务端不自动出队，队列保留待重试或取回。
   const canAuto = ev.reason === 'completed';
-  const next = canAuto ? (state.steerText || (state.messageQueue.length ? state.messageQueue.shift() : null)) : null;
-  if (next) {
+  if (canAuto && state.steerText) {
+    const next = state.steerText;
     state.steerText = null;
     renderQueueList();
     state._sending = true;
@@ -4613,6 +7131,7 @@ bus.on('run.end', async (ev) => {
     updateComposer();
     updateStatusText();
   }
+  void refreshInbox(ev.sessionId);
 });
 
 // turn.step：本轮第 N 步
@@ -4669,14 +7188,28 @@ bus.on('auto.review', (ev) => {
 
 // subagent.background：后台子代理完成（2026-09 FLT；结果已注入对话）
 bus.on('subagent.background', (ev) => {
-  if (ev.sessionId && ev.sessionId !== state.session) return;
   const ok = ev.status === 'ok';
+  if (ev.sessionId) {
+    pushWebNotification({
+      category: ok ? 'subagent' : 'error', sessionId: ev.sessionId,
+      text: t(ok ? 'notif.subagentDone' : 'notif.subagentFailed', { name: ev.name || 'delegate' }),
+      ...(ev._seq != null ? { key: 'event:' + (state.status?.notifNamespace ? state.status.notifNamespace + ':' : '') + ev._seq + ':subagent' } : {}),
+    });
+  }
+  if (ev.sessionId && ev.sessionId !== state.session) return;
   const line = `${ok ? '✓' : '✗'} 后台子代理「${ev.name}」${ok ? '完成' : '失败'} · ${((ev.durationMs || 0) / 1000).toFixed(1)}s（结果已注入对话）`;
   metaLine(ev.sessionId || state.session, [line]);
   notify(line, ok ? 'success' : 'error');
 });
 
 bus.on('error', (ev) => {
+  if (ev.sessionId) {
+    pushWebNotification({
+      category: 'error', sessionId: ev.sessionId,
+      text: t('notif.errorText', { msg: String(ev.message || '').slice(0, 180) }),
+      ...(ev._seq != null ? { key: 'event:' + (state.status?.notifNamespace ? state.status.notifNamespace + ':' : '') + ev._seq + ':error' } : {}),
+    });
+  }
   if (ev.sessionId !== state.session) return;
   metaLine(ev.sessionId, [`✗ ${ev.model ? `[${ev.model}] ` : ''}${ev.message}`]);
   const topDot = $('#top-status-dot');
@@ -4685,7 +7218,8 @@ bus.on('error', (ev) => {
   // 避免「错误已显示但 spinner/圆环还在转」的中间态（慢持久化时 error 与 run.end 有间隙）
   state.runningSessions.delete(ev.sessionId);
   state._localRunning.delete(ev.sessionId);
-  if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+  if (currentThinking) { currentThinking.finish({ stopped: true }); currentThinking = null; }
+  if (currentReplyArea) closeLiveReplyArea({ streaming: false, hasResponse: false, stopped: true });
   if (currentAssistant) {
     if (currentAssistant._paintTimer) { clearTimeout(currentAssistant._paintTimer); currentAssistant._paintTimer = null; }
     currentAssistant.stopCursor();
@@ -4699,29 +7233,52 @@ bus.on('error', (ev) => {
 });
 
 bus.on('approval.request', (ev) => {
+  pushWebNotification({
+    category: 'permission', sessionId: ev.sessionId, refId: ev.approvalId,
+    ...(ev.approvalId ? { key: 'ref:approval:' + ev.approvalId } : {}),
+    text: t('notif.permissionText', { tool: ev.tool || 'tool', summary: String(ev.summary || ev.reason || '').split('\n')[0].slice(0, 140) }),
+  });
   interactionCard({ ...ev, type: 'approval', id: ev.approvalId });
   scrollBottom(false);
 });
 bus.on('approval.resolved', (ev) => {
+  markNotificationsByRef(ev.approvalId);
   const key = `${ev.sessionId}:approval:${ev.approvalId}`;
   const w = state.waiters.get(key);
   if (w) removeInteractionCard(w);
+  const label = ev.allow
+    ? (ev.remember ? t('approval.allowedSession') : t('approval.allowed'))
+    : (ev.feedback ? t('approval.deniedFeedback', { feedback: ev.feedback }) : t('approval.denied'));
   if (ev.sessionId === state.session) {
-    metaLine(ev.sessionId, [ev.allow ? t('approval.allowed') : t('approval.denied')]);
+    metaLine(ev.sessionId, [label]);
   } else {
-    metaLine(ev.sessionId, [ev.allow ? `${t('approval.allowed')}（${sessionLabel(ev.sessionId)}）` : `${t('approval.denied')}（${sessionLabel(ev.sessionId)}）`]);
+    metaLine(ev.sessionId, [`${label}（${sessionLabel(ev.sessionId)}）`]);
   }
 });
 bus.on('ask.request', (ev) => {
+  const qText = Array.isArray(ev.questions) && ev.questions[0]?.question ? ev.questions[0].question : (ev.question || '');
+  pushWebNotification({
+    category: 'question', sessionId: ev.sessionId, refId: ev.askId,
+    ...(ev.askId ? { key: 'ref:ask:' + ev.askId } : {}),
+    text: t('notif.questionText', { question: String(qText).slice(0, 140) }),
+  });
   interactionCard({ ...ev, type: 'ask', id: ev.askId });
   scrollBottom(false);
 });
 bus.on('ask.resolved', (ev) => {
+  markNotificationsByRef(ev.askId);
   const key = `${ev.sessionId}:ask:${ev.askId}`;
   const w = state.waiters.get(key);
   if (w) removeInteractionCard(w);
   if (ev.sessionId === state.session) {
-    userBlock(ev.sessionId, ev.choices && ev.choices.length ? t('ask.userChoice', { choices: ev.choices.join('、') }) : t('ask.userCancelled'));
+    if (ev.choices === null && !Array.isArray(ev.answers)) {
+      userBlock(ev.sessionId, t('ask.userCancelled'));
+    } else if (Array.isArray(ev.answers)) {
+      const parts = ev.answers.map((a, i) => `${i + 1}. ${(Array.isArray(a) && a.length ? a.join('、') : t('ask.unanswered'))}`).join('；');
+      userBlock(ev.sessionId, t('ask.userChoiceMulti', { answers: parts }));
+    } else {
+      userBlock(ev.sessionId, ev.choices && ev.choices.length ? t('ask.userChoice', { choices: ev.choices.join('、') }) : t('ask.userCancelled'));
+    }
   }
 });
 
@@ -4800,7 +7357,7 @@ const SLASH_COMMANDS = [
   { name: '/thinking', desc: '展开/收起全部思考过程' },
   { name: '/skill', desc: '技能管理（设置 → 技能页列表/新建/查看，或 find/add/show）' },
   { name: '/init', desc: '生成 AGENTS.md 项目记忆（--global 全局）' },
-  { name: '/export', desc: '导出会话为 Markdown（直接下载文件）' },
+  { name: '/export', desc: '导出会话（打开选项面板：Markdown/JSON、位置、思考/工具/脱敏、复制或保存）' },
   { name: '/mcp', desc: 'MCP 管理（设置 → MCP 页可视化增删/重连/登录，或 resources/prompts/install）' },
   { name: '/rename', desc: '重命名会话（无参数弹窗输入，有参数直接改名）' },
   { name: '/session', desc: '会话切换面板（无参数打开面板，有参数直接跳转）' },
@@ -4812,7 +7369,10 @@ const SLASH_COMMANDS = [
   // 以下为 Web/共享 Server 已实现、原补全覆盖缺失的命令（逐项核对 src/web/server.ts 或前端本地实现）
   { name: '/team', desc: 'Team 任务看板（共享任务、未投递消息与后台子代理）' },
   { name: '/usage', desc: '会话 token 用量与成本报告' },
-  { name: '/fork', desc: '分叉当前会话（无参数打开面板，/fork <N> 保留前 N 条）' },
+  { name: '/fork', desc: '分叉当前会话（无参数打开面板：完整会话或从某条用户消息分叉；/fork <N> 保留前 N 条）' },
+  { name: '/worktree', desc: '托管 worktree 面板（列表/新建并切换/切换/删除）' },
+  { name: '/notifications', desc: '通知中心（分类/未读；/notifications [category|read|clear]）' },
+  { name: '/automations', desc: '定时自动化（every/at/cron + prompt/shell；暂停/恢复/立即执行/删除）' },
   { name: '/pin', desc: '置顶/取消置顶当前会话' },
   { name: '/archive', desc: '归档当前会话（侧栏已归档组中可见）' },
   { name: '/unarchive', desc: '取消归档当前会话' },
@@ -5063,6 +7623,7 @@ function openSettingsPane(arg) {
     mcp: 'mcp',
     skills: 'skills', skill: 'skills', '技能': 'skills',
     plugins: 'plugins', plugin: 'plugins', '插件': 'plugins',
+    history: 'history', data: 'history', backup: 'history', '数据': 'history', '历史': 'history', '备份': 'history',
     shortcuts: 'shortcuts', shortcut: 'shortcuts', '快捷键': 'shortcuts',
     about: 'about', '关于': 'about',
   };
@@ -5079,6 +7640,55 @@ function activateSettingsPane(pane) {
   document.querySelectorAll('.settings-nav-item').forEach((n) => n.classList.toggle('active', n.dataset.pane === pane));
   document.querySelectorAll('#settings-modal .settings-pane').forEach((p) => p.classList.toggle('active', p.dataset.pane === pane));
 }
+/** 设置 · 数据页：历史 ZIP 导出/导入（DeepSeek chat-demo exportHistory/importHistory 对等） */
+async function exportHistoryZip() {
+  try {
+    const r = await fetch(workspaceUrl('/api/history/export'));
+    if (!r.ok) {
+      const j = await r.json().catch(() => ({}));
+      throw new Error(j.error || `HTTP ${r.status}`);
+    }
+    const blob = await r.blob();
+    const cd = r.headers.get('content-disposition') || '';
+    const m = /filename="?([^";]+)"?/i.exec(cd);
+    const name = m ? m[1] : `omni_data-${new Date().toISOString().slice(0, 10)}.zip`;
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = name;
+    a.style.display = 'none';
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+    notify(t('backup.exported'), 'success');
+  } catch (e) {
+    notify(t('backup.exportFailed', { msg: e?.message || String(e) }), 'error');
+  }
+}
+async function importHistoryZip(file) {
+  if (!file) return false;
+  if (!window.confirm(t('backup.confirmImport'))) return false;
+  try {
+    const buf = await file.arrayBuffer();
+    const r = await fetch(workspaceUrl('/api/history/import'), {
+      method: 'POST',
+      headers: { 'content-type': 'application/zip' },
+      body: buf,
+    });
+    const j = await r.json().catch(() => ({}));
+    if (!r.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    notify(t('backup.imported', { n: j.imported ?? 0 }), 'success');
+    state.historyCache = null;
+    await refreshSessions().catch(() => {});
+    if (state.session && !state.sessions.some((s) => s.id === state.session)) await newSession();
+    return true;
+  } catch (e) {
+    notify(t('backup.importFailed', { msg: e?.message || String(e) }), 'error');
+    return false;
+  }
+}
+
 /** 设置 · 关于工具 chips（输入区 pill 同族外观 + 计数，替代逗号分隔纯文本） */
 function renderAboutTools(tools) {
   const box = $('#about-tools');
@@ -5167,6 +7777,23 @@ async function runBackendLinked(cmd) {
   } catch (e) {
     notify(t('cmd.failed', { msg: e.message }), 'error');
   }
+}
+
+/** 加载服务端自定义命令目录（Markdown/config/可执行插件）并合并进 / 补全与命令面板 */
+async function loadCustomCommandsCatalog() {
+  try {
+    const data = await api('/api/commands');
+    const list = Array.isArray(data?.commands) ? data.commands : [];
+    for (const cmd of list) {
+      const name = '/' + cmd.name;
+      if (!cmd.name || SLASH_COMMANDS.some((c) => c.name === name)) continue;
+      const desc = cmd.description || t('cmd.custom');
+      SLASH_COMMANDS.push({ name, desc });
+      if (!SHORTCUT_FEATURES.some((f) => f.id === 'cmd:' + name)) {
+        SHORTCUT_FEATURES.push({ id: 'cmd:' + name, group: 'commands', label: name, desc, defaultCombo: null, run: () => runSlashCommand(name + ' ') });
+      }
+    }
+  } catch { /* 无自定义命令或后端不可用 */ }
 }
 
 async function runSlashCommand(cmd) {
@@ -5281,6 +7908,35 @@ async function runSlashCommand(cmd) {
   if (base === '/tasks') {
     if (!arg) { closeCmdPanel(); openTasksModal(); return; }
   }
+  // /notifications → 通知中心（分类/未读）；read/clear 直接操作
+  if (base === '/notifications') {
+    closeCmdPanel();
+    const arg = String(arg || '').trim().toLowerCase();
+    if (arg === 'read' || arg === 'read-all') {
+      const n = markAllNotificationsRead();
+      notify(t('notif.allRead', { n }), 'success');
+      return;
+    }
+    if (arg === 'clear') {
+      clearReadNotifications();
+      notify(t('notif.cleared'), 'success');
+      return;
+    }
+    openNotificationsModal(arg || 'all');
+    return;
+  }
+  // /automations 或 /automation → 定时自动化面板
+  if (base === '/automations' || base === '/automation') {
+    closeCmdPanel();
+    openAutomationsModal();
+    return;
+  }
+  // /worktree 或 /worktrees → 托管 worktree 面板
+  if (base === '/worktree' || base === '/worktrees') {
+    closeCmdPanel();
+    openWorktreesModal();
+    return;
+  }
   // /fork 无参数 → 打开分叉对话框；带参数 → 直接调 REST 分叉（与对话框同接口）
   if (base === '/fork') {
     if (!state.session) { notify(t('session.new'), 'info'); return; }
@@ -5297,11 +7953,11 @@ async function runSlashCommand(cmd) {
     } catch (e) { notify(t('err.fork', { msg: e.message }), 'error'); }
     return;
   }
-  // /export → 直接下载（与会话菜单“导出”同接口，不弹面板）
+  // /export → 导出选项面板（OpenCode session.export 对等：格式/位置/思考/工具/脱敏）
   if (base === '/export') {
     if (!state.session) { notify(t('session.new'), 'info'); return; }
     closeCmdPanel();
-    window.open(workspaceUrl(`/api/sessions/${state.session}/export`), '_blank');
+    openExportDialog(state.session);
     return;
   }
   // /rename → 走 REST 重命名（广播 title 事件，侧栏/标题即时更新；无参数弹窗输入）
@@ -5377,6 +8033,12 @@ async function runSlashCommand(cmd) {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({ command: cmd, sessionId: state.session, background: true }),
     });
+    if (typeof result.prompt === 'string' && result.prompt) {
+      closeCmdPanel();
+      state._sending = true;
+      void doSend(result.prompt);
+      return;
+    }
     if (result.lines && result.lines.length > 0) {
       // 富文本命令：/diff 走 diff 着色视图，/review /btw 与 /agents 走 markdown 渲染
       const fmt = base === '/diff' ? 'diff' : base === '/review' || base === '/agents' || base === '/btw' ? 'markdown' : undefined;
@@ -5614,14 +8276,14 @@ function cycleTheme() {
   const cur = getStoredTheme() || state.status?.webTheme || 'system';
   const order = ['light', 'dark', 'system'];
   const next = order[(order.indexOf(cur) + 1) % order.length] || 'light';
-  applyTheme(next);
+  applyTheme(next, state.themeName);
   storeTheme(next);
   api('/api/settings', {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
     body: JSON.stringify({ webTheme: next }),
   }).catch((err) => {
-    applyTheme(cur);
+    applyTheme(cur, state.themeName);
     storeTheme(cur);
     notify(t('err.settings', { msg: err.message }), 'error');
   });
@@ -5721,6 +8383,426 @@ function dismiss(n) {
   n.classList.remove('show');
   n.classList.add('hide');
   setTimeout(() => n.remove(), 200);
+}
+
+/* ---------------- 通知中心（分类 / 未读；OpenCode attention / session-tabs unread 对等） ----------------
+ * 事件来源：run.end(completed)=done、error=error、approval.request=permission、
+ * ask.request=question、subagent.background=subagent/error。非当前会话或页面隐藏时记为未读；
+ * 侧栏铃铛显示未读数量、会话行显示分类图标；弹窗支持分类过滤、点击跳转并已读、全部已读、清除已读。 */
+const NOTIF_STORAGE_KEY = 'omni-web-notifications';
+const NOTIF_ICONS = { permission: '⚠', question: '?', done: '✓', error: '✕', subagent: '↳', info: '•' };
+const NOTIF_CATEGORIES = ['all', 'permission', 'question', 'done', 'error', 'subagent', 'info'];
+
+function notifCategoryLabel(cat) {
+  return t(`notif.cat.${cat}`);
+}
+function notificationUnreadCount() {
+  return state.notifications.filter((n) => !n.read).length;
+}
+let notificationSyncQueue = Promise.resolve();
+function queueNotificationSync(task) {
+  notificationSyncQueue = notificationSyncQueue.then(task, task).catch(() => {});
+  return notificationSyncQueue;
+}
+/* ---------------- 系统级桌面通知（浏览器 Notification API；后台标签页/最小化时提醒） ---------------- */
+const SYSTEM_NOTIFY_KEY = 'omni-web-system-notify';
+const systemNotifiedKeys = new Set();
+function loadSystemNotifyPref() {
+  try { state.systemNotifications = localStorage.getItem(SYSTEM_NOTIFY_KEY) === '1'; } catch { state.systemNotifications = false; }
+  updateSystemNotifyCheckbox();
+}
+function systemNotificationSupported() {
+  return typeof window !== 'undefined' && typeof window.Notification === 'function';
+}
+function systemNotificationPermission() {
+  try { return systemNotificationSupported() && typeof window.Notification.permission === 'string' ? window.Notification.permission : 'unsupported'; }
+  catch { return 'unsupported'; }
+}
+function updateSystemNotifyCheckbox() {
+  const cb = $('#set-system-notifications');
+  if (cb) cb.checked = state.systemNotifications === true;
+}
+function shouldSystemNotify(item) {
+  if (!state.systemNotifications || !item || item.read === true) return false;
+  if (!systemNotificationSupported() || systemNotificationPermission() !== 'granted') return false;
+  const background = document.hidden || (typeof document.hasFocus === 'function' && !document.hasFocus());
+  return background === true;
+}
+/** 触发系统通知（按 key 幂等；点击聚焦窗口/打开会话并标读；后台且已授权时才显示） */
+function showSystemNotification(item) {
+  if (!shouldSystemNotify(item)) return false;
+  const dedupeKey = item.key || `${item.category || 'info'}:${item.ts || 0}:${item.text || ''}`;
+  if (systemNotifiedKeys.has(dedupeKey)) return false;
+  systemNotifiedKeys.add(dedupeKey);
+  if (systemNotifiedKeys.size > 300) {
+    const first = systemNotifiedKeys.values().next().value;
+    if (first !== undefined) systemNotifiedKeys.delete(first);
+  }
+  try {
+    const title = item.sessionTitle ? item.sessionTitle : 'Omni';
+    const note = new window.Notification(title, { body: String(item.text || ''), tag: dedupeKey, silent: true });
+    note.onclick = () => {
+      try { window.focus(); } catch { /* ignore */ }
+      const live = state.notifications.find((n) => (item.key && n.key === item.key) || (item.refId && n.refId === item.refId) || (item.id && n.id === item.id));
+      if (live && item.sessionId) {
+        if (state.session === item.sessionId) markNotificationRead(live.id);
+        else openNotificationSession(item.sessionId);
+      }
+      try { note.close(); } catch { /* ignore */ }
+    };
+    return true;
+  } catch {
+    return false;
+  }
+}
+function localizeServerNotification(n) {
+  const params = n && n.notifParams && typeof n.notifParams === 'object' && !Array.isArray(n.notifParams) ? n.notifParams : undefined;
+  let text = n && typeof n.text === 'string' ? n.text : '';
+  if (n && typeof n.notifKey === 'string' && n.notifKey) {
+    const localized = t(n.notifKey, params || {});
+    if (localized && localized !== n.notifKey) text = localized;
+  }
+  return {
+    id: Number.isFinite(n?.id) ? Number(n.id) : 0,
+    category: NOTIF_CATEGORIES.includes(n?.category) && n.category !== 'all' ? n.category : 'info',
+    sessionId: typeof n?.sessionId === 'string' && n.sessionId ? n.sessionId : null,
+    sessionTitle: typeof n?.sessionTitle === 'string' ? n.sessionTitle : '',
+    text: String(text || n?.text || ''),
+    ts: Number.isFinite(n?.ts) ? Number(n.ts) : Date.now(),
+    read: n?.read === true,
+    ...(typeof n?.refId === 'string' && n.refId ? { refId: n.refId } : {}),
+    ...(typeof n?.key === 'string' && n.key ? { key: n.key } : {}),
+    ...(typeof n?.notifKey === 'string' && n.notifKey ? { notifKey: n.notifKey } : {}),
+    ...(params ? { notifParams: params } : {}),
+    serverSynced: true,
+  };
+}
+function loadNotifications() {
+  try {
+    const raw = JSON.parse(localStorage.getItem(NOTIF_STORAGE_KEY) || '[]');
+    if (Array.isArray(raw)) {
+      state.notifications = raw
+        .filter((n) => n && typeof n.text === 'string' && NOTIF_CATEGORIES.includes(n.category) && n.category !== 'all')
+        .slice(0, 80)
+        .map((n) => ({
+          id: Number.isFinite(n.id) ? n.id : 0,
+          category: n.category,
+          sessionId: typeof n.sessionId === 'string' ? n.sessionId : null,
+          sessionTitle: typeof n.sessionTitle === 'string' ? n.sessionTitle : '',
+          text: n.text,
+          ts: Number.isFinite(n.ts) ? n.ts : Date.now(),
+          read: n.read === true,
+          ...(typeof n.refId === 'string' ? { refId: n.refId } : {}),
+          ...(typeof n.key === 'string' && n.key ? { key: n.key } : {}),
+          ...(typeof n.notifKey === 'string' && n.notifKey ? { notifKey: n.notifKey } : {}),
+          ...(n.notifParams && typeof n.notifParams === 'object' && !Array.isArray(n.notifParams) ? { notifParams: n.notifParams } : {}),
+          serverSynced: n.serverSynced === true,
+        }));
+      state.notifSeq = state.notifications.reduce((m, n) => Math.max(m, n.id || 0), 0);
+    }
+  } catch { state.notifications = []; }
+  renderNotificationBadge();
+}
+function saveNotifications() {
+  try {
+    localStorage.setItem(NOTIF_STORAGE_KEY, JSON.stringify(state.notifications.slice(0, 80)));
+  } catch { /* quota/storage 不可用：仅内存保留 */ }
+}
+function renderNotificationBadge() {
+  const badge = $('#notif-badge');
+  const btn = $('#btn-notifications');
+  const unread = notificationUnreadCount();
+  if (badge) {
+    badge.textContent = unread > 99 ? '99+' : String(unread);
+    badge.classList.toggle('hidden', unread === 0);
+  }
+  if (btn) {
+    btn.classList.toggle('has-unread', unread > 0);
+    btn.title = unread > 0 ? `${t('notif.title')}（${t('notif.unread', { n: unread })}）` : t('notif.title');
+  }
+  // 任务栏/程序坞未读徽标（Electron 原生 app.setBadgeCount/setOverlayIcon 优先；浏览器回退 Badging API）
+  try {
+    if (desktop && typeof desktop.setBadge === 'function') {
+      const p = desktop.setBadge(unread);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } else if (unread > 0 && typeof navigator !== 'undefined' && typeof navigator.setAppBadge === 'function') {
+      const p = navigator.setAppBadge(unread);
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    } else if (unread === 0 && typeof navigator !== 'undefined' && typeof navigator.clearAppBadge === 'function') {
+      const p = navigator.clearAppBadge();
+      if (p && typeof p.catch === 'function') p.catch(() => {});
+    }
+  } catch { /* Badging 不可用 */ }
+}
+let notificationInitialSyncDone = false;
+/** 合并服务端通知列表与本地 localStorage 状态：服务端条目权威（按 key/refId 匹配），保留未同步的本地条目 */
+function mergeServerNotifications(serverList, opts = {}) {
+  if (!Array.isArray(serverList)) return;
+  const previous = Array.isArray(state.notifications) ? state.notifications.slice() : [];
+  const server = serverList.map(localizeServerNotification).filter((n) => n.text || n.notifKey);
+  const used = new Set();
+  const findMatch = (sn) => {
+    for (let i = 0; i < previous.length; i++) {
+      if (used.has(i)) continue;
+      const ln = previous[i];
+      if (sn.key && ln.key && sn.key === ln.key) return i;
+      if (sn.refId && ln.refId === sn.refId && sn.category === ln.category) return i;
+      if (ln.serverSynced && Number(ln.id) === sn.id && ln.category === sn.category) return i;
+    }
+    return -1;
+  };
+  const merged = [];
+  const newlyArrived = [];
+  for (const sn of server) {
+    const i = findMatch(sn);
+    if (i >= 0) {
+      used.add(i);
+      const ln = previous[i];
+      merged.push({ ...ln, ...sn, id: sn.id, read: sn.read || ln.read === true, serverSynced: true });
+    } else {
+      merged.push(sn);
+      if (!sn.read) newlyArrived.push(sn);
+    }
+  }
+  for (let i = 0; i < previous.length; i++) {
+    if (used.has(i)) continue;
+    const ln = previous[i];
+    if (ln.serverSynced === true) continue; // 服务端已清除/删除的已同步条目
+    merged.push(ln);
+  }
+  merged.sort((a, b) => (b.ts || 0) - (a.ts || 0));
+  state.notifications = merged.slice(0, 80);
+  state.notifSeq = state.notifications.reduce((m, n) => Math.max(m, Number(n.id) || 0), 0);
+  saveNotifications();
+  renderNotificationBadge();
+  try { renderSessionList(); } catch { /* ignore */ }
+  // 系统通知：新到达的服务端/跨工作区通知（本地 pushWebNotification 已触发的由 key 去重；
+  // 首次加载既有历史未读不重复弹桌面通知）
+  if (opts.initial !== true) {
+    for (const item of newlyArrived) showSystemNotification(item);
+  }
+  autoReadVisibleNotifications();
+}
+async function syncNotificationsFromServer() {
+  try {
+    const data = await api('/api/notifications');
+    if (Array.isArray(data?.notifications)) {
+      mergeServerNotifications(data.notifications, { initial: !notificationInitialSyncDone });
+      notificationInitialSyncDone = true;
+    }
+  } catch { /* 后端不支持或离线：保留本地 localStorage 通知 */ }
+}
+function syncNotificationRead(filter) {
+  if (!filter) return;
+  const body = {};
+  if (Number.isFinite(filter.id)) body.id = Number(filter.id);
+  if (typeof filter.key === 'string' && filter.key) body.key = filter.key;
+  if (typeof filter.refId === 'string' && filter.refId) body.refId = filter.refId;
+  if (typeof filter.sessionId === 'string' && filter.sessionId) body.sessionId = filter.sessionId;
+  if (filter.all === true) body.all = true;
+  if (Object.keys(body).length === 0) return;
+  void queueNotificationSync(() => api('/api/notifications/read', {
+    method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body),
+  }).then((data) => {
+    if (Array.isArray(data?.notifications)) mergeServerNotifications(data.notifications);
+  }).catch(() => {}));
+}
+function autoReadVisibleNotifications() {
+  if (document.hidden || !state.session) return;
+  let changed = false;
+  for (const item of state.notifications) {
+    if (!item.read && item.sessionId === state.session) { item.read = true; changed = true; }
+  }
+  if (!changed) return;
+  saveNotifications();
+  renderNotificationBadge();
+  try { renderSessionList(); } catch { /* ignore */ }
+  syncNotificationRead({ sessionId: state.session });
+}
+function pushWebNotification({ category = 'info', sessionId = null, text = '', refId = undefined, key = undefined, read = undefined }) {
+  if (!NOTIF_CATEGORIES.includes(category) || category === 'all') category = 'info';
+  if (!text) return null;
+  const itemKey = key || (refId
+    ? `ref:${category === 'permission' ? 'approval' : category === 'question' ? 'ask' : category}:${refId}`
+    : `local:${Date.now().toString(36)}:${Math.random().toString(36).slice(2, 8)}`);
+  const item = {
+    id: ++state.notifSeq,
+    category,
+    sessionId: sessionId || null,
+    sessionTitle: sessionId ? sessionLabel(sessionId) : '',
+    text: String(text),
+    ts: Date.now(),
+    read: typeof read === 'boolean' ? read : (sessionId ? (sessionId === state.session && !document.hidden) : false),
+    ...(refId ? { refId: String(refId) } : {}),
+    key: itemKey,
+    serverSynced: false,
+  };
+  state.notifications.unshift(item);
+  if (state.notifications.length > 80) state.notifications.length = 80;
+  saveNotifications();
+  renderNotificationBadge();
+  try { renderSessionList(); } catch { /* 启动早期会话列表未就绪 */ }
+  showSystemNotification(item);
+  // 写入服务端存储（按 key 幂等；多客户端同时收到事件时由服务端去重，SSE 广播给其它客户端）
+  void queueNotificationSync(() => api('/api/notifications', {
+    method: 'POST', headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({
+      category: item.category, sessionId: item.sessionId, sessionTitle: item.sessionTitle,
+      text: item.text, ts: item.ts, read: item.read,
+      ...(item.refId ? { refId: item.refId } : {}), key: item.key,
+    }),
+  }).then((data) => {
+    if (Array.isArray(data?.notifications)) mergeServerNotifications(data.notifications);
+    else if (data?.notification) mergeServerNotifications([data.notification]);
+  }).catch(() => {}));
+  return item;
+}
+function markNotificationRead(id) {
+  const item = state.notifications.find((n) => n.id === id);
+  if (!item || item.read) return false;
+  item.read = true;
+  saveNotifications();
+  renderNotificationBadge();
+  try { renderSessionList(); } catch { /* ignore */ }
+  syncNotificationRead({
+    ...(item.serverSynced ? { id: item.id } : {}),
+    ...(item.key ? { key: item.key } : {}),
+  });
+  return true;
+}
+function markNotificationsByRef(refId) {
+  if (!refId) return 0;
+  let n = 0;
+  for (const item of state.notifications) {
+    if (item.refId === refId && !item.read) { item.read = true; n++; }
+  }
+  if (n > 0) {
+    saveNotifications();
+    renderNotificationBadge();
+    try { renderSessionList(); } catch { /* ignore */ }
+  }
+  syncNotificationRead({ refId });
+  return n;
+}
+function markSessionNotificationsRead(sid) {
+  let n = 0;
+  for (const item of state.notifications) {
+    if (item.sessionId === sid && !item.read) { item.read = true; n++; }
+  }
+  if (n > 0) {
+    saveNotifications();
+    renderNotificationBadge();
+    try { renderSessionList(); } catch { /* ignore */ }
+    syncNotificationRead({ sessionId: sid });
+  }
+  return n;
+}
+function markAllNotificationsRead() {
+  let n = 0;
+  for (const item of state.notifications) {
+    if (!item.read) { item.read = true; n++; }
+  }
+  if (n > 0) {
+    saveNotifications();
+    renderNotificationBadge();
+    try { renderSessionList(); } catch { /* ignore */ }
+    syncNotificationRead({ all: true });
+  }
+  return n;
+}
+function clearReadNotifications() {
+  const before = state.notifications.length;
+  state.notifications = state.notifications.filter((n) => !n.read);
+  const removed = before - state.notifications.length;
+  saveNotifications();
+  renderNotificationBadge();
+  try { renderSessionList(); } catch { /* ignore */ }
+  void queueNotificationSync(() => api('/api/notifications/clear-read', { method: 'POST' }).then((data) => {
+    if (Array.isArray(data?.notifications)) mergeServerNotifications(data.notifications);
+  }).catch(() => {}));
+  return removed;
+}
+function openNotificationSession(sid) {
+  if (!sid) return;
+  const s = state.sessions.find((x) => x.id === sid);
+  if (!s) return;
+  selectSession(sid).catch((err) => notify(t('err.openSession', { msg: err.message || String(err) }), 'error'));
+}
+function openNotificationsModal(filter = 'all') {
+  if (!NOTIF_CATEGORIES.includes(filter)) filter = 'all';
+  state.notifFilter = filter;
+  const modal = openDynamicModal(t('notif.title'), { cardClass: 'notif-card' });
+  const body = modal.body;
+  const desc = el('div', 'notif-desc', t('notif.desc'));
+  const filters = el('div', 'notif-filters');
+  const list = el('div', 'notif-list');
+  const foot = el('div', 'export-footer');
+  const hint = el('span', 'export-hint', '');
+  const allBtn = el('button', 'secondary-button', t('notif.markAll'));
+  allBtn.type = 'button';
+  const clearBtn = el('button', 'secondary-button', t('notif.clearRead'));
+  clearBtn.type = 'button';
+  const closeBtn = el('button', 'primary-button', t('export.close'));
+  closeBtn.type = 'button';
+  closeBtn.addEventListener('click', () => modal.close());
+  const actions = el('div', 'export-actions');
+  actions.append(allBtn, clearBtn, closeBtn);
+  foot.append(hint, actions);
+  body.append(desc, filters, list, foot);
+  const paint = () => {
+    filters.innerHTML = '';
+    for (const cat of NOTIF_CATEGORIES) {
+      const count = cat === 'all' ? state.notifications.length : state.notifications.filter((n) => n.category === cat).length;
+      const b = el('button', 'notif-filter' + (state.notifFilter === cat ? ' active' : ''));
+      b.type = 'button';
+      b.dataset.filter = cat;
+      b.textContent = `${notifCategoryLabel(cat)} ${count}`;
+      b.addEventListener('click', () => { state.notifFilter = cat; paint(); });
+      filters.appendChild(b);
+    }
+    hint.textContent = t('notif.unread', { n: notificationUnreadCount() });
+    allBtn.disabled = notificationUnreadCount() === 0;
+    clearBtn.disabled = state.notifications.every((n) => !n.read);
+    list.innerHTML = '';
+    const items = state.notifications.filter((n) => state.notifFilter === 'all' || n.category === state.notifFilter);
+    if (!items.length) {
+      list.appendChild(el('div', 'dir-empty', state.notifications.length === 0 ? t('notif.empty') : t('notif.noneMatch')));
+      return;
+    }
+    for (const note of items) {
+      const row = el('div', 'notif-item' + (note.read ? '' : ' unread'));
+      row.dataset.id = String(note.id);
+      row.dataset.category = note.category;
+      row.appendChild(el('span', 'notif-icon ' + note.category, NOTIF_ICONS[note.category] || '•'));
+      const main = el('div', 'notif-main');
+      const top = el('div', 'notif-top');
+      top.appendChild(el('span', 'notif-cat', notifCategoryLabel(note.category)));
+      if (note.sessionId) top.appendChild(el('span', 'notif-session', note.sessionTitle || sessionLabel(note.sessionId)));
+      const d = new Date(note.ts || Date.now());
+      top.appendChild(el('span', 'notif-time', `${String(d.getHours()).padStart(2, '0')}:${String(d.getMinutes()).padStart(2, '0')}`));
+      if (!note.read) top.appendChild(el('span', 'notif-dot', '●'));
+      main.appendChild(top);
+      main.appendChild(el('div', 'notif-text', note.text));
+      row.appendChild(main);
+      row.addEventListener('click', () => {
+        markNotificationRead(note.id);
+        modal.close();
+        if (note.sessionId) openNotificationSession(note.sessionId);
+      });
+      list.appendChild(row);
+    }
+  };
+  allBtn.addEventListener('click', () => {
+    const n = markAllNotificationsRead();
+    notify(t('notif.allRead', { n }), 'success');
+    paint();
+  });
+  clearBtn.addEventListener('click', () => {
+    clearReadNotifications();
+    notify(t('notif.cleared'), 'success');
+    paint();
+  });
+  paint();
 }
 
 /* 应用内确认/输入弹窗（替代原生 prompt/confirm：样式与其它 modal 一致，
@@ -5840,6 +8922,7 @@ const SW_SETTINGS_PANES = [
   { pane: 'mcp', labelKey: 'settings.mcp', descKey: 'settings.mcpSub', keywords: 'mcp server servers tools 服务 工具 服务器' },
   { pane: 'skills', labelKey: 'settings.skills', descKey: 'settings.skillsSub', keywords: 'skills skill 技能' },
   { pane: 'plugins', labelKey: 'settings.plugins', descKey: 'settings.pluginsSub', keywords: 'plugins plugin 插件' },
+  { pane: 'history', labelKey: 'settings.history', descKey: 'settings.historySub', keywords: 'history data backup export import zip 数据 历史 导出 导入 备份' },
   { pane: 'shortcuts', labelKey: 'settings.shortcuts', descKey: 'settings.shortcutsSub', keywords: 'shortcuts shortcut keymap keyboard keys 快捷键 键位 键盘' },
   { pane: 'about', labelKey: 'settings.about', descKey: '', keywords: 'about version server account tools 关于 版本 服务 账号 工具' },
 ];
@@ -6187,11 +9270,7 @@ function insertSwFile(file) {
 }
 function pickSession(s) {
   closeSessionSwitch();
-  const target = s.project && s.project !== t('ws.unknown') ? s.project : null;
-  const needSwitch = target && target !== (state.status?.cwd || '');
-  const doSelect = () => selectSession(s.id).catch((e) => console.error(e));
-  if (needSwitch) switchWorkspace(target).then(doSelect).catch((err) => notify(t('err.openSession', { msg: err.message }), 'error'));
-  else doSelect();
+  selectSession(s.id).catch((e) => console.error(e));
 }
 
 /* —— ⌘/ 快捷键速查表（可搜索 + 点击跳转设置对应项） —— */
@@ -6445,6 +9524,7 @@ document.addEventListener('keydown', (e) => {
     if ($('#rewind-modal') && !$('#rewind-modal').classList.contains('hidden')) { e.preventDefault(); $('#rewind-modal').classList.add('hidden'); return; }
     if ($('#dirpicker-modal') && !$('#dirpicker-modal').classList.contains('hidden')) { e.preventDefault(); closeDirPicker(); return; }
     if ($('#session-switch-modal') && !$('#session-switch-modal').classList.contains('hidden')) { e.preventDefault(); closeSessionSwitch(); return; }
+    if ($('#stash-modal') && !$('#stash-modal').classList.contains('hidden')) { e.preventDefault(); closeStashModal(); return; }
     if ($('#settings-modal') && !$('#settings-modal').classList.contains('hidden')) { e.preventDefault(); closeSettings(); return; }
     const anyPopOpen = ['#permission-pop', '#model-pop'].some((sel) => $(sel) && !$(sel).classList.contains('hidden'));
     if (anyPopOpen) { e.preventDefault(); closeAllComposerPops(); return; }
@@ -6502,12 +9582,18 @@ async function doSend(text) {
   let optimisticUser = null;
   try {
     if (!state.session) {
-      const data = await api('/api/sessions', { method: 'POST' });
+      const createCwd = state.draftCwd || state.status?.cwd || null;
+      const data = await api('/api/sessions', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify(createCwd ? { cwd: createCwd } : {}),
+      });
       state.session = data.id;
+      state.draftCwd = null;
       void desktop?.setSession?.(data.id);
       petWidget?.setSession(data.id);
       if (!state.sessions.some((s) => s.id === data.id)) {
-        state.sessions.unshift({ id: data.id, title: t('session.new'), messages: 0, created: Date.now(), updated: Date.now(), project: state.status?.cwd });
+        state.sessions.unshift({ id: data.id, title: t('session.new'), messages: 0, created: Date.now(), updated: Date.now(), project: data.cwd || createCwd || state.status?.cwd });
       }
       renderSessionList();
     }
@@ -6526,7 +9612,8 @@ async function doSend(text) {
     // 避免预建 thinking 跑到用户消息上方；SSE 的 user.message 重复到达时去重）
     optimisticUser = userBlock(state.session, text, atts);
     if (currentThinking) { currentThinking.finish(); currentThinking = null; }
-    currentThinking = thinkingBlock(state.session);
+    currentReplyArea = null;
+    currentThinking = startLiveThinking(state.session);
     state._pendingUserText = text;
     scrollBottom();
     await api(`/api/sessions/${state.session}/messages`, {
@@ -6568,18 +9655,43 @@ function sendMessage() {
 }
 
 /* 运行中 Enter → 入队 */
-function queueMessage(text) {
-  state.messageQueue.push(text);
+/** 运行中排队：写入服务端持久 inbox（OpenCode input_inbox 对等；SSE inbox.updated 同步多端） */
+async function queueMessage(text) {
+  if (!state.session) {
+    state.messageQueue.push(text);
+    input.value = '';
+    autoResize();
+    renderQueueList();
+    updateComposer();
+    return;
+  }
+  const sid = state.session;
+  try {
+    const d = await api(`/api/sessions/${sid}/inbox`, {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, mode: 'queue' }),
+    });
+    if (state.session === sid) state.inbox = Array.isArray(d.items) ? d.items : state.inbox;
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+    return;
+  }
   input.value = '';
   autoResize();
   renderQueueList();
   updateComposer();
+  updateStatusText();
 }
 
-/* 队列项数据模型：{ text, steer } */
+/* 队列项数据模型：{ id, text, steer, mode }（steerText 为当前轮打断的本地即时标记） */
 function queueItems() {
-  const items = state.messageQueue.map((text) => ({ text, steer: false }));
-  if (state.steerText) items.unshift({ text: state.steerText, steer: true });
+  const items = [];
+  if (state.steerText) items.push({ id: null, text: state.steerText, steer: true, mode: 'steer' });
+  for (const it of state.inbox) items.push({ id: it.id, text: it.text, steer: it.mode === 'steer', mode: it.mode || 'queue' });
+  if (items.length === 0 && state.messageQueue.length) {
+    return state.messageQueue.map((text) => ({ id: null, text, steer: false, mode: 'queue' }));
+  }
   return items;
 }
 
@@ -6619,11 +9731,22 @@ function renderQueueList() {
     text.addEventListener('blur', () => {
       const newText = text.textContent.trim();
       text.removeAttribute('contenteditable');
-      if (!newText) { removeQueueItem(i); return; }
-      // 写回
+      if (!newText) { void removeQueueItem(i); return; }
+      text.textContent = newText;
+      if (item.id && state.session) {
+        const sid = state.session;
+        void api(`/api/sessions/${sid}/inbox/${encodeURIComponent(item.id)}`, {
+          method: 'PATCH',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: newText }),
+        }).then((d) => {
+          if (state.session === sid && Array.isArray(d.items)) { state.inbox = d.items; renderQueueList(); }
+        }).catch(() => {});
+        return;
+      }
+      // 旧本地队列兼容
       if (item.steer) state.steerText = newText;
       else state.messageQueue[i - (state.steerText ? 1 : 0)] = newText;
-      text.textContent = newText;
     });
     text.addEventListener('keydown', (e) => {
       if (e.isComposing || e.keyCode === 229) return;
@@ -6650,11 +9773,21 @@ function renderQueueList() {
     }
     actions.appendChild(toggleBtn);
 
+    // 取回按钮（Take Back：服务端原子移除并返回原文；输入框有草稿时存入 Stash 不覆盖）
+    if (item.id && !item.steer) {
+      const takeBtn = el('button', 'qi-btn qi-take');
+      takeBtn.title = t('queue.takeBack');
+      takeBtn.setAttribute('aria-label', t('queue.takeBack'));
+      takeBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M9 14l-4-4 4-4M5 10h9a4 4 0 010 8h-3" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+      takeBtn.addEventListener('click', (e) => { e.stopPropagation(); void takeBackQueueItem(i); });
+      actions.appendChild(takeBtn);
+    }
+
     // 删除按钮
     const delBtn = el('button', 'qi-btn', '');
     delBtn.title = t('queue.remove');
     delBtn.innerHTML = '<svg viewBox="0 0 24 24"><path d="M18 6 6 18M6 6l12 12"/></svg>';
-    delBtn.addEventListener('click', (e) => { e.stopPropagation(); removeQueueItem(i); });
+    delBtn.addEventListener('click', (e) => { e.stopPropagation(); void removeQueueItem(i); });
     actions.appendChild(delBtn);
 
     row.appendChild(actions);
@@ -6688,25 +9821,93 @@ function renderQueueList() {
   });
 }
 
-/* 队列项操作 */
-function removeQueueItem(idx) {
-  const hasSteer = !!state.steerText;
-  if (idx === 0 && hasSteer) { state.steerText = null; }
-  else { state.messageQueue.splice(idx - (hasSteer ? 1 : 0), 1); }
+/* 队列项操作（服务端持久队列：DELETE/PATCH/take/reorder；消费由服务端 run.end 自动出队） */
+async function removeQueueItem(idx) {
+  const item = queueItems()[idx];
+  if (!item) return;
+  if (!item.id) {
+    const hasSteer = !!state.steerText;
+    if ((idx === 0 && hasSteer) || item.steer) state.steerText = null;
+    else state.messageQueue.splice(idx - (hasSteer ? 1 : 0), 1);
+    renderQueueList();
+    updateComposer();
+    return;
+  }
+  if (!state.session) return;
+  const sid = state.session;
+  try {
+    const d = await api(`/api/sessions/${sid}/inbox/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    if (state.session === sid && Array.isArray(d.items)) state.inbox = d.items;
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+  }
   renderQueueList();
   updateComposer();
 }
 
+/** 取回排队消息（Take Back）：输入框为空 → 回填；已有草稿 → 不覆盖，转存 Prompt Stash */
+async function takeBackQueueItem(idx) {
+  const item = queueItems()[idx];
+  if (!item?.id || !state.session) return;
+  const sid = state.session;
+  try {
+    const d = await api(`/api/sessions/${sid}/inbox/${encodeURIComponent(item.id)}/take`, { method: 'POST' });
+    if (state.session === sid && Array.isArray(d.items)) state.inbox = d.items;
+    renderQueueList();
+    updateComposer();
+    const takenText = String(d.item?.text ?? item.text ?? '');
+    if (!input.value.trim()) {
+      input.value = takenText;
+      autoResize();
+      updateComposer();
+      input.focus();
+      notify(t('queue.taken'), 'success');
+    } else {
+      const st = await api('/api/stash', {
+        method: 'POST',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: takenText, source: `session:${sid}` }),
+      });
+      state.stashItems = Array.isArray(st.items) ? st.items : state.stashItems;
+      notify(t('queue.takenToStash'), 'info');
+    }
+    updateStatusText();
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+    void refreshInbox(sid);
+  }
+}
+
 /* 排队消息 ↔ steer 消息互转 */
-function toSteer(idx) {
-  const hasSteer = !!state.steerText;
-  if (idx === 0 && hasSteer) return; // 已是 steer
-  const queueIdx = idx - (hasSteer ? 1 : 0);
-  const text = state.messageQueue.splice(queueIdx, 1)[0];
-  // 如果已有 steer，把旧 steer 降为排队消息
-  if (hasSteer) { state.messageQueue.unshift(state.steerText); }
+async function toSteer(idx) {
+  const item = queueItems()[idx];
+  if (!item || item.steer) return;
+  const text = item.text;
+  // 如果已有本地 steer，把旧 steer 降为排队消息（写入服务端 inbox 保留）
+  if (state.steerText) {
+    const prev = state.steerText;
+    state.steerText = null;
+    if (state.session) {
+      try {
+        const d = await api(`/api/sessions/${state.session}/inbox`, {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ text: prev, mode: 'queue' }),
+        });
+        if (Array.isArray(d.items)) state.inbox = d.items;
+      } catch { /* ignore */ }
+    }
+  }
+  if (item.id && state.session) {
+    try {
+      const d = await api(`/api/sessions/${state.session}/inbox/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+      if (Array.isArray(d.items)) state.inbox = d.items;
+    } catch { /* 已被消费时仍尝试 steer */ }
+  } else {
+    const hasSteer = !!state.steerText;
+    const q = idx - (hasSteer ? 1 : 0);
+    state.messageQueue.splice(Math.max(0, q), 1);
+  }
   state.steerText = text;
-  // 重新发送 steer 请求
   if (state.session) {
     api(`/api/sessions/${state.session}/steer`, {
       method: 'POST',
@@ -6718,35 +9919,159 @@ function toSteer(idx) {
   updateComposer();
 }
 
-function toQueue(idx) {
-  const hasSteer = !!state.steerText;
-  if (!(idx === 0 && hasSteer)) return; // 不是 steer
+async function toQueue(idx) {
+  const item = queueItems()[idx];
+  if (!item || !item.steer) return;
+  if (item.id && state.session) {
+    // 服务端队列中的 steer 项 → 改回普通排队（不打断当前运行）
+    try {
+      const d = await api(`/api/sessions/${state.session}/inbox/${encodeURIComponent(item.id)}`, {
+        method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ mode: 'queue' }),
+      });
+      if (Array.isArray(d.items)) state.inbox = d.items;
+    } catch { /* ignore */ }
+    renderQueueList();
+    updateComposer();
+    return;
+  }
   const text = state.steerText;
   state.steerText = null;
-  state.messageQueue.unshift(text);
-  // 不调用破坏性的 /cancel，避免把正在运行的轮次直接中断
+  if (!text) return;
+  // 不调用破坏性的 /cancel，避免把当前运行的轮次直接中断：转回普通排队（服务端 inbox）
+  if (state.session) {
+    try {
+      const d = await api(`/api/sessions/${state.session}/inbox`, {
+        method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ text, mode: 'queue' }),
+      });
+      if (Array.isArray(d.items)) state.inbox = d.items;
+    } catch { state.messageQueue.unshift(text); }
+  } else state.messageQueue.unshift(text);
   renderQueueList();
   updateComposer();
 }
 
 function reorderQueue(fromIdx, toIdx) {
-  const hasSteer = !!state.steerText;
-  // 提取所有项为数组
+  // 本地拖动排序：steerText（当前轮打断即时标记）固定在首位；服务端 inbox 按新顺序 PATCH reorder
   const items = queueItems();
   const [moved] = items.splice(fromIdx, 1);
+  if (!moved) return;
   items.splice(toIdx, 0, moved);
-  // 重新写回 state
-  const firstIsSteer = items[0]?.steer;
-  if (firstIsSteer) {
-    state.steerText = items[0].text;
-    state.messageQueue = items.slice(1).filter((it) => !it.steer).map((it) => it.text);
-  } else {
-    state.steerText = null;
-    state.messageQueue = items.map((it) => it.text);
+  const first = items[0];
+  if (first?.steer && !first.id) state.steerText = first.text;
+  else if (first && !first.steer) state.steerText = null;
+  const inboxIds = items.filter((it) => it.id).map((it) => it.id);
+  const byId = new Map(state.inbox.map((it) => [it.id, it]));
+  state.inbox = inboxIds.map((id) => byId.get(id)).filter(Boolean);
+  if (state.session && inboxIds.length) {
+    api(`/api/sessions/${state.session}/inbox/reorder`, {
+      method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ ids: inboxIds }),
+    }).then((d) => { if (Array.isArray(d.items)) { state.inbox = d.items; renderQueueList(); } }).catch(() => {});
   }
   renderQueueList();
   updateComposer();
 }
+
+/* ---------------- Prompt Stash（OpenCode prompt/stash.tsx 对等） ---------------- */
+function renderStashList() {
+  const list = $('#stash-list');
+  if (!list) return;
+  list.innerHTML = '';
+  const items = Array.isArray(state.stashItems) ? state.stashItems : [];
+  if (!items.length) {
+    list.appendChild(el('div', 'dir-empty', t('empty.sessions')));
+    return;
+  }
+  for (const item of items) {
+    const row = el('div', 'stash-item');
+    row.dataset.id = item.id;
+    const text = el('div', 'stash-text', item.text || '');
+    row.appendChild(text);
+    const when = item.timestamp ? new Date(item.timestamp).toLocaleString() : '';
+    row.appendChild(el('div', 'stash-meta', when));
+    const actions = el('div', 'stash-actions');
+    const restore = el('button', 'secondary-button', t('stash.restore'));
+    restore.type = 'button';
+    restore.addEventListener('click', () => { void restoreStashItem(item); });
+    actions.appendChild(restore);
+    const del = el('button', 'secondary-button', t('stash.delete'));
+    del.type = 'button';
+    del.addEventListener('click', () => { void deleteStashItem(item.id); });
+    actions.appendChild(del);
+    row.appendChild(actions);
+    list.appendChild(row);
+  }
+}
+async function refreshStash() {
+  try {
+    const d = await api('/api/stash');
+    state.stashItems = Array.isArray(d.items) ? d.items : [];
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+  }
+  renderStashList();
+}
+function openStashModal() {
+  ensureBotExpanded();
+  $('#stash-modal')?.classList.remove('hidden');
+  renderStashList();
+  void refreshStash();
+}
+function closeStashModal() {
+  $('#stash-modal')?.classList.add('hidden');
+}
+async function stashCurrentInput() {
+  const text = input.value;
+  if (!text.trim()) { notify(t('stash.empty'), 'info'); return; }
+  try {
+    const d = await api('/api/stash', {
+      method: 'POST', headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ text, source: state.session ? `session:${state.session}` : 'composer' }),
+    });
+    state.stashItems = Array.isArray(d.items) ? d.items : state.stashItems;
+    input.value = '';
+    autoResize();
+    updateComposer();
+    renderStashList();
+    notify(t('stash.saved'), 'success');
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+  }
+}
+async function restoreStashItem(item) {
+  try {
+    // 不覆盖当前草稿：输入框已有内容时先把它暂存进 Stash，再恢复选中的暂存项
+    if (input.value.trim()) {
+      await api('/api/stash', {
+        method: 'POST', headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({ text: input.value, source: 'draft' }),
+      });
+    }
+    const d = await api(`/api/stash/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+    state.stashItems = Array.isArray(d.items) ? d.items : [];
+    input.value = String(d.item?.text ?? item.text ?? '');
+    autoResize();
+    updateComposer();
+    input.focus();
+    closeStashModal();
+    notify(t('stash.restored'), 'success');
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+    void refreshStash();
+  }
+}
+async function deleteStashItem(id) {
+  try {
+    const d = await api(`/api/stash/${encodeURIComponent(id)}`, { method: 'DELETE' });
+    state.stashItems = Array.isArray(d.items) ? d.items : [];
+    renderStashList();
+  } catch (e) {
+    notify(t('send.failed', { msg: e.message }), 'error');
+  }
+}
+$('#btn-stash')?.addEventListener('click', openStashModal);
+$('#btn-stash-save')?.addEventListener('click', () => { void stashCurrentInput(); });
+$('#btn-close-stash')?.addEventListener('click', closeStashModal);
+$('#stash-modal')?.addEventListener('click', (e) => { if (e.target === $('#stash-modal')) closeStashModal(); });
 
 /* 运行中 Cmd/Ctrl+Enter → steer（打断，插入当前轮） */
 function steerMessage(text) {
@@ -6775,7 +10100,8 @@ function cancelCurrentRun() {
     state._localRunning.delete(state.session);
     // 立即停止当前 thinking/回答 的 spinner 与计时（不等 run.end——服务器 abort 处理有延迟，
     // 否则 interval 驱动的 spinner 继续转、实时耗时继续走）
-    if (currentThinking) { currentThinking.finish(); currentThinking = null; }
+    if (currentThinking) { currentThinking.finish({ stopped: true }); currentThinking = null; }
+    if (currentReplyArea) closeLiveReplyArea({ streaming: false, hasResponse: false, stopped: true });
     if (currentAssistant) {
       if (currentAssistant._paintTimer) { clearTimeout(currentAssistant._paintTimer); currentAssistant._paintTimer = null; }
       currentAssistant._streaming = false;
@@ -6835,6 +10161,34 @@ $('#btn-attach').addEventListener('click', (e) => {
 $('#attach-input').addEventListener('change', (e) => {
   handleAttachFiles(e.target.files);
   e.target.value = ''; // 允许再次选择同一文件
+});
+/* DeepSeek 对等：深度思考开关（映射 reasoningEffort；关闭写 none，恢复上次非 none 档位或首个档位） */
+$('#deep-think-toggle')?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const st = state.status || {};
+  const efforts = Array.isArray(st.reasoningEffortOptions)
+    ? st.reasoningEffortOptions.filter((x) => typeof x === 'string' && x && x !== 'none')
+    : [];
+  const active = !!(st.reasoningEffort && st.reasoningEffort !== 'none');
+  let next;
+  if (active) {
+    state.deepThinkLast = st.reasoningEffort;
+    next = 'none';
+  } else {
+    const prev = state.deepThinkLast;
+    next = (prev && prev !== 'none' && (!efforts.length || efforts.includes(prev)))
+      ? prev
+      : (efforts.includes('medium') ? 'medium' : efforts[0] || st.reasoningEffort || 'medium');
+  }
+  try { await applySettings({ reasoningEffort: next }); }
+  catch (err) { notify(t('err.settings', { msg: err.message }), 'error'); }
+});
+/* DeepSeek 对等：智能搜索开关（映射 web_search 工具可见性） */
+$('#web-search-toggle')?.addEventListener('click', async (e) => {
+  e.stopPropagation();
+  const active = state.status?.webSearch !== false;
+  try { await applySettings({ webSearch: !active }); }
+  catch (err) { notify(t('err.settings', { msg: err.message }), 'error'); }
 });
 // 粘贴（macOS ⌘V / Windows·Linux Ctrl+V，浏览器统一派发 paste 事件，无需判断平台键）：
 //   剪贴板带文件（Finder/资源管理器复制的文件）或图片（截图 / 网页复制图片）→ 作为附件加入输入区；
@@ -7228,6 +10582,14 @@ document.querySelectorAll('.settings-nav-item').forEach((item) => {
     else if (pane === 'skills') loadSkillPane();
     else if (pane === 'plugins') loadPluginPane();
   });
+});
+$('#btn-export-history')?.addEventListener('click', () => { void exportHistoryZip(); });
+$('#btn-import-history')?.addEventListener('click', () => { $('#history-import-file')?.click(); });
+$('#history-import-file')?.addEventListener('change', (e) => {
+  const input = e.target;
+  const file = input?.files?.[0];
+  if (input) input.value = '';
+  if (file) void importHistoryZip(file);
 });
 
 /* ---------------- 设置 · MCP/技能页（可视化管理：列表 + 增删 + 重连/登录 + 新建） ---------------- */
@@ -7669,6 +11031,44 @@ $('#set-show-cost').addEventListener('change', (e) => {
 });
 /** 成本展示是否开启（默认开；配置 showCost=false 关闭） */
 function showCostOn() { return state.status?.showCost !== false; }
+
+// 系统通知开关：开启时请求浏览器/桌面通知权限并持久化到 localStorage；拒绝/不支持回退
+$('#set-system-notifications')?.addEventListener('change', (e) => {
+  const next = e.target.checked;
+  const persist = (on) => {
+    state.systemNotifications = on;
+    try { localStorage.setItem(SYSTEM_NOTIFY_KEY, on ? '1' : '0'); } catch { /* ignore */ }
+    updateSystemNotifyCheckbox();
+  };
+  if (!next) {
+    persist(false);
+    notify(t('notif.systemDisabled'), 'info');
+    return;
+  }
+  if (!systemNotificationSupported()) {
+    persist(false);
+    notify(t('notif.systemUnsupported'), 'error');
+    return;
+  }
+  const finish = (result) => {
+    if (result === 'granted') {
+      persist(true);
+      notify(t('notif.systemEnabled'), 'success');
+    } else {
+      persist(false);
+      notify(t('notif.systemDenied'), 'error');
+    }
+  };
+  const perm = systemNotificationPermission();
+  if (perm === 'granted' || perm === 'denied') { finish(perm); return; }
+  try {
+    const req = window.Notification.requestPermission();
+    if (req && typeof req.then === 'function') req.then(finish).catch(() => finish('denied'));
+    else finish(systemNotificationPermission());
+  } catch {
+    finish('denied');
+  }
+});
 
 /* ---------------- 设置 · 宠物页 ---------------- */
 const BUILTIN_PET_IDS = new Set(['omni', 'omni-dog']);
@@ -8940,6 +12340,8 @@ async function openDesktopSettings() {
     $('#desktop-login').checked = info.openAtLogin;
     $('#desktop-login').disabled = !info.loginSupported;
     $('#desktop-notifications').checked = info.notifications;
+    const soundEl = $('#desktop-sound');
+    if (soundEl) soundEl.checked = info.sound === true;
     $('#desktop-settings-error').textContent = !info.shortcutRegistered || info.clipboardShortcutRegistered === false ? '唤起或剪贴板快捷键注册失败，请更换组合。' : (!info.loginSupported ? '登录自启需要安装打包后的桌面应用。' : '');
     $('#desktop-settings').classList.remove('hidden');
     $('#desktop-shortcut').focus();
@@ -8978,7 +12380,7 @@ function initDesktopBridge() {
   $('#desktop-save')?.addEventListener('click', async () => {
     const button = $('#desktop-save'); button.disabled = true;
     try {
-      const result = await desktop.setBotSettings({ shortcut: $('#desktop-shortcut').value.trim(), clipboardShortcut: $('#desktop-clipboard-shortcut').value.trim(), openAtLogin: $('#desktop-login').checked, notifications: $('#desktop-notifications').checked });
+      const result = await desktop.setBotSettings({ shortcut: $('#desktop-shortcut').value.trim(), clipboardShortcut: $('#desktop-clipboard-shortcut').value.trim(), openAtLogin: $('#desktop-login').checked, notifications: $('#desktop-notifications').checked, sound: $('#desktop-sound')?.checked === true });
       if (result.error) throw new Error(result.error);
       if (result.shortcutRegistered === false) throw new Error('快捷键已被其它应用占用，请更换组合。');
       if (result.clipboardShortcutRegistered === false) throw new Error('剪贴板快捷键已被其它应用占用，请更换组合。');
@@ -9004,10 +12406,17 @@ function initDesktopBridge() {
   desktop.desktopInfo().then((info) => applyDesktopMode(info.bot, info.compact === true, info.petChat === true)).catch(() => {});
 }
 
+$('#btn-notifications')?.addEventListener('click', () => openNotificationsModal());
+
 /* ---------------- 启动 ---------------- */
 (async function init() {
-  // 立即应用主题（读 localStorage，避免首帧闪白 / 主题闪烁）
-  applyTheme(getStoredTheme());
+  // 立即应用主题（读 localStorage，避免首帧闪白 / 主题闪烁）+ 加载跨端命名主题目录
+  state.themeName = getStoredThemeName() || state.themeName || 'opencode';
+  applyTheme(getStoredTheme(), state.themeName);
+  loadNotifications();
+  loadSystemNotifyPref();
+  void syncNotificationsFromServer();
+  void loadThemes();
   initComposerPopovers();
   initDesktopBridge();
   const petHost = document.createElement('div'); document.body.append(petHost);
@@ -9022,6 +12431,7 @@ function initDesktopBridge() {
   } catch (e) {
     // 连接失败：左侧栏 top-status-dot 由 SSE onerror 标红，此处静默
   }
+  await loadCustomCommandsCatalog();
   try {
     state.sessions = await api('/api/sessions');
     renderSessionList();

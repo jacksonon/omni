@@ -39,6 +39,8 @@ import type { EventRecorder } from './events.js';
 import type { HookRunner } from '../hooks/index.js';
 
 export interface ContextOptions {
+  /** 会话级工作目录（缺省 process.cwd()；Web 多会话/worktree 绑定） */
+  cwd?: string;
   /** 是否加载全局记忆 ~/.config/omni/AGENTS.md（跨项目共享；默认 true） */
   globalAgentsFile?: boolean;
   /** 是否加载项目记忆 AGENTS.md（跨会话共享；默认 true） */
@@ -67,6 +69,24 @@ export interface ContextOptions {
   compressRatio?: number;
   /** Hooks 运行器（PreCompact：压缩前 fire-and-forget；attachRuntime 注入） */
   hooks?: HookRunner;
+}
+
+/** 上下文脚手架消息前缀（会话改绑 workspace/worktree 时需要清掉旧 cwd 生成的注入） */
+export const CONTEXT_SCAFFOLD_PREFIXES = [
+  '[项目记忆',
+  '[全局记忆',
+  '[已按任务预载',
+  '[已发现技能',
+  '[项目结构地图',
+  '[MCP server instructions',
+] as const;
+
+/** 移除会话内所有上下文脚手架 system 消息（保留普通对话/工具消息） */
+export function stripContextScaffold<T extends ChatCompletionMessageParam>(messages: T[]): T[] {
+  return messages.filter((m) => {
+    if (m.role !== 'system' || typeof m.content !== 'string') return true;
+    return !CONTEXT_SCAFFOLD_PREFIXES.some((p) => (m.content as string).startsWith(p));
+  });
 }
 
 /** 预载消息内容前缀（同内容重复判断 / 调试识别用） */
@@ -419,6 +439,7 @@ export async function prepareContext(
   recorder?: EventRecorder
 ): Promise<void> {
   if (messages.length === 0) return;
+  const cwd = opts.cwd ?? process.cwd();
 
   const staticScaffold: ChatCompletionMessageParam[] = [];
   const dynamicScaffold: ChatCompletionMessageParam[] = [];
@@ -429,7 +450,7 @@ export async function prepareContext(
     (m) => typeof m.content === 'string' && m.content.startsWith(GLOBAL_MEMORY_PREFIX)
   );
   if (globalFile) {
-    const mem = await loadGlobalMemory();
+    const mem = await loadGlobalMemory(cwd);
     if (mem) {
       const fresh = globalMemoryMessage(mem);
       if (!hasGlobal) staticScaffold.push(fresh);
@@ -448,7 +469,7 @@ export async function prepareContext(
     (m) => typeof m.content === 'string' && m.content.startsWith(MEMORY_PREFIX)
   );
   if (agentsFile && !hasMemory) {
-    const mems = await loadProjectMemory();
+    const mems = await loadProjectMemory(cwd);
     for (const mem of [...mems].reverse()) {
       staticScaffold.push(memoryMessage(mem));
     }
@@ -460,7 +481,7 @@ export async function prepareContext(
     (m) => typeof m.content === 'string' && m.content.startsWith(REPO_MAP_PREFIX)
   );
   if (repoMap && !hasRepoMap) {
-    const map = await buildRepoMap(process.cwd(), { maxSymbols: opts.repoMapMaxSymbols ?? 200 });
+    const map = await buildRepoMap(cwd, { maxSymbols: opts.repoMapMaxSymbols ?? 200 });
     if (map) {
       staticScaffold.push({ role: 'system', content: `${REPO_MAP_PREFIX}，供快速了解项目结构]\n${map}` });
     }
@@ -472,7 +493,7 @@ export async function prepareContext(
     (m) => typeof m.content === 'string' && m.content.startsWith(SKILL_PREFIX)
   );
   if (skillsFile && !hasSkills) {
-    const skills = await discoverSkills();
+    const skills = await discoverSkills(cwd);
     if (skills.length > 0) {
       staticScaffold.push(skillMessage(skills));
     }
@@ -487,7 +508,7 @@ export async function prepareContext(
     const lastUserForTopics = [...messages].reverse().find((m) => m.role === 'user');
     const taskText0 =
       lastUserForTopics && typeof lastUserForTopics.content === 'string' ? lastUserForTopics.content : undefined;
-    const matched = await topicsMatchingTask(taskText0);
+    const matched = await topicsMatchingTask(taskText0, 3, 4 * 1024, cwd);
     if (matched.length > 0) {
       const body = matched.map((m) => `### ${m.topic}\n${m.content}`).join('\n\n');
       dynamicScaffold.push({ role: 'system', content: `[全局记忆主题（任务命中自动加载）]\n${body}` });
@@ -505,7 +526,8 @@ export async function prepareContext(
       const files = await selectRelevantFiles(
         lastUser.content,
         opts.preloadMaxFiles ?? 5,
-        opts.preloadMaxBytes ?? 30 * 1024
+        opts.preloadMaxBytes ?? 30 * 1024,
+        cwd
       );
       if (files.length > 0) dynamicScaffold.push(preloadMessage(files));
     }

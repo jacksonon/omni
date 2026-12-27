@@ -17,7 +17,7 @@
 import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import type { HookRunner } from '../hooks/index.js';
-import { Safety, type ApprovalRequest, type PermissionTier } from '../safety/index.js';
+import { Safety, type ApprovalRequest, type ApprovalResponse, type PermissionTier } from '../safety/index.js';
 import { truncate } from '../tools/index.js';
 import type { Tool } from '../tools/types.js';
 import type { SubagentEvent } from './types.js';
@@ -32,6 +32,8 @@ import {
   createResponsesStream,
 } from './responses.js';
 import { extractReasoning } from './thinking.js';
+import { buildAnthropicRequest, startAnthropicStream, consumeAnthropicStream } from './anthropic.js';
+import type { ModelEndpoint } from '../client.js';
 import { formatToolCall, previewOutput } from '../output/format.js';
 
 /** 子代理基础系统提示（委托任务 + 命名子代理的 instructions 拼接在任务段之后） */
@@ -72,7 +74,7 @@ export interface SubagentOptions {
   /** 审计开关（定义子代理配了 permission、建专用 Safety 时用；缺省 = 主闸门配置） */
   auditLog?: boolean;
   /** 审批回调（定义子代理配了 permission、建专用 Safety 时用；缺省 = 主闸门配置） */
-  requestApproval?: (req: ApprovalRequest) => Promise<boolean> | boolean;
+  requestApproval?: (req: ApprovalRequest) => Promise<ApprovalResponse> | ApprovalResponse;
   /** 总结工具摘要（建专用 Safety 时用；缺省 = 工具名） */
   summarize?: (tool: string, args: Record<string, unknown>) => string;
   /** per-agent 权限档位（SubagentDef.permission；缺省 = 主闸门档位） */
@@ -123,7 +125,9 @@ export interface SubagentOptions {
   /** 思考级别（reasoning_effort；随请求下发，缺省不带该参数） */
   effort?: string;
   /** 传输协议（缺省按模型名启发：muse-spark 默认 responses，其余 completions） */
-  protocol?: 'completions' | 'responses';
+  protocol?: 'completions' | 'responses' | 'anthropic';
+  /** 端点配置（protocol=anthropic 时构造 /anthropic/v1/messages 请求：baseURL/apiKey/headers/limit/variants） */
+  endpoint?: ModelEndpoint;
   /** 命名的子代理定义名（记录标注用；缺省 'delegate'） */
   agent?: string;
 }
@@ -257,12 +261,22 @@ export async function runSubagent(
     // 直接发会触发网关 400（与主循环同一兜底）
     const requestMessages = repairToolPairing(messages);
     // Responses-only 模型（muse-spark 等）走 /responses，显式 protocol 优先于启发式
+    const useAnthropic = opts.protocol === 'anthropic';
     const useResponses =
-      opts.protocol === 'responses' || (opts.protocol !== 'completions' && /muse-spark/i.test(model));
+      opts.protocol === 'responses' || (opts.protocol !== 'completions' && opts.protocol !== 'anthropic' && /muse-spark/i.test(model));
     let stream: AsyncIterable<OpenAI.Chat.Completions.ChatCompletionChunk> | null = null;
     let responsesStream: AsyncIterable<Record<string, unknown>> | null = null;
+    let anthropicResponse: Response | null = null;
     try {
-      if (useResponses) {
+      if (useAnthropic) {
+        // 子代理 anthropic 协议（DeepSeek 兼容 Messages）：仅客户端工具（不声明服务端联网工具，保持子代理工具白名单边界）
+        const built = buildAnthropicRequest(opts.endpoint, model, requestMessages, toolSchemas, {
+          serverTools: false,
+          thinking: opts.effort !== 'none' && opts.effort !== 'off',
+          signal: opts.signal,
+        });
+        anthropicResponse = await startAnthropicStream(built, opts.signal);
+      } else if (useResponses) {
         const flatTools = chatToolsToResponsesTools(toolSchemas);
         const input = chatMessagesToResponsesInput(requestMessages);
         const built = buildResponsesParams(undefined, model, input, flatTools, {
@@ -297,7 +311,17 @@ export async function runSubagent(
     const toolCalls = new Map<number, ToolCallAccum>();
     let aborted = false;
     try {
-      if (useResponses && responsesStream) {
+      if (useAnthropic && anthropicResponse) {
+        const res = await consumeAnthropicStream(anthropicResponse, {
+          onThinking: (piece) => {
+            reasoningBuf += piece;
+            emitThink(opts, piece);
+          },
+          onText: () => {},
+        }, opts.signal);
+        content += res.content;
+        for (const [k, v] of res.toolCalls) toolCalls.set(k, v);
+      } else if (useResponses && responsesStream) {
         const accum = new ResponsesAccumulator();
         for await (const ev of responsesStream) {
           if (isStopped(opts)) {

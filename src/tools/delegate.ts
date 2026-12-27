@@ -76,7 +76,7 @@ export interface DelegateToolOptions {
   /** 审计开关（定义子代理配 permission、建专用 Safety 时用；缺省 = 主闸门配置） */
   auditLog?: boolean;
   /** 审批回调（同上；缺省 = 主闸门配置） */
-  requestApproval?: (req: import('../safety/index.js').ApprovalRequest) => Promise<boolean> | boolean;
+  requestApproval?: (req: import('../safety/index.js').ApprovalRequest) => Promise<import('../safety/index.js').ApprovalResponse> | import('../safety/index.js').ApprovalResponse;
   /** 工具摘要（同上；缺省 = 工具名） */
   summarize?: (tool: string, args: Record<string, unknown>) => string;
 }
@@ -157,7 +157,7 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
       let wtNote = '';
       if (wantWorktree) {
         const { execFileSync } = await import('node:child_process');
-        const baseCwd = process.cwd();
+        const baseCwd = toolCtx?.cwd ?? process.cwd();
         try {
           const repoRoot = execFileSync('git', ['rev-parse', '--show-toplevel'], { cwd: baseCwd, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
           if (!repoRoot) throw new Error('not a git repo');
@@ -212,6 +212,8 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         def?.model ??
         (runOpts && runOpts.planMode ? runOpts.architectModel : runOpts?.editorModel) ??
         current;
+      // 端点路由（protocol=anthropic/responses 子代理复用端点配置；找不到端点走缺省启发）
+      const routedEndpoint = runOpts?.models?.find((m) => m.name === routed || (m.apiModel && m.apiModel === routed));
       // 后台执行（2026-09 FLT）：立即返回、完成注入结果（delegate background=true）
       const background = args.background === true;
       // 进度事件汇聚（UI 可视化 + /trace 账本）：UI 回调 + 事件记录器
@@ -278,7 +280,7 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         maxSteps: def?.maxSteps ?? opts.maxSteps ?? 10,
         startedAt,
         seq: toolSeq ?? null,
-        ...(wtPath ? { cwd: wtPath } : {}),
+        ...(wtPath ?? toolCtx?.cwd ? { cwd: wtPath ?? toolCtx?.cwd } : {}),
         ...(wtBranch ? { worktreeBranch: wtBranch } : {}),
         transcript: [],
         items: [],
@@ -306,10 +308,12 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
           id,
           parentId,
           depth,
-          cwd: wtPath ?? undefined,
+          cwd: wtPath ?? toolCtx?.cwd ?? undefined,
           seq: toolSeq ?? null,
           signal: ctrl.signal,
           model: routed,
+          ...(routedEndpoint?.protocol ? { protocol: routedEndpoint.protocol } : {}),
+          ...(routedEndpoint ? { endpoint: routedEndpoint } : {}),
           ...(effort ? { effort } : {}),
           ...(def?.name ? { agent: def.name } : {}),
           registry,
@@ -337,10 +341,12 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
             id,
             parentId,
             depth,
-            cwd: wtPath ?? undefined,
+            cwd: wtPath ?? toolCtx?.cwd ?? undefined,
             seq: toolSeq ?? null,
             signal: subCtrl.signal,
             model: routed,
+            ...(routedEndpoint?.protocol ? { protocol: routedEndpoint.protocol } : {}),
+            ...(routedEndpoint ? { endpoint: routedEndpoint } : {}),
             ...(effort ? { effort } : {}),
             ...(def?.name ? { agent: def.name } : {}),
             record,

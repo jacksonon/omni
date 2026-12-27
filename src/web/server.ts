@@ -17,6 +17,7 @@
  * （bundle 单文件发布时无需外部文件）。
  */
 import http from 'node:http';
+import net from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { RequestLedger } from './requests.js';
 import { handlePetRequest, petSnapshot } from './pet.js';
@@ -25,14 +26,14 @@ import { formatToolCall, previewOutput, isExitCodeZeroLine } from '../output/for
 import { execSync } from 'node:child_process';
 import { existsSync, readFileSync, readdirSync, statSync } from 'node:fs';
 import os from 'node:os';
-import { rm } from 'node:fs/promises';
+import { mkdir, readdir, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import type OpenAI from 'openai';
 import type { ChatCompletionContentPart, ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 
 import { createClient } from '../client.js';
-import { prepareContext, recapConversation, summarizeContext } from '../agent/context.js';
+import { prepareContext, recapConversation, stripContextScaffold, summarizeContext } from '../agent/context.js';
 import { runAgent } from '../agent/loop.js';
 import { EventRecorder } from '../agent/events.js';
 import { generateSessionTitle } from '../agent/title.js';
@@ -53,10 +54,16 @@ import {
   replaceSessionMessages,
   sessionIdFromPath,
   sessionsDir,
+  truncateSessionFile,
   updateSessionTitle,
   updateSessionMeta,
+  type SessionMeta,
 } from '../agent/session.js';
 import { forkSession } from '../agent/session-fork.js';
+import { executeCustomCommand, loadCustomCommands } from '../agent/custom-commands.js';
+import { createAutomation, deleteAutomation, emitAutomationEvent, handleMcpAutomationNotification, listAutomations, pauseAutomation, resumeAutomation, runAutomationNow, runShellAutomationAction, tickAutomations, type AutomationExecutor, type AutomationTrigger, type AutomationAction } from '../agent/automations.js';
+import { createMcpEventPoller } from '../agent/mcp-events.js';
+import { createManagedWorktree, listManagedWorktrees, ManagedWorktreeDirtyError, removeManagedWorktree, resolveManagedWorktree } from '../agent/worktree.js';
 import { applyProjectMemoryPending } from '../agent/memory.js';
 import {
   captureCommand,
@@ -100,7 +107,7 @@ import {
   removeCheckpoints,
   rewindModeLabel,
 } from '../agent/rewind.js';
-import { closeMcpClients, discoverMcpServers, buildMcpTools, createMcpHandlers } from '../tools/mcp.js';
+import { closeMcpClients, createMcpCodeToolInvoker, discoverMcpServers, buildMcpTools, createMcpHandlers, listMcpCodeToolNames } from '../tools/mcp.js';
 import type { RunContext } from '../main.js';
 import type { RunOptions } from '../agent/types.js';
 import type { Output } from '../output/types.js';
@@ -125,22 +132,60 @@ import {
   removeProviderModelFromGlobal,
   persistReasoningEffortToConfig,
   persistStatuslineToConfig,
+  persistThemeToConfig,
   persistVariantToConfig,
   persistWebWorkspaceToConfig,
   persistWebThemeToConfig,
   persistWebConcurrencyToConfig,
   removeWebWorkspaceFromConfig,
 } from '../config/write.js';
+import {
+  DEFAULT_THEME_NAME,
+  getAllThemeDefinitions,
+  serializableThemeDefinition,
+} from '../theme/catalog.js';
 import type { PermissionTier } from '../safety/policy.js';
 import type { McpServerConfig } from '../tools/mcp.js';
-import type { AskResult } from '../tools/ask.js';
+import { buildAskResult, legacyAskQuestions, type AskResult } from '../tools/ask.js';
 import { VERSION } from '../version.js';
 import type { WebBroadcast } from './events.js';
 import { WebOutput } from './output.js';
 import { STATUSLINE_DEFAULT } from '../tui/layout.js';
-import { getAsset, getIconPng, json, MIME, readBody } from './http-util.js';
-import { approvals, asks, currentEventSeq, emitEvent, eventsSince, listeners, pendingRegistry, queuedSends, runs, sessions, pendingSnapshot, activeSnapshot, cancelPending, type SessionConfig, type RunningRun, type WebSession } from './state.js';
-import { buildStatus, lastRunReason, maybeAutoTitle } from './status.js';
+import { getAsset, getIconPng, json, MIME, readBody, readRawBody } from './http-util.js';
+import { exportHistoryArchive, importHistoryArchive, sessionJsonl } from './archive.js';
+import { buildSessionExport, userPromptTextOf, type ExportFormat, type ExportLocation } from './session-export.js';
+import {
+  activeLastTurn,
+  activePath,
+  annotateBranchMessages,
+  appendTurn,
+  buildBranchTree,
+  createEditedTurn,
+  finalizeReply,
+  locateTurnByMessageIndex,
+  parseBranchTree,
+  replaceSelectedReply,
+  selectBranchVersion,
+  type BranchTree,
+} from './branches.js';
+import {
+  writeInboxFile,
+  readInboxFile,
+  newInboxId,
+  type InboxAttachment,
+  type InboxItem,
+  type InboxMode,
+} from '../agent/input-inbox.js';
+import {
+  popPromptStash,
+  pushPromptStash,
+  readPromptStash,
+  removePromptStash,
+  promptStashPath,
+  type PromptStashEntry,
+} from '../agent/prompt-stash.js';
+import { approvals, asks, currentEventSeq, emitEvent, eventsSince, listeners, pendingRegistry, queuedSends, runs, sessions, pendingSnapshot, activeSnapshot, cancelPending, rememberSessionApproval, clearSessionApprovals, listWebNotifications, pushWebNotificationRecord, markWebNotificationsRead, clearReadWebNotifications, syncWebNotificationsFromDisk, startWebNotificationsFileSync, type SessionConfig, type RunningRun, type WebSession } from './state.js';
+import { applySuggestedTitle, buildStatus, lastRunReason, maybeAutoTitle } from './status.js';
 import { routingOutput, withCurrentOutput } from './routing-output.js';
 import { LoginRateLimiter, WebAuth, normalizePairCode } from './auth.js';
 
@@ -288,6 +333,8 @@ export interface WebServiceOptions {
   ctx: RunContext;
   host?: string;
   port?: number;
+  /** 默认端口被占用时自动换用 OS 分配的空闲端口（仅未显式指定 --port 时启用） */
+  fallbackPortWhenBusy?: boolean;
   overrides?: ConfigOverrides;
   /** 远程接入令牌（--token / OMNI_WEB_TOKEN）；非回环地址必填 */
   token?: string;
@@ -303,6 +350,17 @@ export interface WebServiceOptions {
 
 export async function startWebService(opts: WebServiceOptions): Promise<http.Server> {
   const { ctx } = opts;
+  // 共享 Server 工作区 worker（OMNI_INTERNAL_WORKER=1）：保持后端工作区隔离，
+  // 只允许该工作区根及其子目录（含 .omni/worktrees）内的会话；本地 web/Electron 不限制。
+  const internalWorkspace = process.env.OMNI_INTERNAL_WORKER === '1' && process.env.OMNI_WEB_WORKSPACE
+    ? path.resolve(process.env.OMNI_WEB_WORKSPACE)
+    : null;
+  function assertSessionWorkspace(project: string): void {
+    if (!internalWorkspace) return;
+    const resolved = path.resolve(project);
+    if (resolved === internalWorkspace || resolved.startsWith(internalWorkspace + path.sep)) return;
+    throw new Error('该会话属于其它工作区，请先切换工作区');
+  }
   let cfg = ctx.cfg;
   const runOpts = ctx.runOpts;
   const overrides = opts.overrides ?? {};
@@ -330,19 +388,177 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
    * abortSignal/undoStack/interrupt 三件套/showThinking 视图）在克隆上遮蔽隔离。
    * undoStack 需要真实独立实例：对 baseTools 重新包一层 withUndoSnapshot。
    */
+  const branchTrees = new Map<string, BranchTree>();
+  /** 分支树侧车文件：与会话 JSONL 同目录同名 `.branches.json`（不改变 JSONL 格式） */
+  function branchTreeFile(s: WebSession): string | null {
+    return s.file ? `${s.file}.branches.json` : null;
+  }
+  function loadBranchTree(s: WebSession): BranchTree | null {
+    const cached = branchTrees.get(s.id);
+    if (cached) return cached;
+    const p = branchTreeFile(s);
+    if (p && existsSync(p)) {
+      const parsed = parseBranchTree(readFileSync(p, 'utf8'));
+      if (parsed) {
+        branchTrees.set(s.id, parsed);
+        return parsed;
+      }
+    }
+    return null;
+  }
+  function ensureBranchTree(s: WebSession): BranchTree {
+    const existing = loadBranchTree(s);
+    if (existing) return existing;
+    const tree = buildBranchTree(persistableMessages(s.messages));
+    branchTrees.set(s.id, tree);
+    return tree;
+  }
+  async function saveBranchTree(s: WebSession, tree: BranchTree): Promise<void> {
+    branchTrees.set(s.id, tree);
+    const p = branchTreeFile(s);
+    if (!p) return;
+    await writeFile(p, JSON.stringify(tree), 'utf8').catch(() => null);
+  }
+  async function resetBranchTree(s: WebSession): Promise<void> {
+    branchTrees.delete(s.id);
+    const p = branchTreeFile(s);
+    if (p) await rm(p, { force: true }).catch(() => {});
+  }
+  /** 切换版本/恢复分支：把当前选中路径写回内存与 JSONL（会话文件保持线性可读）。 */
+  async function applyTreeToSession(s: WebSession, tree: BranchTree): Promise<void> {
+    const { messages } = activePath(tree);
+    s.messages.splice(0, s.messages.length, ...messages);
+    if (s.file) await replaceSessionMessages(s.file, s.messages).catch(() => false);
+    s.persisted = persistableMessages(s.messages).length;
+    s.updated = Date.now();
+  }
+
+  /* ---------------- 服务端持久输入队列（OpenCode session/input_inbox 对等） ---------------- */
+  const sessionInboxes = new Map<string, InboxItem[]>();
+  function inboxFileOf(s: WebSession): string | null {
+    return s.file ? `${s.file}.inbox.jsonl` : null;
+  }
+  function loadInbox(s: WebSession): InboxItem[] {
+    const cached = sessionInboxes.get(s.id);
+    if (cached) return cached;
+    return [];
+  }
+  async function hydrateInbox(s: WebSession): Promise<InboxItem[]> {
+    const cached = sessionInboxes.get(s.id);
+    if (cached) return cached;
+    const file = inboxFileOf(s);
+    const items = file ? await readInboxFile(file) : [];
+    sessionInboxes.set(s.id, items);
+    return items;
+  }
+  async function saveInbox(s: WebSession, items: InboxItem[]): Promise<void> {
+    sessionInboxes.set(s.id, items);
+    const file = inboxFileOf(s);
+    if (file) await writeInboxFile(file, items).catch(() => {});
+  }
+  function inboxOf(s: WebSession): InboxItem[] {
+    return loadInbox(s);
+  }
+  function emitInbox(sid: string, items: InboxItem[]): void {
+    emitEvent('inbox.updated', { sessionId: sid, items: items.map(({ sessionId: _sid, ...rest }) => rest) });
+  }
+  const publicInboxItems = (items: InboxItem[]): Array<Record<string, unknown>> =>
+    items.map(({ sessionId: _sid, ...rest }) => rest as Record<string, unknown>);
+
+  let drainingInbox = false;
+  /** 消费队列头：原子移除并落盘 → 广播 → 以普通消息启动下一轮（仅完成轮后/空闲时触发）。 */
+  async function drainInbox(sid: string): Promise<void> {
+    if (drainingInbox) return;
+    if (runs.has(sid)) return;
+    if (capacityError(sid)) return;
+    const s = await ensureSession(sid).catch(() => null);
+    if (!s) return;
+    const items = await hydrateInbox(s);
+    if (items.length === 0) return;
+    // TUI 来源（source='tui'）条目由 TUI 客户端自己原子取走后再发送（避免服务端自动出队与
+    // TUI 本地 pending 消费双发）；Web/跨会话 /send 条目仍由服务端自动出队。
+    const headIdx = items.findIndex((i) => i.source !== 'tui');
+    if (headIdx < 0) return;
+    drainingInbox = true;
+    try {
+      const [item] = items.splice(headIdx, 1);
+      await saveInbox(s, items);
+      emitInbox(sid, items);
+      const res = await sendMessage(sid, item.text, {
+        quiet: item.source === 'send',
+        ...(item.attachments ? { attachments: item.attachments as WebAttachment[] } : {}),
+      });
+      if (res.error) {
+        const cur = inboxOf(s);
+        cur.unshift(item);
+        await saveInbox(s, cur);
+        emitInbox(sid, cur);
+        if (item.source === 'send') {
+          emitEvent('meta.add', { sessionId: sid, text: `[跨会话消息投递失败] ${res.error}：${item.text.slice(0, 50)}` });
+        }
+        return;
+      }
+      if (item.source === 'send') {
+        emitEvent('meta.add', { sessionId: sid, text: `[跨会话消息已处理] ${item.text.slice(0, 50)}` });
+      }
+    } finally {
+      drainingInbox = false;
+    }
+  }
+
   const sessionRuntimes = new Map<string, RunOptions>();
+  const workspaceBaseRuntimes = new Map<string, Promise<RunOptions>>();
   const invalidateSessionRuntimes = (): void => {
     sessionRuntimes.clear(); // 工具链重建（/mcp reconnect）或换工作区后调用
+    workspaceBaseRuntimes.clear();
   };
   const configuredRuntimes = new Map<string, Promise<RunOptions>>();
+  /** 非当前全局 workspace 会话的基础运行时（按 cwd 缓存；配置/信任/工具链均基于该 cwd） */
+  async function workspaceBaseRuntime(cwd: string): Promise<RunOptions> {
+    const resolved = path.resolve(cwd);
+    if (resolved === path.resolve(process.cwd())) return runOpts;
+    let pending = workspaceBaseRuntimes.get(resolved);
+    if (!pending) {
+      pending = (async () => {
+        const baseCtx = prepareRun({ ...overrides }, { allowMissingKey: true, cwd: resolved });
+        await attachRuntime(baseCtx, routingOutput as unknown as import('../output/types.js').Output, {
+          trust: isTrustedWorkspace(resolved),
+          cwd: resolved,
+        });
+        baseCtx.runOpts.cwd = resolved;
+        if (baseCtx.runOpts.context) baseCtx.runOpts.context.cwd = resolved;
+        baseCtx.runOpts.onMcpNotify = runOpts.onMcpNotify;
+        return baseCtx.runOpts;
+      })();
+      workspaceBaseRuntimes.set(resolved, pending);
+      void pending.catch(() => { workspaceBaseRuntimes.delete(resolved); });
+    }
+    return pending;
+  }
+  /** 把会话绑定到指定目录/worktree（持久化到会话 meta.project；运行中拒绝由调用方 guard） */
+  async function bindSessionWorkspace(s: WebSession, dir: string): Promise<string> {
+    const resolved = path.resolve(dir);
+    if (!existsSync(resolved) || !statSync(resolved).isDirectory()) throw new Error('目录不存在或不是文件夹');
+    assertSessionWorkspace(resolved);
+    s.cwd = resolved;
+    // 清除旧 cwd 注入的项目记忆/预载/repo map/技能等脚手架，下一轮按新 cwd 重新注入
+    s.messages = stripContextScaffold(s.messages);
+    if (s.file) await updateSessionMeta(s.file, { project: resolved });
+    sessionRuntimes.delete(s.id);
+    configuredRuntimes.delete(s.id);
+    return resolved;
+  }
   async function runtimeFor(s: WebSession): Promise<RunOptions> {
+    const sessionCwd = path.resolve(s.cwd || process.cwd());
     let ro = sessionRuntimes.get(s.id);
-    if (ro) return ro;
+    if (ro && path.resolve(ro.cwd ?? process.cwd()) === sessionCwd) return ro;
+    if (ro) { sessionRuntimes.delete(s.id); configuredRuntimes.delete(s.id); }
     if (s.config && Object.keys(s.config).length) {
       const existing = configuredRuntimes.get(s.id);
       if (existing) return existing;
       const pending = (async () => {
-        const sessionCtx = prepareRun({ ...overrides, ...s.config }, { allowMissingKey: true });
+        const { cwd: _cfgCwd, ...sessionOverrides } = s.config!;
+        const sessionCtx = prepareRun({ ...overrides, ...sessionOverrides }, { allowMissingKey: true, cwd: sessionCwd });
         // ConfigOverrides 是 CLI 参数形状，permission 等运行选项不能靠 loadConfig 展开。
         const sessionConfig = s.config!;
         for (const key of ['maxSteps', 'permission', 'reasoningEffort', 'showThinking', 'contextLimit', 'autoReview'] as const) {
@@ -351,7 +567,10 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         sessionCtx.runOpts.maxSteps = sessionCtx.cfg.maxSteps;
         sessionCtx.runOpts.showThinking = sessionCtx.cfg.showThinking;
         const out = new WebOutput(s.id, broadcast, pendingRegistry, () => sessionCtx.runOpts.showThinking ?? true, s.config?.model);
-        await attachRuntime(sessionCtx, out, { trust: runOpts.trusted !== false });
+        await attachRuntime(sessionCtx, out, { trust: isTrustedWorkspace(sessionCwd), cwd: sessionCwd });
+        sessionCtx.runOpts.cwd = sessionCwd;
+        if (sessionCtx.runOpts.context) sessionCtx.runOpts.context.cwd = sessionCwd;
+        sessionCtx.runOpts.onMcpNotify = runOpts.onMcpNotify;
         sessionCtx.runOpts.sessionPath = s.file ?? undefined;
         sessionCtx.runOpts.planMode = s.config?.planMode ?? false;
         if (s.config?.allowedTools) { const allowed = new Set(s.config.allowedTools); sessionCtx.runOpts.tools = sessionCtx.runOpts.tools.filter((t) => allowed.has(t.name)); }
@@ -363,12 +582,14 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       configuredRuntimes.set(s.id, pending);
       try { return await pending; } finally { configuredRuntimes.delete(s.id); }
     }
+    const baseOpts = await workspaceBaseRuntime(sessionCwd);
     const undo = new UndoStack();
     // 基础工具（静态 + delegate + ask/todo/webfetch/diagnose/skill）重包撤销快照；
     // MCP 工具无文件副作用，直接复用当前句柄构建
-    const baseWrapped = (runOpts.baseTools ?? []).map((t) => withUndoSnapshot(t, undo));
-    const mcpTools = buildMcpTools(runOpts.mcpHandles ?? []);
-    ro = Object.assign(Object.create(runOpts), {
+    const baseWrapped = (baseOpts.baseTools ?? []).map((t) => withUndoSnapshot(t, undo));
+    const mcpTools = buildMcpTools(baseOpts.mcpHandles ?? []);
+    ro = Object.assign(Object.create(baseOpts), {
+      cwd: sessionCwd,
       undoStack: undo,
       tools: [...baseWrapped, ...mcpTools],
       sessionPath: s.file ?? undefined,
@@ -376,6 +597,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       subagentStops: new Map(),
       subagentRegistry: undefined,
       backgroundResults: [],
+      ...(baseOpts.context ? { context: { ...baseOpts.context, cwd: sessionCwd } } : {}),
     }) as RunOptions;
     // 每会话独立安全闸：/permission 只切换该会话 clone 的 tier，不能改共享 base 闸门
     // 影响其它会话的子代理/任务（delegate 从 ToolContext.runOpts.safetyGate 读取）。
@@ -384,7 +606,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       audit: ro.auditLog ?? true,
       requestApproval: (req) => ro.requestApproval?.(req) ?? false,
       summarize: formatToolCall,
-      dangerousPatterns: cfg.dangerousPatterns,
+      dangerousPatterns: (baseOpts.cfg ?? cfg).dangerousPatterns,
       hooks: ro.hooks,
       autoReview: ro.autoReview,
     });
@@ -412,6 +634,11 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     if (Array.isArray(value.allowedTools) && value.allowedTools.length <= 256 && value.allowedTools.every((v) => typeof v === 'string' && v.length < 200)) out.allowedTools = value.allowedTools;
     if (value.outputSchema && typeof value.outputSchema === 'object' && !Array.isArray(value.outputSchema) && JSON.stringify(value.outputSchema).length <= 100000) out.outputSchema = value.outputSchema as Record<string, unknown>;
     if (Number.isSafeInteger(value.contextLimit) && Number(value.contextLimit) > 0) out.contextLimit = Number(value.contextLimit);
+    if (typeof value.cwd === 'string' && value.cwd.trim()) {
+      const resolved = path.resolve(value.cwd.trim());
+      if (!existsSync(resolved) || !statSync(resolved).isDirectory()) throw new Error('工作目录不存在或不是文件夹');
+      out.cwd = resolved;
+    }
     return out;
   }
 
@@ -426,6 +653,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         client: runOpts.modelRuntime?.client ?? ctx.client,
         model: runOpts.modelRuntime?.model ?? ctx.cfg.model,
         askUser: runOpts.askUser,
+        onNotify: (serverName, method, params) => { runOpts.onMcpNotify?.(serverName, method, params); },
       })
     );
 
@@ -546,12 +774,44 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     return parts;
   }
 
+  /** 从已持久化的用户 content 恢复附件（编辑/重新生成时保留原附件；主文本由编辑框单独提交） */
+  function attachmentsFromUserContent(content: ChatCompletionMessageParam['content']): WebAttachment[] {
+    if (!Array.isArray(content)) return [];
+    const out: WebAttachment[] = [];
+    for (const part of content as ChatCompletionContentPart[]) {
+      if (part.type === 'image_url' && part.image_url?.url?.startsWith('data:image/')) {
+        out.push({ kind: 'image', dataUrl: part.image_url.url });
+      } else if (part.type === 'text' && typeof part.text === 'string') {
+        const textPart = part.text;
+        const attach = /^【附件：([^\n】]+)】\n([\s\S]*)$/.exec(textPart);
+        if (attach) {
+          out.push({ kind: 'text', name: attach[1], content: attach[2] });
+          continue;
+        }
+        const binary = /^\[附件：(.+?)（二进制\/不支持，路径已提供，可用 read_file 读取）\]$/.exec(textPart);
+        if (binary) out.push({ kind: 'path', name: binary[1] });
+      }
+    }
+    return out;
+  }
+
   /** 发送消息 → 启动一轮 Agent 运行（后台执行，事件经 SSE 推送）。
    *  1.0 P0-2：并发安全——每会话一个运行句柄 + 原型链克隆的会话级 runOpts。 */
   async function sendMessage(
     sessionId: string,
     text: string,
-    o: { quiet?: boolean; attachments?: WebAttachment[]; shell?: boolean } = {}
+    o: {
+      quiet?: boolean;
+      attachments?: WebAttachment[];
+      shell?: boolean;
+      existingUser?: boolean;
+      /** 继续生成（DeepSeek chat-demo continueReply 对等）：前缀已在调用方从会话移除并截断 JSONL，
+       *  这里带前缀重发，loop 新流只产出续写并把前缀拼回同一条 assistant。 */
+      continueFrom?: { prefix: string; index: number; previous: ChatCompletionMessageParam };
+      /** 消息版本分支（DeepSeek chat-demo branches 对等）：edit=新建同级用户 Turn，
+       *  regenerate=为当前 Turn 新增回复版本并选中。调用方已把会话截断到对应前缀。 */
+      branch?: { type: 'edit'; targetTurnId: string } | { type: 'regenerate'; turnId: string };
+    } = {}
   ): Promise<{ error?: string }> {
     // /send 等跨会话排队目标可能尚未在内存（服务重启后）；按需从磁盘载入。
     const s = sessions.get(sessionId) ?? await ensureSession(sessionId).catch(() => null);
@@ -559,7 +819,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     const capErr = capacityError(sessionId);
     if (capErr) return { error: capErr };
     const atts = sanitizeAttachments(o.attachments);
-    if (!text.trim() && !atts.length) return { error: '消息为空' };
+    if (!o.existingUser && !o.continueFrom && !text.trim() && !atts.length) return { error: '消息为空' };
 
     const controller = new AbortController();
     const run: RunningRun = { sessionId, controller, interruptText: null };
@@ -595,17 +855,44 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       }
     };
 
+    // 消息版本分支（仅当该会话已启用分支树/正在做分支操作时维护；普通旧会话按需在首次编辑时迁移）
+    const branchTree = loadBranchTree(s);
+    let pendingBranch: { type: 'new' | 'edit' | 'regenerate' | 'continue'; turnId: string; replyStart: number } | null = null;
+    let branchChanged = false;
+
     const output = new WebOutput(sessionId, broadcast, pendingRegistry, () => ro.showThinking ?? true, ro.modelRuntime?.model);
     ro.onBackgroundResult = (r) => output.onBackgroundSubagentDone?.(r);
     ro.requestApproval = output.requestApproval.bind(output);
     ro.askUser = output.askUser.bind(output);
+    ro.askQuestions = output.askQuestions.bind(output);
+
+    // 继续生成（DeepSeek chat-demo 对等）：prefix 作为末尾 assistant 发给模型（loop 负责），
+    // 续写只输出增量；服务端累计增量，异常/取消且 loop 未落消息时把「前缀+已输出」恢复为一条回复。
+    let continuedText = '';
+    const continueBaseCount = o.continueFrom ? persistableMessages(s.messages).length : -1;
+    if (o.continueFrom) {
+      ro.continuePrefix = o.continueFrom.prefix;
+      ro.tools = []; // 续写为纯文本继续，不进入工具调用（chat-demo 含工具块的回复不允许续写）
+      const emitAnswer = output.onAnswer.bind(output);
+      output.onAnswer = (delta: string) => {
+        continuedText += delta;
+        emitAnswer(delta);
+      };
+    }
 
     // 广播运行状态（客户端据此按会话显示取消按钮 / 其它会话可继续发送）
     void broadcast('status', { ...(await buildStatus(ro)), sessionId });
+    if (o.continueFrom) {
+      broadcast('continue.start', {
+        sessionId,
+        messageIndex: o.continueFrom.index,
+        prefix: o.continueFrom.prefix,
+      });
+    }
 
-    // Hooks：UserPromptSubmit——hook 返回 updatedPrompt 可改写 prompt
+    // Hooks：UserPromptSubmit——hook 返回 updatedPrompt 可改写 prompt（重新生成沿用原问题，不重复触发）
     let prompt = text;
-    if (ro.hooks?.has('UserPromptSubmit')) {
+    if (!o.existingUser && !o.continueFrom && ro.hooks?.has('UserPromptSubmit')) {
       try {
         prompt = (await withCurrentOutput(output, () => ro.hooks!.userPromptSubmit(text))).prompt;
       } catch {
@@ -613,13 +900,47 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       }
     }
 
-    s.messages.push({ role: 'user', content: buildUserContent(o.shell ? `!${prompt}` : prompt, atts) });
-    if (!o.quiet) output.onUserMessage(o.shell ? `!${prompt}` : prompt); // 排队跨会话消息不在当前对话流回显
-    // 会话检查点（/rewind 数据源）：每轮用户消息提交后快照工作区修改文件（存盘，
-    // 附带 msgCount 供 chat/both 对话回滚）；失败静默不打扰对话
-    await createCheckpoint(s.file ?? undefined, prompt, process.cwd(), persistableMessages(s.messages).length).catch(() => null);
+    if (!o.existingUser && !o.continueFrom) {
+      s.messages.push({ role: 'user', content: buildUserContent(o.shell ? `!${prompt}` : prompt, atts) });
+      if (!o.quiet) output.onUserMessage(o.shell ? `!${prompt}` : prompt); // 排队跨会话消息不在当前对话流回显
+      // 会话检查点（/rewind 数据源）：每轮用户消息提交后快照工作区修改文件（存盘，
+      // 附带 msgCount 供 chat/both 对话回滚）；失败静默不打扰对话
+      await createCheckpoint(s.file ?? undefined, prompt, s.cwd, persistableMessages(s.messages).length).catch(() => null);
+    }
+
+    // 分支树挂载：记录本轮 Turn / 编辑新版本 / 重新生成目标（回复版本在运行结束 finalize 注册）
+    if (branchTree && !o.shell) {
+      if (o.continueFrom) {
+        const lastTurn = activeLastTurn(branchTree);
+        const lastEntry = lastTurn ? activePath(branchTree).entries.find((e) => e.turn.id === lastTurn.id) : undefined;
+        if (lastTurn) {
+          // 续写保留该轮回复中层工具消息（user 之后全部消息），仅替换末尾 assistant 前缀
+          pendingBranch = {
+            type: 'continue',
+            turnId: lastTurn.id,
+            replyStart: lastEntry ? lastEntry.userIndex + 1 : persistableMessages(s.messages).length,
+          };
+        }
+      } else if (o.branch?.type === 'edit') {
+        const userMsg = s.messages[s.messages.length - 1]!;
+        const newTurnId = createEditedTurn(branchTree, o.branch.targetTurnId, userMsg);
+        if (newTurnId) {
+          pendingBranch = { type: 'edit', turnId: newTurnId, replyStart: persistableMessages(s.messages).length };
+          await saveBranchTree(s, branchTree);
+        }
+      } else if (o.branch?.type === 'regenerate') {
+        pendingBranch = { type: 'regenerate', turnId: o.branch.turnId, replyStart: persistableMessages(s.messages).length };
+      } else if (!o.existingUser) {
+        const userMsg = s.messages[s.messages.length - 1]!;
+        const newTurnId = appendTurn(branchTree, userMsg);
+        pendingBranch = { type: 'new', turnId: newTurnId, replyStart: persistableMessages(s.messages).length };
+        await saveBranchTree(s, branchTree);
+      }
+    }
 
     // 后台运行：事件流经 broadcast 推给客户端，REST 路由立即返回 202
+    // 模型流内建议标题（DeepSeek message_delta.title）：首轮空标题会话直接落盘并广播
+    if (!o.shell) ro.onSuggestedTitle = (title) => { applySuggestedTitle(s, title); };
     void withCurrentOutput(output, async () => {
       const client = ro.modelRuntime!.client;
       const model = ro.modelRuntime!.model;
@@ -635,6 +956,15 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         failureReason = 'error';
         output.onRequestFailed(err);
       } finally {
+        // 继续生成异常/取消且 loop 未追加 assistant（半截不入上下文）：恢复原回复；
+        // 已流出部分续写则把「前缀+续写」作为一条 assistant 回复保留（与 DeepSeek 行为一致）
+        if (o.continueFrom && persistableMessages(s.messages).length === continueBaseCount) {
+          const previous = o.continueFrom.previous as unknown as Record<string, unknown>;
+          const restored = continuedText
+            ? { ...previous, content: o.continueFrom.prefix + continuedText }
+            : previous;
+          s.messages.push(restored as unknown as ChatCompletionMessageParam);
+        }
         // 持久化本轮新增消息（可落盘过滤脚手架 system；摘要压缩后头部被替换 → 重置增量起点）
         const persistable = persistableMessages(s.messages);
         if (s.persisted > persistable.length) s.persisted = 0;
@@ -642,6 +972,23 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           await appendSessionMessages(s.file, persistable.slice(s.persisted)).catch(() => {});
         }
         s.persisted = persistable.length;
+        // 分支树收尾：新回复注册为版本并选中；继续生成替换当前版本内容；
+        // 重新生成失败/取消且无新回复时沿旧选中版本恢复会话（旧回答不丢）。
+        if (pendingBranch && branchTree) {
+          const allPersist = persistableMessages(s.messages);
+          if (pendingBranch.type === 'continue') {
+            replaceSelectedReply(branchTree, pendingBranch.turnId, allPersist.slice(pendingBranch.replyStart));
+          } else {
+            const replyMsgs = allPersist.slice(pendingBranch.replyStart);
+            if (pendingBranch.type === 'regenerate' && replyMsgs.length === 0) {
+              await applyTreeToSession(s, branchTree);
+            } else if (replyMsgs.length > 0) {
+              finalizeReply(branchTree, pendingBranch.turnId, replyMsgs);
+            }
+          }
+          await saveBranchTree(s, branchTree);
+          branchChanged = true;
+        }
         if (ro.events) await ro.events.flush().catch(() => {});
         if (s.file) await finalizeSession(s.file).catch(() => {});
 
@@ -652,9 +999,11 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         runs.delete(sessionId);
         cancelPending(sessionId);
         broadcast('run.end', { sessionId, reason });
+        if (branchChanged) broadcast('branch.changed', { sessionId });
         void broadcast('status', { ...(await buildStatus(ro)), sessionId });
         // 空闲容量：消费排队跨会话消息 / 收件箱任务
         void drainQueuedSends();
+        if (reason === 'completed') queueMicrotask(() => { void drainInbox(sessionId); });
       }
     });
 
@@ -680,7 +1029,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     let result: string;
     if (ro.abortSignal?.aborted) result = '已取消';
     else if (!decision.allow) result = `已拦截：${decision.reason ?? '权限限制'}`;
-    else result = await tool.execute(input, { cwd: process.cwd(), sessionPath: s.file ?? undefined, toolSeq: 0,
+    else result = await tool.execute(input, { cwd: s.cwd, sessionPath: s.file ?? undefined, toolSeq: 0,
       onCommandOutput: (line, isError) => { if (!ro.abortSignal?.aborted) output.onCommandOutput(line, isError, 0); } });
     const ok = !/^(错误|执行失败|已拦截|已取消)/.test(result);
     s.messages.push({ role: 'assistant', content: null, tool_calls: [{ id: callId, type: 'function', function: { name: tool.name, arguments: JSON.stringify(input) } }] }, { role: 'tool', tool_call_id: callId, content: result });
@@ -836,12 +1185,13 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
   async function runSlashCommand(
     cmd: string,
     s: WebSession | null,
-  ): Promise<{ lines: string[] }> {
+  ): Promise<{ lines: string[]; prompt?: string }> {
     const commandOptions = s ? await runtimeFor(s) : runOpts;
     const lines: string[] = [];
     const client = commandOptions.modelRuntime?.client;
     const model = commandOptions.modelRuntime?.model ?? cfg.model;
     const messages = s?.messages ?? [];
+    const commandCwd = s ? path.resolve(s.cwd) : process.cwd();
 
     const add = (t: string) => lines.push(t);
 
@@ -857,6 +1207,8 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       if (!s) { add('（无当前会话）'); return { lines }; }
       // 磁盘同步重写为仅 meta：否则重启或其它终端读文件会“复活”已清上下文/旧轨迹。
       if (s.file) await replaceSessionMessages(s.file, []).catch(() => false);
+      await resetBranchTree(s);
+      await saveInbox(s, []).catch(() => {});
       s.messages.length = 0;
       s.persisted = 0;
       commandOptions.hooks?.resetSessionStart();
@@ -1115,7 +1467,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       return { lines };
     }
     if (cmd === '/export') {
-      const file = exportSession(messages, process.cwd());
+      const file = exportSession(messages, commandCwd);
       add(file ? `已导出会话 → ${file}（${messages.length} 条消息）` : '导出失败（无法写入 .omni/ 目录）');
       return { lines };
     }
@@ -1126,7 +1478,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       const stat = /(?:^|\s)--stat(?=\s|$)/.test(arg);
       const full = /(?:^|\s)--full(?=\s|$)/.test(arg);
       add('正在收集 git diff…');
-      const d = await collectDiff({ stat, full, includeUntracked: true });
+      const d = await collectDiff({ stat, full, includeUntracked: true, cwd: commandCwd });
       if (!d.ok) add(`无法获取 git diff：${d.output.slice(0, 200)}`);
       else if (d.output === '（无改动）') add('工作区没有未提交的改动');
       else if (stat) {
@@ -1145,7 +1497,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       // /rewind 三模式：无参列出；<N> 预览；<N> --code|--chat|--both [--yes] 执行
       const arg = cmd.slice('/rewind'.length).trim();
       const sessionFile = s?.file ?? undefined;
-      const cps = await loadCheckpoints(sessionFile);
+      const cps = await loadCheckpoints(sessionFile, commandCwd);
       if (!arg) {
         if (cps.length === 0) {
           add('暂无检查点——对话轮次会自动打点（每轮用户消息提交时快照工作区修改文件）');
@@ -1168,7 +1520,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         add(`/rewind <序号>：序号须为已有检查点（${cps.map((c) => c.index).join('、') || '无'}）`);
         return { lines };
       }
-      const target = await loadCheckpoint(sessionFile, parsed.index);
+      const target = await loadCheckpoint(sessionFile, parsed.index, commandCwd);
       if (!target) return { lines };
       if ((parsed.mode === 'chat' || parsed.mode === 'both') && typeof target.msgCount !== 'number') {
         add(`检查点 #${parsed.index} 无对话快照（旧版打点），仅支持 --code 回滚文件`);
@@ -1371,7 +1723,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       const arg = cmd.slice('/session'.length).trim();
       const isAll = arg === 'all' || arg === 'list';
       if (!arg || isAll) {
-        const list = await listSessions(isAll ? undefined : process.cwd());
+        const list = await listSessions(isAll ? undefined : commandCwd);
         if (list.length === 0) { add(isAll ? '没有已保存的会话' : '当前目录没有历史会话'); }
         else { add(isAll ? `已保存 ${list.length} 个会话：` : `当前目录 ${list.length} 个会话：`); for (const x of list.slice(0, 20)) add(`· ${x.id} — ${x.title || '（无标题）'}（${x.messages} 条）`); }
       } else {
@@ -1405,7 +1757,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       // 会话文件优先取当前 Web 会话（s.file），回退全局 commandOptions.sessionPath（CLI 兼容）
       const srcFile = s?.file ?? commandOptions.sessionPath;
       if (!srcFile) { add('当前会话未落盘（无法 fork）'); return { lines }; }
-      const forkFile = await forkSession(srcFile, n, process.cwd(), model);
+      const forkFile = await forkSession(srcFile, n, commandCwd, model);
       if (forkFile) {
         // 与 REST fork 端点对齐：广播 session.created，侧栏即时出现新会话
         const newId = sessionIdFromPath(forkFile);
@@ -1428,16 +1780,22 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       const currentId = s ? s.id : '';
       const target = cands.find((c) => c.id !== currentId);
       if (!target) { add(`会话「${m2[1]}」不存在（或即当前会话）`); return { lines }; }
-      queuedSends.push({ targetId: target.id, text: m2[2].trim() });
-      add(`已排队：向会话 ${target.id} 发送「${m2[2].trim().slice(0, 50)}」（空闲/当前任务结束后自动执行，结果写入目标会话）。`);
-      // 空闲时立即调度执行（不再等到下一次 run.end 才 drain）。
-      void drainQueuedSends();
+      // 持久队列（OpenCode input_inbox 对等）：/send 写入目标会话 inbox 侧车，重启不丢；
+      // 目标会话空闲时立即出队启动，运行中则在当前轮完成后自动投递。
+      let targetSession: WebSession;
+      try { targetSession = await ensureSession(target.id); } catch { add(`会话「${target.id}」无法载入`); return { lines }; }
+      const box = await hydrateInbox(targetSession);
+      box.push({ id: newInboxId(), sessionId: target.id, text: m2[2].trim(), mode: 'queue', createdAt: Date.now(), source: 'send' });
+      await saveInbox(targetSession, box);
+      emitInbox(target.id, box);
+      add(`已排队：向会话 ${target.id} 发送「${m2[2].trim().slice(0, 50)}」（持久队列，空闲/当前任务结束后自动执行，结果写入目标会话）。`);
+      if (!runs.has(target.id)) queueMicrotask(() => { void drainInbox(target.id); });
       return { lines };
     }
 
     if (cmd === '/memory-apply' || cmd.startsWith('/memory-apply ')) {
       // /memory-apply：应用待提交的项目记忆片段（.omni/memory-pending.md → 项目根 AGENTS.md）
-      const res = await applyProjectMemoryPending(process.cwd());
+      const res = await applyProjectMemoryPending(commandCwd);
       add(res.message);
       return { lines };
     }
@@ -1582,7 +1940,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       if (messages.length < before) {
         // 压缩结果落盘，否则重启后旧消息全部复活且可能与新消息重复。
         if (s?.file) await replaceSessionMessages(s.file, messages).catch(() => false);
-        if (s) s.persisted = persistableMessages(messages).length;
+        if (s) { s.persisted = persistableMessages(messages).length; await resetBranchTree(s); }
         add(`已压缩 ${before - messages.length} 条旧消息为摘要。`);
       } else {
         add('上下文还很短，无需压缩。');
@@ -1619,9 +1977,9 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
 
     if (cmd === '/review') {
       add('正在收集改动并运行 typecheck…');
-      const checkCmd = detectCheckCommand();
-      const check = checkCmd ? { command: checkCmd, output: (await captureCommand(checkCmd, 120_000)).output } : { command: null, output: '（无脚本）' };
-      const diff = await collectDiff();
+      const checkCmd = detectCheckCommand(commandCwd);
+      const check = checkCmd ? { command: checkCmd, output: (await captureCommand(checkCmd, 120_000, commandCwd)).output } : { command: null, output: '（无脚本）' };
+      const diff = await collectDiff({ cwd: commandCwd });
       if (!diff.ok) { add(`无法获取 git diff：${diff.output.slice(0, 200)}`); return { lines }; }
       if (diff.output === '（无改动）') { add('工作区没有改动可审查。'); return { lines }; }
       add(`typecheck：${check.output === '（无输出）' ? '通过' : check.output.split('\n').slice(0, 3).join(' · ')}`);
@@ -1640,7 +1998,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         const res = await writeGlobalAgentsFile(content);
         add(res.ok ? `已生成全局记忆 ${res.path}` : `已存在 ${res.path}，/init --global 不覆盖。`);
       } else {
-        const root = findProjectRoot(process.cwd());
+        const root = findProjectRoot(commandCwd);
         add(`正在扫描项目并生成 AGENTS.md（项目根：${root}）…`);
         const content = await generateAgentsFile(client, model, root);
         if (!content) { add('生成失败（网络/API 问题），请重试。'); return { lines }; }
@@ -1689,7 +2047,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       const feature = cmd.slice('/spec'.length).trim();
       if (!feature) { add('用法：/spec <功能特性>'); return { lines }; }
       const { generateSpec } = await import('../agent/spec.js');
-      const r = await generateSpec(client, model, feature, process.cwd(), commandOptions.todoList);
+      const r = await generateSpec(client, model, feature, commandCwd, commandOptions.todoList);
       add(r.message);
       return { lines };
     }
@@ -1856,9 +2214,123 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       return { lines };
     }
 
+    // 自定义命令（OpenCode ConfigCommand / Codex reusable prompts）：Markdown / config / 可执行插件
+    {
+      const raw = cmd.slice(1).trim();
+      const name = raw.split(/\s+/, 1)[0] ?? '';
+      const rawArgs = raw.slice(name.length).trim();
+      if (name) {
+        const customCfg = commandOptions.cfg ?? cfg;
+        const customTrusted = commandOptions.trusted !== false;
+        const loaded = await loadCustomCommands(commandCwd, customCfg, { plugins: customTrusted ? (customCfg.plugins ?? []) : [] });
+        const custom = loaded.commands.find((c) => c.name === name);
+        if (custom) {
+          const res = await executeCustomCommand(custom, rawArgs, { cwd: commandCwd, sessionId: s?.id, allowShell: customTrusted });
+          if (res.error) {
+            add(`自定义命令 /${name} 失败：${res.error}`);
+            return { lines };
+          }
+          if (res.output) add(res.output);
+          if (res.prompt) {
+            if (!s) {
+              add(`自定义命令 /${name} 需要活动会话才能发送 prompt（请先新建/选择会话）`);
+              return { lines };
+            }
+            return { lines, prompt: res.prompt };
+          }
+          if (!res.output) add(`已执行自定义命令 /${name}`);
+          return { lines };
+        }
+      }
+    }
     add(`未知命令「${cmd}」。/settings help 查看可用命令。`);
     return { lines };
   }
+
+  // Automation code action Safety 配置/审批上下文：权限档位读取运行时 runOpts.permission（/permission 切换即时生效）；
+  // 需要审批时经 pendingRegistry 推送 Web 审批卡（支持允许/本会话记住/拒绝并说明，SSE + 轮询恢复）
+  const automationCodeConfig = () => ({
+    ...(runOpts.cfg ?? {}),
+    permission: runOpts.permission ?? runOpts.cfg?.permission,
+    auditLog: runOpts.cfg?.auditLog,
+    dangerousPatterns: runOpts.cfg?.dangerousPatterns,
+  });
+  // Automation code action 审批等待超时（防止无客户端响应时挂死；OMNI_AUTOMATION_APPROVAL_TIMEOUT_MS 可覆盖）
+  const automationApprovalTimeoutMs = (): number => {
+    const raw = Number(process.env.OMNI_AUTOMATION_APPROVAL_TIMEOUT_MS ?? '');
+    return Number.isFinite(raw) && raw > 0 ? Math.min(raw, 24 * 60 * 60 * 1000) : 120_000;
+  };
+  /** Automation 执行器：prompt 投递到目标/创建会话（运行中入持久队列，空闲直接启动）；shell 在 directory 执行 */
+  const automationExecutor: AutomationExecutor = {
+    prompt: async (action, record) => {
+      const targetSid = action.to?.session || record.sessionId;
+      if (!targetSid) return { outcome: 'failed', output: 'prompt automation 没有目标会话（创建时请带 sessionId 或 action.to.session）' };
+      const target = sessions.get(targetSid) ?? await ensureSession(targetSid).catch(() => null);
+      if (!target) return { outcome: 'failed', output: `目标会话不存在：${targetSid}` };
+      if (runs.has(targetSid)) {
+        const box = await hydrateInbox(target);
+        box.push({ id: newInboxId(), sessionId: targetSid, text: action.prompt, mode: 'queue', createdAt: Date.now(), source: 'automation' });
+        await saveInbox(target, box);
+        emitInbox(targetSid, box);
+        return { outcome: 'fired', output: `queued to ${targetSid}` };
+      }
+      const res = await sendMessage(targetSid, action.prompt, {});
+      return res.error ? { outcome: 'failed', output: res.error } : { outcome: 'fired', output: `sent to ${targetSid}` };
+    },
+    shell: (action, record) => runShellAutomationAction(action, record),
+    codeGateConfig: automationCodeConfig,
+    codeApproval: (req, record) => pendingRegistry.addApproval(
+      record?.sessionId || `automation:${record?.id ?? 'run'}`,
+      req,
+      { timeoutMs: automationApprovalTimeoutMs() }
+    ),
+    codeMcpTools: createMcpCodeToolInvoker(() => runOpts.mcpHandles ?? []),
+  };
+  // MCP 通知 → automations event trigger 自动订阅（attachRuntime 的 onNotify 闭包动态读取本钩子）
+  runOpts.onMcpNotify = (serverName, method, params) => {
+    void handleMcpAutomationNotification(serverName, method, params, automationExecutor)
+      .then((ran) => { if (ran.length > 0) broadcast('automations.updated', { ran: ran.map((r) => r.id) }); })
+      .catch(() => {});
+  };
+  // MCP Events（SEP-3415）轮询桥接：active event 自动化按游标拉取 mock/MCP 服务器事件（3s 下限）
+  const announceMcpGap = (info: { server: string; event: string; cursor: string | null; source?: 'poll' | 'push' }): void => {
+    const text = `MCP 事件流出现缺口：${info.server}/${info.event}（可能丢失事件）`;
+    const key = `mcp-gap:${info.server}:${info.event}:${info.cursor ?? '-'}`;
+    const res = pushWebNotificationRecord({
+      category: 'info',
+      text,
+      notifKey: 'notif.mcpGap',
+      notifParams: { server: info.server, event: info.event },
+      key,
+    });
+    if (res.created) {
+      emitEvent('notifications.updated', {
+        notifications: listWebNotifications(),
+        id: res.notification.id,
+        reason: 'mcp.gap',
+      });
+    }
+    emitEvent('mcp.gap', {
+      server: info.server,
+      event: info.event,
+      cursor: info.cursor,
+      source: info.source ?? 'poll',
+      truncated: true,
+      text,
+    });
+  };
+  const mcpEventPoller = createMcpEventPoller(() => runOpts.mcpHandles ?? [], automationExecutor, {
+    onRun: (ran) => { if (ran.length > 0) broadcast('automations.updated', { ran: ran.map((r) => r.id) }); },
+    onActive: (info) => { if (info.truncated) announceMcpGap(info); },
+  });
+  const stopMcpEventPoller = mcpEventPoller.start();
+  // 调度器：每 2s 检查到期 automation（unref 不阻止进程退出；handleExit 清理）
+  const automationTimer = setInterval(() => {
+    void tickAutomations(automationExecutor)
+      .then((ran) => { if (ran.length > 0) broadcast('automations.updated', { ran: ran.map((r) => r.id) }); })
+      .catch(() => {});
+  }, 2000);
+  automationTimer.unref?.();
 
   async function createWebSession(resumeId?: string, config?: SessionConfig): Promise<WebSession> {
     if (resumeId) {
@@ -1866,16 +2338,20 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       if (!file) throw new Error('会话不存在');
       const loaded = await loadSession(file);
       if (!loaded) throw new Error('会话文件损坏，无法恢复');
-      assertSessionWorkspace(loaded.meta.project);
+      const restoredCwd = path.resolve(loaded.meta.project || process.cwd());
+      assertSessionWorkspace(restoredCwd);
+      if (config?.cwd) assertSessionWorkspace(config.cwd);
       const existing = sessions.get(loaded.meta.id);
       if (existing) {
         if (config && !runs.has(existing.id)) { existing.config = config; sessionRuntimes.delete(existing.id); }
+        if (config?.cwd) await bindSessionWorkspace(existing, config.cwd);
         return existing;
       }
       const ws: WebSession = {
         id: loaded.meta.id,
         config,
         file,
+        cwd: restoredCwd,
         messages: [...loaded.messages],
         persisted: persistableMessages(loaded.messages).length,
         title: loaded.meta.title ?? '',
@@ -1883,28 +2359,20 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         updated: loaded.meta.updated,
       };
       sessions.set(ws.id, ws);
+      if (config?.cwd) await bindSessionWorkspace(ws, config.cwd);
       broadcast('session.created', { id: ws.id, title: ws.title });
       return ws;
     }
-    const file = config?.ephemeral ? null : await createSession({ project: process.cwd(), model: config?.model ?? runOpts.modelRuntime?.model ?? cfg.model });
+    const cwd = path.resolve(config?.cwd ?? process.cwd());
+    assertSessionWorkspace(cwd);
+    const file = config?.ephemeral ? null : await createSession({ project: cwd, model: config?.model ?? runOpts.modelRuntime?.model ?? cfg.model });
     if (!file && !config?.ephemeral) throw new Error('创建会话失败（无法写入会话目录）');
     const id = file ? sessionIdFromPath(file) : `ephemeral-${randomUUID()}`;
     const now = Date.now();
-    const ws: WebSession = { id, file, config, messages: [], persisted: 0, title: '', created: now, updated: now };
+    const ws: WebSession = { id, file, config, cwd, messages: [], persisted: 0, title: '', created: now, updated: now };
     sessions.set(id, ws);
-    broadcast('session.created', { id, title: '' });
+    broadcast('session.created', { id, title: '', cwd });
     return ws;
-  }
-
-  /** 会话消息 → Markdown（/export 与下载端点共用；脚手架 system 不导出，与 report.exportSession 同语义） */
-  function exportMarkdownOf(messages: ChatCompletionMessageParam[], title: string): string {
-    const lines: string[] = [`# ${title}`, '', `> 导出自 Omni Web · ${new Date().toLocaleString('zh-CN')}`, ''];
-    for (const m of messages.filter(isPersistable)) {
-      const who = m.role === 'user' ? '👤 用户' : m.role === 'assistant' ? '🤖 助手' : m.role === 'tool' ? '🔧 工具结果' : '⚙️ 系统';
-      const content = typeof m.content === 'string' ? m.content : JSON.stringify(m.content ?? '');
-      lines.push(`### ${who}`, '', content, '');
-    }
-    return lines.join('\n');
   }
 
   /** 无标题会话的展示兜底：取首条用户消息前 30 字符作缩略标题（不落盘） */
@@ -1941,7 +2409,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         messages: live ? live.messages.length : s.messages,
         created: s.created,
         updated: live ? live.updated : s.updated,
-        project: s.project,
+        project: live?.cwd ?? s.project,
         ...(s.pinned ? { pinned: true } : {}),
         ...(s.archived ? { archived: true } : {}),
       });
@@ -1950,7 +2418,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     for (const s of sessions.values()) {
       if (s.config?.ephemeral) continue;
       if (!out.some((o) => o.id === s.id)) {
-        out.push({ id: s.id, title: s.title, messages: s.messages.length, created: s.created, updated: s.updated, project: process.cwd() });
+        out.push({ id: s.id, title: s.title, messages: s.messages.length, created: s.created, updated: s.updated, project: s.cwd });
       }
     }
     return out.sort((a, b) => {
@@ -1961,11 +2429,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     });
   }
 
-  function assertSessionWorkspace(project: string): void {
-    if (path.resolve(project) !== path.resolve(process.cwd())) throw new Error('该会话属于其它工作区，请先切换工作区');
-  }
-
-  /** 按需取会话（内存没有时从磁盘加载——服务重启后历史会话只在磁盘上） */
+  /** 按需取会话（内存没有时从磁盘加载——服务重启后历史会话只在磁盘上；会话按 meta.project 独立绑定 cwd） */
   async function ensureSession(sessionId: string): Promise<WebSession> {
     const existing = sessions.get(sessionId);
     if (existing) return existing;
@@ -1973,10 +2437,12 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     if (!file) throw new NotFoundError(`会话不存在：${sessionId}`);
     const loaded = await loadSession(file);
     if (!loaded) throw new NotFoundError('会话文件损坏，无法读取');
-    assertSessionWorkspace(loaded.meta.project);
+    const restoredCwd = path.resolve(loaded.meta.project || process.cwd());
+    assertSessionWorkspace(restoredCwd);
     const ws: WebSession = {
       id: loaded.meta.id,
       file,
+      cwd: restoredCwd,
       messages: [...loaded.messages],
       persisted: persistableMessages(loaded.messages).length,
       title: loaded.meta.title ?? '',
@@ -1984,17 +2450,33 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       updated: loaded.meta.updated,
     };
     sessions.set(ws.id, ws);
+    // 重启后唤醒持久 inbox（OpenCode wake_on_restart 对等）：加载侧车，若有待投递且会话空闲则自动出队
+    void hydrateInbox(ws).then((items) => {
+      if (items.length > 0) queueMicrotask(() => { void drainInbox(ws.id); });
+    });
     return ws;
   }
 
   /** 取会话消息（过滤脚手架 system；供客户端刷历史/重连恢复） */
   async function sessionMessages(
     sessionId: string
-  ): Promise<{ meta: { title: string | null } | null; messages: ChatCompletionMessageParam[]; writeDiffs: Record<string, { path: string; original: string | null }> }> {
+  ): Promise<{ meta: { title: string | null; cwd?: string } | null; messages: ChatCompletionMessageParam[]; writeDiffs: Record<string, { path: string; original: string | null }> }> {
     const s = await ensureSession(sessionId);
     // write_file 改前落盘（历史 diff 左半按 callId 挂接；读失败降级为空）
     const writeDiffs = s.file ? await loadWriteDiffs(s.file).catch(() => ({})) : {};
-    return { meta: { title: s.title || null }, messages: s.messages.filter(isPersistable), writeDiffs };
+    const filtered = s.messages.filter(isPersistable);
+    const tree = loadBranchTree(s);
+    let messages: ChatCompletionMessageParam[] = filtered;
+    if (tree) {
+      const annotations = annotateBranchMessages(tree);
+      if (annotations.size > 0 && activePath(tree).messages.length === filtered.length) {
+        messages = filtered.map((m, i) => {
+          const info = annotations.get(i);
+          return info ? ({ ...m, _branch: info } as unknown as ChatCompletionMessageParam) : m;
+        });
+      }
+    }
+    return { meta: { title: s.title || null, cwd: s.cwd }, messages, writeDiffs };
   }
 
   /** 404 语义错误（路由 catch 区分 404 与 400） */
@@ -2287,7 +2769,9 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       if (p === '/api/files' && req.method === 'GET') {
         const url = new URL(req.url || '', 'http://localhost');
         const query = url.searchParams.get('q') || '';
-        const cwd = process.cwd();
+        const sidQ = url.searchParams.get('sessionId');
+        const sQ = sidQ ? await ensureSession(sidQ).catch(() => null) : null;
+        const cwd = sQ?.cwd ?? process.cwd();
         const NOISE_DIRS = new Set(['node_modules', '.git', 'dist', '__pycache__', '.next', '.cache', 'build', '.turbo', 'coverage']);
         const isHidden = (n: string) => n.startsWith('.') && !query.startsWith('.');
         const results: { name: string; path: string; isDir: boolean }[] = [];
@@ -2330,16 +2814,256 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         return;
       }
 
+      // 历史 ZIP 导出（DeepSeek chat-demo exportHistory 对等：全部会话 → 兼容格式 v3 ZIP）
+      if (p === '/api/history/export' && req.method === 'GET') {
+        const infos = await listSessions();
+        const data: Array<{ meta: SessionMeta; messages: ChatCompletionMessageParam[]; branches?: unknown }> = [];
+        for (const info of infos) {
+          const loaded = await loadSession(info.path);
+          if (!loaded) continue;
+          let branches: unknown;
+          const treeFile = `${info.path}.branches.json`;
+          if (existsSync(treeFile)) {
+            try {
+              const parsed = parseBranchTree(readFileSync(treeFile, 'utf8'));
+              if (parsed) branches = parsed;
+            } catch { /* 损坏侧车忽略 */ }
+          }
+          data.push({ meta: loaded.meta, messages: persistableMessages(loaded.messages), ...(branches !== undefined ? { branches } : {}) });
+        }
+        const zip = exportHistoryArchive(data);
+        const day = new Date().toISOString().slice(0, 10);
+        res.writeHead(200, {
+          'content-type': 'application/zip',
+          'content-disposition': `attachment; filename="omni_data-${day}.zip"`,
+          'content-length': String(zip.length),
+          'cache-control': 'no-store',
+        });
+        res.end(zip);
+        return;
+      }
+      // 历史 ZIP 导入（DeepSeek chat-demo importHistory 对等）：先完整解析校验，成功才替换全部会话；
+      // 运行中拒绝导入，避免覆盖正在写入的会话文件。
+      if (p === '/api/history/import' && req.method === 'POST') {
+        if (runs.size > 0) {
+          json(res, 409, { error: '有会话正在运行，请等待完成或取消后再导入' });
+          return;
+        }
+        const raw = await readRawBody(req);
+        const imported = importHistoryArchive(raw, {
+          project: process.cwd(),
+          model: runOpts.modelRuntime?.model ?? cfg.model ?? 'unknown',
+        });
+        const dir = sessionsDir();
+        await mkdir(dir, { recursive: true });
+        const before = await listSessions();
+        const writes = imported.map((s) => ({
+          meta: s.meta,
+          file: path.join(dir, `${s.meta.id}.jsonl`),
+          content: sessionJsonl(s.meta, s.messages),
+          branches: s.branches,
+        }));
+        const existingFiles = (await readdir(dir)).filter((f) => f.endsWith('.jsonl') || f.endsWith('.jsonl.branches.json') || f.endsWith('.jsonl.inbox.jsonl'));
+        for (const f of existingFiles) await rm(path.join(dir, f), { force: true });
+        for (const w of writes) {
+          await writeFile(w.file, w.content, 'utf8');
+          if (w.branches !== undefined) await writeFile(`${w.file}.branches.json`, JSON.stringify(w.branches), 'utf8').catch(() => {});
+        }
+        for (const old of before) broadcast('session.deleted', { sessionId: old.id });
+        sessions.clear();
+        sessionRuntimes.clear();
+        branchTrees.clear();
+        sessionInboxes.clear();
+        for (const w of writes) broadcast('session.created', { id: w.meta.id, title: w.meta.title ?? '' });
+        json(res, 200, { ok: true, imported: writes.length });
+        return;
+      }
+
+      // Service重启后未打开过的会话：/send 排队投递需要 ensureSession 唤醒持久 inbox（OpenCode wake on restart 对等）
       if (p === '/api/sessions' && req.method === 'GET') {
         json(res, 200, await listWebSessions());
         return;
       }
 
+      /* ---------------- 服务端通知存储（通知中心跨客户端同步） ---------------- */
+      if (p === '/api/notifications' && req.method === 'GET') {
+        // 先同步其它工作区 worker 写入的落盘通知（无变化为无操作）
+        if (syncWebNotificationsFromDisk()) {
+          broadcast('notifications.updated', { notifications: listWebNotifications(), reason: 'sync' });
+        }
+        json(res, 200, { notifications: listWebNotifications() });
+        return;
+      }
+      if (p === '/api/notifications' && req.method === 'POST') {
+        const body = await readBody(req);
+        const text = typeof body.text === 'string' ? body.text.trim() : '';
+        if (!text) { json(res, 400, { error: '通知内容不能为空' }); return; }
+        const result = pushWebNotificationRecord({
+          category: body.category,
+          sessionId: typeof body.sessionId === 'string' ? body.sessionId : null,
+          sessionTitle: typeof body.sessionTitle === 'string' ? body.sessionTitle : undefined,
+          text,
+          ts: typeof body.ts === 'number' && Number.isFinite(body.ts) ? body.ts : undefined,
+          read: body.read === true,
+          refId: typeof body.refId === 'string' ? body.refId : undefined,
+          key: typeof body.key === 'string' ? body.key : undefined,
+          notifKey: typeof body.notifKey === 'string' ? body.notifKey : undefined,
+          notifParams: body.notifParams,
+        });
+        if (result.created || result.changed) {
+          broadcast('notifications.updated', { notifications: listWebNotifications(), id: result.notification.id, reason: 'push' });
+        }
+        json(res, result.created ? 201 : 200, {
+          ok: true, created: result.created, changed: result.changed,
+          notification: result.notification, notifications: listWebNotifications(),
+        });
+        return;
+      }
+      if (p === '/api/notifications/read' && req.method === 'POST') {
+        const body = await readBody(req);
+        const filter = {
+          ...(Number.isFinite(body.id) ? { id: Number(body.id) } : {}),
+          ...(typeof body.key === 'string' && body.key ? { key: body.key } : {}),
+          ...(typeof body.refId === 'string' && body.refId ? { refId: body.refId } : {}),
+          ...(typeof body.sessionId === 'string' && body.sessionId ? { sessionId: body.sessionId } : {}),
+          ...(body.all === true ? { all: true } : {}),
+        };
+        if (Object.keys(filter).length === 0) { json(res, 400, { error: '缺少 id/key/refId/sessionId/all' }); return; }
+        const changed = markWebNotificationsRead(filter);
+        if (changed > 0) broadcast('notifications.updated', { notifications: listWebNotifications(), reason: 'read' });
+        json(res, 200, { ok: true, changed, notifications: listWebNotifications() });
+        return;
+      }
+      if (p === '/api/notifications/clear-read' && req.method === 'POST') {
+        const removed = clearReadWebNotifications();
+        if (removed > 0) broadcast('notifications.updated', { notifications: listWebNotifications(), reason: 'clear-read' });
+        json(res, 200, { ok: true, removed, notifications: listWebNotifications() });
+        return;
+      }
+
+      /* ---------------- Prompt Stash（OpenCode prompt/stash.tsx 对等） ---------------- */
+      if (p === '/api/stash' && req.method === 'GET') {
+        const entries = await readPromptStash(promptStashPath());
+        json(res, 200, { items: entries.slice().reverse() });
+        return;
+      }
+      if (p === '/api/stash' && req.method === 'POST') {
+        const body = await readBody(req);
+        const text = typeof body.text === 'string' ? body.text : '';
+        if (!text.trim()) { json(res, 400, { error: '暂存内容为空' }); return; }
+        const r = await pushPromptStash(text, { source: typeof body.source === 'string' ? body.source : undefined });
+        json(res, 201, { entry: r.entry, items: r.entries.slice().reverse() });
+        return;
+      }
+      if (p === '/api/stash/pop' && req.method === 'POST') {
+        const r = await popPromptStash(promptStashPath());
+        json(res, 200, { item: r.entry, items: r.entries.slice().reverse() });
+        return;
+      }
+      const stashIdMatch = /^\/api\/stash\/([^/]+)$/.exec(p);
+      if (stashIdMatch && req.method === 'DELETE') {
+        const r = await removePromptStash(decodeURIComponent(stashIdMatch[1]!), promptStashPath());
+        if (!r.entry) { json(res, 404, { error: 'Stash 项不存在' }); return; }
+        json(res, 200, { item: r.entry, items: r.entries.slice().reverse() });
+        return;
+      }
+
+      /* ---------------- 服务端持久输入队列（OpenCode session/input_inbox 对等） ---------------- */
+      const inboxMatch = /^\/api\/sessions\/([^/]+)\/inbox(?:\/([^/]+))?(?:\/(take))?$/.exec(p);
+      if (inboxMatch) {
+        const boxSid = decodeURIComponent(inboxMatch[1]!);
+        const sub = inboxMatch[2] !== undefined ? decodeURIComponent(inboxMatch[2]) : null;
+        const isTake = inboxMatch[3] === 'take';
+        const boxSession = await ensureSession(boxSid);
+        const box = await hydrateInbox(boxSession);
+        if (!sub && req.method === 'GET') {
+          json(res, 200, { items: publicInboxItems(box) });
+          return;
+        }
+        if (!sub && req.method === 'POST') {
+          const body = await readBody(req);
+          const text = typeof body.text === 'string' ? body.text : '';
+          const attachments = Array.isArray(body.attachments) ? body.attachments as InboxAttachment[] : undefined;
+          if (!text.trim() && !(attachments && attachments.length)) { json(res, 400, { error: '消息为空' }); return; }
+          const mode: InboxMode = body.mode === 'steer' ? 'steer' : 'queue';
+          const images = Array.isArray(body.images) ? body.images.filter((x: unknown): x is string => typeof x === 'string') : [];
+          const item: InboxItem = {
+            id: newInboxId(),
+            sessionId: boxSid,
+            text,
+            mode,
+            createdAt: Date.now(),
+            ...(typeof body.source === 'string' && body.source ? { source: body.source } : {}),
+            ...(attachments && attachments.length ? { attachments } : {}),
+            ...(images.length ? { images } : {}),
+          };
+          const next = [...box, item];
+          await saveInbox(boxSession, next);
+          emitInbox(boxSid, next);
+          json(res, 201, { item: publicInboxItems([item])[0], items: publicInboxItems(next) });
+          if (!runs.has(boxSid)) queueMicrotask(() => { void drainInbox(boxSid); });
+          return;
+        }
+        if (sub === 'reorder' && !isTake && req.method === 'POST') {
+          const body = await readBody(req);
+          const ids = Array.isArray(body.ids) ? body.ids.filter((x: unknown): x is string => typeof x === 'string') : [];
+          const byId = new Map(box.map((i) => [i.id, i]));
+          const ordered: InboxItem[] = [];
+          for (const id of ids) { const it = byId.get(id); if (it) { ordered.push(it); byId.delete(id); } }
+          for (const it of box) if (byId.has(it.id)) ordered.push(it);
+          await saveInbox(boxSession, ordered);
+          emitInbox(boxSid, ordered);
+          json(res, 200, { ok: true, items: publicInboxItems(ordered) });
+          return;
+        }
+        if (sub && isTake && req.method === 'POST') {
+          const idx = box.findIndex((i) => i.id === sub);
+          if (idx < 0) { json(res, 404, { error: '队列项不存在或已被消费' }); return; }
+          const [item] = box.splice(idx, 1);
+          await saveInbox(boxSession, box);
+          emitInbox(boxSid, box);
+          json(res, 200, { ok: true, item: publicInboxItems([item!])[0], items: publicInboxItems(box) });
+          return;
+        }
+        if (sub && !isTake && req.method === 'PATCH') {
+          const idx = box.findIndex((i) => i.id === sub);
+          if (idx < 0) { json(res, 404, { error: '队列项不存在或已被消费' }); return; }
+          const body = await readBody(req);
+          const item = box[idx]!;
+          if (typeof body.text === 'string' && body.text.trim()) item.text = body.text;
+          if (body.mode === 'queue' || body.mode === 'steer') item.mode = body.mode;
+          await saveInbox(boxSession, box);
+          emitInbox(boxSid, box);
+          json(res, 200, { ok: true, item: publicInboxItems([item])[0], items: publicInboxItems(box) });
+          return;
+        }
+        if (sub && !isTake && req.method === 'DELETE') {
+          const idx = box.findIndex((i) => i.id === sub);
+          if (idx < 0) { json(res, 404, { error: '队列项不存在或已被消费' }); return; }
+          const [item] = box.splice(idx, 1);
+          await saveInbox(boxSession, box);
+          emitInbox(boxSid, box);
+          json(res, 200, { ok: true, item: publicInboxItems([item!])[0], items: publicInboxItems(box) });
+          return;
+        }
+        json(res, 405, { error: 'Method Not Allowed' });
+        return;
+      }
+
       if (p === '/api/sessions' && req.method === 'POST') {
         const body = await readBody(req);
-        const config = sanitizeSessionConfig(body.config);
+        let config = sanitizeSessionConfig(body.config);
+        const rawCwd = typeof body.cwd === 'string' ? body.cwd.trim() : typeof body.directory === 'string' ? body.directory.trim() : '';
+        if (rawCwd) {
+          const resolved = path.resolve(rawCwd);
+          if (!existsSync(resolved) || !statSync(resolved).isDirectory()) {
+            json(res, 400, { error: '工作目录不存在或不是文件夹' });
+            return;
+          }
+          config = { ...(config ?? {}), cwd: resolved };
+        }
         const ws = await createWebSession(typeof body.resume === 'string' ? body.resume : undefined, config);
-        json(res, 201, { id: ws.id, title: ws.title });
+        json(res, 201, { id: ws.id, title: ws.title, cwd: ws.cwd });
         return;
       }
 
@@ -2350,15 +3074,127 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           json(res, 200, await sessionMessages(sid));
           return;
         }
+        if (p === sessionPath('workspace') && req.method === 'POST') {
+          const body = await readBody(req);
+          const dir = typeof body.dir === 'string' ? body.dir.trim() : typeof body.cwd === 'string' ? body.cwd.trim() : '';
+          if (!dir) { json(res, 400, { error: '缺少 dir' }); return; }
+          const session = await ensureSession(sid);
+          if (runs.has(sid)) { json(res, 409, { error: '会话正在运行，请先取消后再切换工作目录' }); return; }
+          try {
+            const resolved = await bindSessionWorkspace(session, dir);
+            broadcast('session.workspace', { sessionId: session.id, cwd: resolved });
+            json(res, 200, { ok: true, cwd: resolved });
+          } catch (e) {
+            json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+          }
+          return;
+        }
         if ((p === sessionPath('messages') || p === sessionPath('shell')) && req.method === 'POST') {
           const body = await readBody(req);
           const session = await ensureSession(sid);
-          const send = () => {
-            if (runs.has(sid)) return Promise.resolve({ error: '当前会话正在运行，可点击「取消」' });
+          const send = async (): Promise<{ error?: string }> => {
+            if (runs.has(sid)) return { error: '当前会话正在运行，可点击「取消」' };
             const config = sanitizeSessionConfig(body.config);
             if (config) {
               session.config = { ...session.config, ...config };
               sessionRuntimes.delete(sid);
+            }
+            const messageRoute = p === sessionPath('messages');
+            // 消息版本切换（DeepSeek chat-demo selectMessageVersion 对等）：targetId 为 Turn id（用户版本）
+            // 或 Reply id（助手版本）；重建当前选中路径并回写 JSONL + 广播刷新其它客户端。
+            if (messageRoute && typeof body.selectBranch === 'string') {
+              const tree = ensureBranchTree(session);
+              if (!selectBranchVersion(tree, body.selectBranch)) {
+                return { error: 'selectBranch 非法：版本不存在' };
+              }
+              await applyTreeToSession(session, tree);
+              await saveBranchTree(session, tree);
+              broadcast('branch.changed', { sessionId: sid });
+              return {};
+            }
+            // 继续生成（DeepSeek chat-demo continueReply 对等）：仅允许继续「最后一条可落盘消息」且
+            // 它是有正文、无工具调用的助手回答；移除旧回复并截断 JSONL 后带前缀重跑，新流续写
+            // 拼回同一条 assistant（loop continuePrefix），旧回复在失败/取消时恢复。
+            if (messageRoute && body.continueIndex !== undefined) {
+              const visibleIdx = session.messages
+                .map((m, i) => (isPersistable(m) ? i : -1))
+                .filter((i) => i >= 0);
+              const vi = body.continueIndex === true || body.continueIndex === 'last'
+                ? visibleIdx.length - 1
+                : Number(body.continueIndex);
+              const actual = Number.isInteger(vi) ? visibleIdx[vi] : undefined;
+              if (actual === undefined || vi !== visibleIdx.length - 1) {
+                return { error: 'continueIndex 非法：只能继续最后一条回答' };
+              }
+              const target = session.messages[actual];
+              const targetContent = target?.role === 'assistant' && typeof target.content === 'string' ? target.content : '';
+              const hasTools = target?.role === 'assistant' && Array.isArray(target.tool_calls) && target.tool_calls.length > 0;
+              if (!target || target.role !== 'assistant' || !targetContent.trim() || hasTools) {
+                return { error: 'continueIndex 非法：回答为空或包含工具调用，不能继续生成' };
+              }
+              session.messages.splice(actual, 1);
+              const keep = persistableMessages(session.messages).length;
+              if (session.file) await truncateSessionFile(session.file, keep).catch(() => null);
+              session.persisted = keep;
+              session.updated = Date.now();
+              return sendMessage(sid, '', {
+                continueFrom: { prefix: targetContent, index: vi, previous: target },
+              });
+            }
+            // 编辑提问 / 重新生成（DeepSeek Web 消息级操作对等）：先截断内存与 JSONL 会话文件，
+            // 再以编辑后的文本或原用户消息重跑本轮。索引基于客户端可见的可落盘消息列表。
+            if (messageRoute && (typeof body.editIndex === 'number' || typeof body.regenerate === 'number' || body.regenerate === true)) {
+              const visibleIdx = session.messages
+                .map((m, i) => (isPersistable(m) ? i : -1))
+                .filter((i) => i >= 0);
+              let keepBase = -1;
+              let existingUser = false;
+              let editText = typeof body.text === 'string' ? body.text : '';
+              let editAtts: WebAttachment[] | undefined = Array.isArray(body.attachments) ? body.attachments : undefined;
+              let branchAction: { type: 'edit'; targetTurnId: string } | { type: 'regenerate'; turnId: string } | undefined;
+              const branchTreeForOp = ensureBranchTree(session);
+              if (body.editIndex !== undefined) {
+                const vi = Number(body.editIndex);
+                const actual = Number.isInteger(vi) ? visibleIdx[vi] : undefined;
+                const target = actual !== undefined ? session.messages[actual] : undefined;
+                if (!target || target.role !== 'user' || actual === undefined) return { error: 'editIndex 非法：必须指向一条用户消息' };
+                if (editAtts === undefined) editAtts = attachmentsFromUserContent(target.content);
+                const atts = sanitizeAttachments(editAtts);
+                if (!editText.trim() && !atts.length) return { error: '消息为空' };
+                keepBase = actual;
+                const loc = locateTurnByMessageIndex(branchTreeForOp, vi);
+                if (loc?.kind === 'user') branchAction = { type: 'edit', targetTurnId: loc.turnId };
+              } else {
+                const visible = visibleIdx.map((i) => session.messages[i]!);
+                let vi = -1;
+                if (typeof body.regenerate === 'number' && Number.isInteger(body.regenerate)) {
+                  vi = body.regenerate;
+                } else {
+                  for (let i = visible.length - 1; i >= 0; i--) {
+                    if (visible[i]?.role === 'assistant') { vi = i; break; }
+                  }
+                }
+                if (vi < 0 || vi >= visible.length || visible[vi]?.role !== 'assistant') {
+                  return { error: 'regenerate 非法：未找到可重新生成的助手回答' };
+                }
+                const actualAssistant = visibleIdx[vi]!;
+                let userActual = -1;
+                for (let i = actualAssistant - 1; i >= 0; i--) {
+                  if (session.messages[i]?.role === 'user') { userActual = i; break; }
+                }
+                if (userActual < 0) return { error: '找不到该回答对应的用户消息' };
+                keepBase = userActual + 1; // 保留用户消息本身，只丢弃其后的回答与后续轮次
+                existingUser = true;
+                const loc = locateTurnByMessageIndex(branchTreeForOp, vi);
+                if (loc && loc.kind !== 'user') branchAction = { type: 'regenerate', turnId: loc.turnId };
+              }
+              session.messages.splice(keepBase);
+              const keep = persistableMessages(session.messages).length;
+              if (session.file) await truncateSessionFile(session.file, keep).catch(() => null);
+              session.persisted = keep;
+              session.updated = Date.now();
+              if (existingUser) return sendMessage(sid, '', { existingUser: true, ...(branchAction ? { branch: branchAction } : {}) });
+              return sendMessage(sid, editText, { attachments: editAtts, ...(branchAction ? { branch: branchAction } : {}) });
             }
             return sendMessage(sid, p === sessionPath('shell') ? String(body.command ?? '') : typeof body.text === 'string' ? body.text : '', {
               shell: p === sessionPath('shell'),
@@ -2448,8 +3284,17 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           }
           approvals.delete(id);
           const allow = body.allow === true;
-          entry.resolve(allow);
-          broadcast('approval.resolved', { sessionId: entry.sessionId, approvalId: id, allow });
+          const remember = allow && body.remember === true;
+          const feedback = typeof body.feedback === 'string' ? body.feedback.trim().slice(0, 2000) : '';
+          if (remember) rememberSessionApproval(entry.sessionId, entry.request);
+          entry.resolve(allow ? (remember ? { allow: true, remember: true } : true) : feedback ? { allow: false, feedback } : false);
+          broadcast('approval.resolved', {
+            sessionId: entry.sessionId,
+            approvalId: id,
+            allow,
+            ...(remember ? { remember: true } : {}),
+            ...(feedback ? { feedback } : {}),
+          });
           json(res, 200, { ok: true });
           return;
         }
@@ -2462,18 +3307,38 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
             return;
           }
           asks.delete(id);
-          const raw = Array.isArray(body.choices) ? body.choices.map(String).filter(Boolean) : null;
+          const questions = entry.questions ?? legacyAskQuestions(entry.question, entry.options, entry.multiple);
           let result: AskResult | null = null;
-          if (raw && raw.length > 0) {
-            const custom = raw.some((c) => !entry.options.includes(c));
-            result = {
-              choice: raw.join(entry.multiple ? '、' : ''),
-              custom,
-              choices: raw,
-            };
+          if (Array.isArray(body.answers)) {
+            // 多问题工作流：answers = 每题答案数组（允许空数组 = Unanswered）
+            const answers = body.answers.slice(0, questions.length).map((row: unknown) =>
+              Array.isArray(row) ? row.map(String).filter(Boolean) : []
+            );
+            while (answers.length < questions.length) answers.push([]);
+            result = buildAskResult(questions, answers);
+          } else {
+            const raw = Array.isArray(body.choices) ? body.choices.map(String).filter(Boolean) : null;
+            if (raw && raw.length > 0) {
+              if (questions.length > 1) {
+                result = buildAskResult(questions, questions.map((_, i) => (i === 0 ? raw : [])));
+              } else {
+                const custom = raw.some((c) => !entry.options.includes(c));
+                result = {
+                  choice: raw.join(entry.multiple ? '、' : ''),
+                  custom,
+                  choices: raw,
+                  answers: [raw],
+                };
+              }
+            }
           }
           entry.resolve(result);
-          broadcast('ask.resolved', { sessionId: entry.sessionId, askId: id, choices: raw });
+          broadcast('ask.resolved', {
+            sessionId: entry.sessionId,
+            askId: id,
+            choices: result ? result.choices : null,
+            ...(result?.answers ? { answers: result.answers } : {}),
+          });
           json(res, 200, { ok: true });
           return;
         }
@@ -2501,9 +3366,14 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
             return;
           }
           if (s.file) {
+            await rm(`${s.file}.branches.json`, { force: true }).catch(() => {});
+            await rm(`${s.file}.inbox.jsonl`, { force: true }).catch(() => {});
             await rm(s.file, { force: true }).catch(() => {});
             await removeCheckpoints(s.file).catch(() => {});
           }
+          branchTrees.delete(sid);
+          sessionInboxes.delete(sid);
+          clearSessionApprovals(sid);
           sessions.delete(sid);
           sessionRuntimes.delete(sid);
           configuredRuntimes.delete(sid);
@@ -2513,6 +3383,12 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         }
       }
 
+      // 跨端主题目录（OpenCode discoverThemes 对等）：内置 + 全局/项目 themes/*.json
+      if (p === '/api/themes' && req.method === 'GET') {
+        const themes = getAllThemeDefinitions(process.cwd()).map(serializableThemeDefinition);
+        json(res, 200, { themes, active: runOpts.cfg?.theme?.name ?? DEFAULT_THEME_NAME });
+        return;
+      }
       if (p === '/api/settings/model-capabilities' && req.method === 'GET') {
         // 模型能力表查询（models.dev 快照）：设置面板「模型配置」编辑表单自动补缺用
         const name = url.searchParams.get('name') ?? '';
@@ -2578,10 +3454,28 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         if (typeof body.planMode === 'boolean') {
           runOpts.planMode = body.planMode;
         }
+        // 智能搜索开关（DeepSeek Web「智能搜索」对等）：工具可见性 + 持久化 + 同步各会话运行时
+        if (typeof body.webSearch === 'boolean') {
+          runOpts.webSearch = body.webSearch;
+          if (runOpts.cfg) runOpts.cfg.webSearch = body.webSearch;
+          cfg.webSearch = body.webSearch;
+          for (const ro of sessionRuntimes.values()) ro.webSearch = body.webSearch;
+          const { persistGlobalBoolToConfig } = await import('../config/write.js');
+          persistGlobalBoolToConfig('webSearch', body.webSearch, '智能搜索开关');
+        }
         if (body.webTheme === 'light' || body.webTheme === 'dark' || body.webTheme === 'system') {
           // 设置面板「主题」tab：运行时应用（buildStatus 下发）+ 持久化到配置文件
           if (runOpts.cfg) runOpts.cfg.webTheme = body.webTheme;
           persistWebThemeToConfig(body.webTheme, cfg);
+        }
+        if (typeof body.themeName === 'string' && body.themeName.trim()) {
+          // 命名主题（与 TUI /settings theme 共享 config.theme.name 与同一主题目录）
+          const name = body.themeName.trim();
+          const known = getAllThemeDefinitions(process.cwd()).some((d) => d.name === name);
+          if (!known) { json(res, 400, { error: `未知主题：${name}` }); return; }
+          if (runOpts.cfg) runOpts.cfg.theme = { ...(runOpts.cfg.theme ?? {}), name };
+          cfg.theme = { ...(cfg.theme ?? {}), name };
+          persistThemeToConfig({ name }, cfg);
         }
         if (body.language === 'zh' || body.language === 'en') {
           // 设置面板「通用 → 语言」：运行时应用 + 持久化（与 CLI 的 /settings 语言一致）
@@ -2889,6 +3783,125 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         return;
       }
 
+      /* ---------------- 托管 worktree（Codex managed worktree / OpenCode worktree 对等） ---------------- */
+      if (p === '/api/worktrees' && req.method === 'GET') {
+        json(res, 200, listManagedWorktrees(process.cwd()));
+        return;
+      }
+      if (p === '/api/worktrees' && req.method === 'POST') {
+        const body = await readBody(req);
+        const name = typeof body.name === 'string' ? body.name.trim() : '';
+        if (!name) { json(res, 400, { error: '缺少 worktree 名称' }); return; }
+        try {
+          const wt = createManagedWorktree(process.cwd(), name, typeof body.branch === 'string' && body.branch.trim() ? { branch: body.branch.trim() } : {});
+          const list = listManagedWorktrees(process.cwd());
+          broadcast('worktrees.updated', { root: list.root });
+          json(res, 200, { ok: true, worktree: wt, ...list });
+        } catch (e) {
+          json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+        }
+        return;
+      }
+      if (p === '/api/worktrees/switch' && req.method === 'POST') {
+        const body = await readBody(req);
+        const ref = typeof body.name === 'string' ? body.name.trim() : typeof body.path === 'string' ? body.path.trim() : '';
+        if (!ref) { json(res, 400, { error: '缺少 worktree 名称或路径' }); return; }
+        const targetSessionId = typeof body.sessionId === 'string' && body.sessionId.trim() ? body.sessionId.trim() : null;
+        if (targetSessionId) {
+          // 会话级 worktree 绑定：只切换目标会话 cwd，不改全局工作区，其它会话可继续并行
+          const session = await ensureSession(targetSessionId);
+          if (runs.has(targetSessionId)) { json(res, 409, { error: '会话正在运行，请先取消后再切换 worktree' }); return; }
+          try {
+            const wt = resolveManagedWorktree(session.cwd, ref);
+            const resolved = await bindSessionWorkspace(session, wt.path);
+            const list = listManagedWorktrees(wt.root);
+            broadcast('session.workspace', { sessionId: session.id, cwd: resolved });
+            broadcast('worktrees.updated', { root: list.root });
+            json(res, 200, { ok: true, sessionId: session.id, worktree: list.worktrees.find((w) => w.name === wt.name) ?? wt, cwd: resolved, ...list });
+          } catch (e) {
+            json(res, 400, { error: `切换 worktree 失败：${e instanceof Error ? e.message : String(e)}` });
+          }
+          return;
+        }
+        if (runs.size > 0) { json(res, 409, { error: '有会话正在运行，请先取消全部任务再切换 worktree' }); return; }
+        try {
+          const wt = resolveManagedWorktree(process.cwd(), ref);
+          await switchWorkspaceInternal(wt.path);
+          const list = listManagedWorktrees(process.cwd());
+          broadcast('workspace.changed', { cwd: process.cwd() });
+          broadcast('worktrees.updated', { root: list.root });
+          void broadcast('status', await buildStatus(runOpts));
+          json(res, 200, { ok: true, worktree: list.worktrees.find((w) => w.name === wt.name) ?? wt, cwd: process.cwd(), ...list });
+        } catch (e) {
+          json(res, 400, { error: `切换 worktree 失败：${e instanceof Error ? e.message : String(e)}` });
+        }
+        return;
+      }
+      if (p === '/api/worktrees/remove' && req.method === 'POST') {
+        if (runs.size > 0) { json(res, 409, { error: '有会话正在运行，请先取消全部任务再删除 worktree' }); return; }
+        const body = await readBody(req);
+        const ref = typeof body.name === 'string' ? body.name.trim() : typeof body.path === 'string' ? body.path.trim() : '';
+        const force = body.force === true;
+        if (!ref) { json(res, 400, { error: '缺少 worktree 名称或路径' }); return; }
+        let wt;
+        try {
+          wt = resolveManagedWorktree(process.cwd(), ref);
+        } catch (e) {
+          json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+          return;
+        }
+        // 会话级 worktree 绑定保护：有会话绑定到该 worktree 时禁止删除（即使 force），避免悬空 cwd/会话
+        {
+          const wtPathResolved = path.resolve(wt.path);
+          const insideWt = (dir: string): boolean => {
+            const resolved = path.resolve(dir);
+            return resolved === wtPathResolved || resolved.startsWith(wtPathResolved + path.sep);
+          };
+          const boundIds = new Set<string>();
+          for (const liveSession of sessions.values()) {
+            if (insideWt(liveSession.cwd)) boundIds.add(liveSession.id);
+          }
+          try {
+            for (const persistedSession of await listSessions()) {
+              if (persistedSession.project && insideWt(persistedSession.project)) boundIds.add(persistedSession.id);
+            }
+          } catch { /* 列表读取失败不阻止保护逻辑（至少覆盖内存会话） */ }
+          if (boundIds.size > 0) {
+            json(res, 409, {
+              error: `有 ${boundIds.size} 个会话绑定到 worktree「${wt.name}」，请先切换会话工作目录再删除`,
+              boundSessions: [...boundIds],
+              dirty: wt.dirty,
+            });
+            return;
+          }
+        }
+        if (wt.dirty && !force) {
+          json(res, 409, { error: `worktree「${wt.name}」有未提交改动，需强制删除`, dirty: true, requiresForce: true });
+          return;
+        }
+        let switched = false;
+        try {
+          const cwdNow = path.resolve(process.cwd());
+          if (cwdNow === path.resolve(wt.path) || cwdNow.startsWith(path.resolve(wt.path) + path.sep)) {
+            await switchWorkspaceInternal(wt.root);
+            switched = true;
+          }
+          const result = removeManagedWorktree(wt.root, wt.name, { force });
+          const list = listManagedWorktrees(process.cwd());
+          if (switched) broadcast('workspace.changed', { cwd: process.cwd() });
+          broadcast('worktrees.updated', { root: list.root });
+          void broadcast('status', await buildStatus(runOpts));
+          json(res, 200, { ok: true, removed: result.worktree, branchRemoved: result.branchRemoved, switched, ...list });
+        } catch (e) {
+          if (e instanceof ManagedWorktreeDirtyError) {
+            json(res, 409, { error: e.message, dirty: true, requiresForce: true });
+          } else {
+            json(res, 400, { error: `删除 worktree 失败：${e instanceof Error ? e.message : String(e)}` });
+          }
+        }
+        return;
+      }
+
       if (p === '/api/git/worktree' && req.method === 'POST') {
         const body = await readBody(req);
         const branch = typeof body.branch === 'string' ? body.branch.trim() : '';
@@ -2931,7 +3944,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
             const client = runOpts.modelRuntime?.client;
             const model = runOpts.modelRuntime?.model ?? cfg.model;
             if (client) await maybeWriteGlobalMemory(client, model, s.messages, {
-              cwd: process.cwd(), sessionPath: s.file ?? undefined,
+              cwd: s.cwd, sessionPath: s.file ?? undefined,
             }).catch(() => {});
           }
           json(res, 200, { ok: true });
@@ -2941,6 +3954,99 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         return;
       }
 
+      /* ---------------- Automations（OpenCode Automation 对等） ---------------- */
+      if (p === '/api/automations' && req.method === 'GET') {
+        const dir = url.searchParams.get('directory') || undefined;
+        json(res, 200, { automations: listAutomations(dir) });
+        return;
+      }
+      if (p === '/api/automations' && req.method === 'POST') {
+        const body = await readBody(req);
+        try {
+          const trigger = body.trigger as AutomationTrigger;
+          const action = body.action as AutomationAction;
+          const rec = createAutomation({
+            name: typeof body.name === 'string' ? body.name : '',
+            directory: typeof body.directory === 'string' && body.directory.trim() ? body.directory.trim() : process.cwd(),
+            sessionId: typeof body.sessionId === 'string' && body.sessionId ? body.sessionId : undefined,
+            trigger,
+            action,
+            expires: typeof body.expires === 'string' && body.expires.trim() ? body.expires.trim() : undefined,
+            timeout: typeof body.timeout === 'string' && body.timeout.trim() ? body.timeout.trim() : undefined,
+            state: body.state,
+          }, { allowedMcpTools: listMcpCodeToolNames(runOpts.mcpHandles ?? []) });
+          broadcast('automations.updated', { id: rec.id });
+          json(res, 201, { ok: true, automation: rec, automations: listAutomations() });
+        } catch (e) {
+          json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+        }
+        return;
+      }
+      if (p === '/api/automations/events' && req.method === 'POST') {
+        const body = await readBody(req);
+        const server = typeof body.server === 'string' ? body.server.trim() : '';
+        const event = typeof body.event === 'string' ? body.event.trim() : '';
+        if (!server || !event) { json(res, 400, { error: '缺少 server 或 event' }); return; }
+        try {
+          const fired = await emitAutomationEvent({
+            server, event,
+            ...(body.args && typeof body.args === 'object' && !Array.isArray(body.args) ? { args: body.args as Record<string, unknown> } : {}),
+            ...(typeof body.id === 'string' && body.id ? { id: body.id } : {}),
+            ...(typeof body.timestamp === 'number' && Number.isFinite(body.timestamp) ? { timestamp: body.timestamp } : {}),
+          }, automationExecutor);
+          if (fired.length > 0) broadcast('automations.updated', { ran: fired.map((r) => r.id) });
+          json(res, 200, { ok: true, fired, automations: listAutomations() });
+        } catch (e) {
+          json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+        }
+        return;
+      }
+      const autoMatch = p.match(/^\/api\/automations\/([^/]+)(?:\/(pause|resume|run|delete))?$/);
+      if (autoMatch && (req.method === 'POST' || req.method === 'DELETE')) {
+        const id = decodeURIComponent(autoMatch[1]!);
+        const actionName = autoMatch[2] ?? (req.method === 'DELETE' ? 'delete' : '');
+        if (!actionName) { json(res, 400, { error: '缺少操作（pause/resume/run/delete）' }); return; }
+        try {
+          let automation: unknown;
+          if (actionName === 'pause') automation = pauseAutomation(id);
+          else if (actionName === 'resume') automation = resumeAutomation(id);
+          else if (actionName === 'run') automation = await runAutomationNow(id, automationExecutor);
+          else if (actionName === 'delete') {
+            const ok = deleteAutomation(id);
+            if (!ok) { json(res, 404, { error: `找不到自动化：${id}` }); return; }
+          } else {
+            json(res, 400, { error: `未知操作：${actionName}` });
+            return;
+          }
+          broadcast('automations.updated', { id });
+          json(res, 200, { ok: true, automation, automations: listAutomations() });
+        } catch (e) {
+          json(res, 400, { error: e instanceof Error ? e.message : String(e) });
+        }
+        return;
+      }
+
+      if (p === '/api/commands' && req.method === 'GET') {
+        const sidQ = url.searchParams.get('sessionId');
+        const sq = sidQ ? await ensureSession(sidQ).catch(() => null) : null;
+        const roQ = sq ? await runtimeFor(sq).catch(() => null) : null;
+        const cwdQ = sq?.cwd ?? process.cwd();
+        const cfgQ = roQ?.cfg ?? cfg;
+        const trustedQ = (roQ ?? runOpts).trusted !== false;
+        const loaded = await loadCustomCommands(cwdQ, cfgQ, { plugins: trustedQ ? (cfgQ.plugins ?? []) : [] });
+        json(res, 200, {
+          commands: loaded.commands.map((c) => ({
+            name: c.name,
+            ...(c.description ? { description: c.description } : {}),
+            source: c.source,
+            ...(c.agent ? { agent: c.agent } : {}),
+            ...(c.model ? { model: c.model } : {}),
+            ...(c.subagent ? { subagent: true } : {}),
+          })),
+          errors: loaded.errors,
+        });
+        return;
+      }
       if (p === '/api/command' && req.method === 'POST') {
         const body = await readBody(req);
         const cmd = typeof body.command === 'string' ? body.command.trim() : '';
@@ -2973,7 +4079,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           const statusOpts = s ? await runtimeFor(s) : runOpts;
           const status = await buildStatus(statusOpts);
           void broadcast('status', s ? { ...status, sessionId: s.id } : status);
-          json(res, 200, { ok: true, lines: result.lines, status });
+          json(res, 200, { ok: true, lines: result.lines, ...(result.prompt ? { prompt: result.prompt } : {}), status });
         } catch (err) {
           json(res, 400, { error: err instanceof Error ? err.message : String(err) });
         }
@@ -2984,7 +4090,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
       const cpMatch = sid ? p.match(new RegExp(`^/api/sessions/${sid}/checkpoints$`)) : null;
       if (cpMatch && req.method === 'GET') {
         const s0 = await ensureSession(sid!);
-        const cps = await loadCheckpoints(s0.file ?? undefined);
+        const cps = await loadCheckpoints(s0.file ?? undefined, s0.cwd);
         const out = [];
         for (const c of cps) {
           const diff = await checkpointDiffStats(c).catch(() => ({ add: 0, rem: 0, files: [] }));
@@ -3004,7 +4110,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
         const mode = body.mode === 'chat' || body.mode === 'both' ? body.mode : 'code';
         const previewOnly = body.preview === true;
         const s0 = await ensureSession(sid!);
-        const cps = await loadCheckpoints(s0.file ?? undefined);
+        const cps = await loadCheckpoints(s0.file ?? undefined, s0.cwd);
         const target = cps.find((c) => c.index === n);
         if (!target) {
           json(res, 400, { error: `检查点 #${body.index} 不存在` });
@@ -3022,7 +4128,10 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           return;
         }
         const { fileResults, dropped } = await executeRewind(s0.file ?? undefined, s0.messages, target, mode).catch(() => ({ fileResults: ['恢复失败'] as string[], dropped: 0 }));
-        if (mode === 'chat' || mode === 'both') s0.persisted = persistableMessages(s0.messages).length;
+        if (mode === 'chat' || mode === 'both') {
+          s0.persisted = persistableMessages(s0.messages).length;
+          await resetBranchTree(s0);
+        }
         s0.messages.push({ role: 'system', content: `[已执行 /rewind] 已回滚到检查点 #${n}（${rewindModeLabel(mode)}）。请勿再基于回滚前的文件内容操作。` });
         if (s0.file) await appendSessionMessages(s0.file, s0.messages.slice(-1)).catch(() => {});
         s0.persisted = persistableMessages(s0.messages).length;
@@ -3037,30 +4146,82 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
           return;
         }
         const body = await readBody(req);
-        const n = Number(body.n);
         const s0 = await ensureSession(sid!);
         if (!runOpts.sessionPath && !s0.file) {
           json(res, 400, { error: '当前会话未落盘，无法 fork' });
           return;
         }
-        const file = await forkSession(s0.file ?? runOpts.sessionPath!, n, process.cwd(), runOpts.modelRuntime?.model ?? cfg.model);
+        const srcFile = s0.file ?? runOpts.sessionPath!;
+        const model = runOpts.modelRuntime?.model ?? cfg.model;
+        let n: number;
+        let prompt: { text: string; attachments: WebAttachment[] } | undefined;
+        if (body.beforeIndex !== undefined) {
+          // 消息级 fork（OpenCode DialogFork 对等：before 指定用户消息）：保留该用户消息之前的历史，
+          // 并把该条提问（文本+附件）返回给前端恢复到新会话输入框。
+          const vi = Number(body.beforeIndex);
+          const visible = s0.messages.filter(isPersistable);
+          if (!Number.isInteger(vi) || vi < 0 || vi >= visible.length || visible[vi]!.role !== 'user') {
+            json(res, 400, { error: 'fork 非法：beforeIndex 必须指向一条用户消息' });
+            return;
+          }
+          const target = visible[vi]!;
+          n = vi;
+          prompt = { text: userPromptTextOf(target.content), attachments: attachmentsFromUserContent(target.content) };
+        } else {
+          n = Number(body.n);
+        }
+        let file: string | null;
+        if (n === 0) {
+          // 在首条用户消息之前分叉：新建空会话（保留分叉标题），仍把首问恢复到输入框
+          file = await createSession({ project: s0.cwd, model });
+          if (file) await updateSessionTitle(file, `${s0.title || '会话'}（分叉）`).catch(() => {});
+        } else {
+          file = await forkSession(srcFile, n, s0.cwd, model);
+        }
         if (!file) {
           json(res, 400, { error: 'fork 失败（序号越界或会话文件不可读）' });
           return;
         }
-        broadcast('session.created', { id: sessionIdFromPath(file), title: `${s0.title || '会话'}（分叉）` });
-        json(res, 200, { ok: true, id: sessionIdFromPath(file) });
+        const newId = sessionIdFromPath(file);
+        broadcast('session.created', { id: newId, title: `${s0.title || '会话'}（分叉）` });
+        json(res, 200, { ok: true, id: newId, ...(prompt ? { prompt } : {}) });
         return;
       }
       const exMatch = sid ? p.match(new RegExp(`^/api/sessions/${sid}/export$`)) : null;
       if (exMatch && req.method === 'GET') {
         const s0 = await ensureSession(sid!);
-        const md = exportMarkdownOf(s0.messages, s0.title || s0.id);
+        const format: ExportFormat = url.searchParams.get('format') === 'json' ? 'json' : 'markdown';
+        const flags = (k: string, def = true): boolean => {
+          const v = url.searchParams.get(k);
+          return v === null ? def : v !== '0' && v !== 'false';
+        };
+        const opts = { thinking: flags('thinking'), tools: flags('tools'), sanitize: flags('sanitize', false) };
+        const meta = {
+          id: s0.id, title: s0.title || s0.id, model: runOpts.modelRuntime?.model ?? cfg.model,
+          created: s0.created, updated: s0.updated, project: s0.cwd,
+        };
+        const rawLocation = url.searchParams.get('location');
+        if (rawLocation !== null) {
+          // OpenCode dialog-export-options Location（project/temp）+ dialog-export-result：
+          // 写入 session-<uuid>.<md|json>，返回保存路径供结果弹窗展示/复制。
+          if (rawLocation !== 'project' && rawLocation !== 'temp') {
+            json(res, 400, { error: 'location 须为 project 或 temp' });
+            return;
+          }
+          const location = rawLocation as ExportLocation;
+          const body = buildSessionExport(s0.messages, meta, format, opts);
+          const dir = location === 'temp' ? os.tmpdir() : s0.cwd;
+          const filePath = path.join(dir, `session-${randomUUID()}.${format === 'json' ? 'json' : 'md'}`);
+          await writeFile(filePath, body, 'utf8');
+          json(res, 200, { ok: true, path: filePath, format, location });
+          return;
+        }
+        const body = buildSessionExport(s0.messages, meta, format, opts);
         res.writeHead(200, {
-          'content-type': 'text/markdown; charset=utf-8',
-          'content-disposition': `attachment; filename="omni-${sid}.md"`,
+          'content-type': format === 'json' ? 'application/json; charset=utf-8' : 'text/markdown; charset=utf-8',
+          'content-disposition': `attachment; filename="omni-${sid}.${format === 'json' ? 'json' : 'md'}"`,
         });
-        res.end(md);
+        res.end(body);
         return;
       }
 
@@ -3462,6 +4623,11 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
     }
   });
 
+  // 跨进程（共享 Server 工作区 worker）通知文件轮询：其它 worker 的通知变化广播到本工作区 SSE
+  const stopNotificationsFileSync = startWebNotificationsFileSync();
+  server.once('close', stopNotificationsFileSync);
+  server.once('close', stopMcpEventPoller);
+
   // 启动时清理历史空会话（仅 meta 行、0 条消息）：「新会话」懒创建上线前的
   // 遗留 + 各种中断残留——否则会话列表被空会话淹没。清理失败不阻塞启动。
   // 注意：0 字节文件 loadSession 解析不出 meta 返回 null，removeEmptySession
@@ -3489,6 +4655,7 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
 
   // 优雅退出：关连接、清 MCP 客户端
   const handleExit = (): void => {
+    clearInterval(automationTimer);
     listeners.clear();
     server.close();
     const mcp = (runOpts as { mcpServers?: unknown }).mcpServers;
@@ -3507,9 +4674,42 @@ export async function startWebService(opts: WebServiceOptions): Promise<http.Ser
 
   server.keepAliveTimeout = 65_000;
   server.headersTimeout = 66_000;
-  await new Promise<void>((resolve, reject) => {
-    server.once('error', reject);
-    server.listen(port, host, () => resolve());
-  });
+  let listenPort = port;
+  let fallbackOffset = 0;
+  let triedEphemeral = false;
+  for (;;) {
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const onError = (err: Error): void => { server.off('listening', onListening); reject(err); };
+        const onListening = (): void => { server.off('error', onError); resolve(); };
+        server.once('error', onError);
+        server.once('listening', onListening);
+        server.listen(listenPort, host);
+      });
+      break;
+    } catch (err) {
+      if (opts.fallbackPortWhenBusy && !triedEphemeral && port !== 0
+          && (err as NodeJS.ErrnoException).code === 'EADDRINUSE') {
+        // 先顺序尝试默认端口之后的 20 个端口（URL 可预期，如 3081），
+        // 仍被占用时再交给 OS 分配临时端口。
+        fallbackOffset += 1;
+        if (fallbackOffset <= 20 && port + fallbackOffset <= 65535) {
+          listenPort = port + fallbackOffset;
+          continue;
+        }
+        triedEphemeral = true;
+        listenPort = await new Promise<number>((resolve, reject) => {
+          const probe = net.createServer();
+          probe.once('error', reject);
+          probe.listen(0, host, () => {
+            const free = (probe.address() as net.AddressInfo).port;
+            probe.close(() => resolve(free));
+          });
+        });
+        continue;
+      }
+      throw err;
+    }
+  }
   return server;
 }

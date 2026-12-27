@@ -1,4 +1,5 @@
 import { MiniHistory, miniExpandedRows, openMiniExpansion } from '../cli/mini-expand.js';
+import { emitAttention } from './terminal-notify.js';
 import { ENABLE_MINI_KEYBOARD, DISABLE_MINI_KEYBOARD, type MiniInputActions, type MiniSubmitMode } from '../cli/mini-input.js';
 import { miniPanelBackground } from '../cli/mini-theme.js';
 import { DISABLE_BRACKETED_PASTE, ENABLE_BRACKETED_PASTE, pickFromList, type PickerItem, type PickerOptions } from '../cli/picker.js';
@@ -33,14 +34,15 @@ import type { ThinkingDisplay } from '../agent/types.js';
 import type { OmniConfig } from '../config/index.js';
 import { printHelp } from '../cli/args.js';
 import type { HookEventName } from '../hooks/index.js';
-import type { ApprovalRequest } from '../safety/index.js';
-import type { AskResult } from '../tools/ask.js';
+import type { ApprovalRequest, ApprovalResponse } from '../safety/index.js';
+import { buildAskResult, type AskQuestion, type AskResult } from '../tools/ask.js';
 import { composeInEditor, flattenComposedText, resolveEditorCommand } from '../cli/external-editor.js';
 import { truncateMiddle } from '../tui/layout.js';
 import { inlineMathToText } from '../tui/markdown.js';
 import { omniMarkFrame, OMNI_MARK_COLS } from '../tui/omni-mark.js';
 import { visualWidth } from '../tui/width.js';
-import { bold, cyan, dim, green, isTTY, italic, magenta, red, useColor, yellow } from '../ui.js';
+import { bold, cyan, dim, green, isTTY, italic, magenta, red, setTerminalTitle, useColor, yellow } from '../ui.js';
+import { buildMiniTerminalTitle, DEFAULT_MINI_TERMINAL_TITLE_ITEMS, type MiniTerminalTitleData } from '../cli/mini-terminal.js';
 import { VERSION } from '../version.js';
 import { countDiffLines, editToUnifiedDiff, formatUnifiedDiffLine, isExitCodeZeroLine, truncateToWidth, unifiedDiff, prefixLines } from './format.js';
 import type { UnifiedDiffLine } from './format.js';
@@ -998,9 +1000,65 @@ export class MiniOutput implements Output {
     return rows;
   }
   private composerStatus: (() => Omit<MiniComposerStatus, 'running'>) | null = null;
+  private titleProvider: (() => { items?: string[] | boolean; data: MiniTerminalTitleData }) | null = null;
+  private titleState: 'idle' | 'running' | 'action' = 'idle';
+  private lastTerminalTitle: string | null = null;
+  private titleTicker: ReturnType<typeof setInterval> | null = null;
+  /** 会话累计 token/成本（供 mini 状态行与标题 used-tokens/cost 项使用） */
+  totalPromptTokens = 0;
+  totalCompletionTokens = 0;
+  totalCostUsd = 0;
 
   setComposerStatus(provider: () => Omit<MiniComposerStatus, 'running'>): void {
     this.composerStatus = provider;
+  }
+
+  setTerminalTitleProvider(provider: () => { items?: string[] | boolean; data: MiniTerminalTitleData }): void {
+    this.titleProvider = provider;
+    this.refreshTerminalTitle();
+  }
+
+  /** 当前已计算的终端标题（测试/探针观测；实际写入受 TTY 限制） */
+  get terminalTitle(): string | null { return this.lastTerminalTitle; }
+
+  /** 按 provider 数据与当前运行态（running/action/idle）刷新终端标题（Codex 动态标题对等） */
+  refreshTerminalTitle(): void {
+    const provided = this.titleProvider?.();
+    if (!provided) return;
+    if (provided.items === false) {
+      this.stopTitleTicker();
+      this.lastTerminalTitle = null;
+      return;
+    }
+    const configured = provided.items === true ? undefined : provided.items;
+    const data: MiniTerminalTitleData = { ...provided.data, state: this.titleState };
+    const title = buildMiniTerminalTitle(configured, data);
+    if (title !== this.lastTerminalTitle) {
+      this.lastTerminalTitle = title;
+      setTerminalTitle(title);
+    }
+    const items = Array.isArray(configured) ? configured : DEFAULT_MINI_TERMINAL_TITLE_ITEMS;
+    const wantsActivity = items.includes('activity') || items.includes('spinner');
+    if (this.titleState === 'running' && wantsActivity) this.startTitleTicker();
+    else this.stopTitleTicker();
+  }
+
+  private startTitleTicker(): void {
+    if (this.titleTicker) return;
+    this.titleTicker = setInterval(() => this.refreshTerminalTitle(), 100);
+    this.titleTicker.unref?.();
+  }
+
+  private stopTitleTicker(): void {
+    if (!this.titleTicker) return;
+    clearInterval(this.titleTicker);
+    this.titleTicker = null;
+  }
+
+  clearTerminalTitle(): void {
+    this.stopTitleTicker();
+    this.lastTerminalTitle = null;
+    setTerminalTitle('');
   }
 
   hasComposer(): boolean { return this.composer !== null; }
@@ -1477,10 +1535,14 @@ export class MiniOutput implements Output {
     }
     this.lastPromptTokens = usage.prompt;
     this.turnStats.completion = (this.turnStats.completion ?? 0) + Math.max(0, usage.completion ?? 0);
+    this.totalPromptTokens += Math.max(0, usage.prompt ?? 0);
+    this.totalCompletionTokens += Math.max(0, usage.completion ?? 0);
     const c = usage.costUsd ?? 0;
     if (typeof c === 'number' && Number.isFinite(c) && c > 0) {
       this.turnStats.costUsd = (this.turnStats.costUsd ?? 0) + c;
+      this.totalCostUsd += c;
     }
+    this.refreshTerminalTitle();
   }
 
   /** LLM 单轮耗时折入本轮统计（分隔行 Inference 段数据源；调用次数同步累加；
@@ -1504,11 +1566,15 @@ export class MiniOutput implements Output {
     this.turnStats = { toolCalls: 0, toolMs: 0, llmCalls: 0, llmMs: 0, completion: 0, genMs: 0, costUsd: 0 };
     this.answerEnded = false; // `!` 直跑回合无正文：防沿用上一轮标记误发 tip
     this.beginInputCapture();
+    this.titleState = 'running';
+    this.refreshTerminalTitle();
   }
 
   onRequestFailed(err: unknown): void {
     this.stopWorking();
-    this.print(`${dim('•')} ${red('Request failed')} ${dim((err as Error)?.message ?? String(err))}`);
+    const msg = String((err as Error)?.message ?? err);
+    this.print(`${dim('•')} ${red('Request failed')} ${dim(msg)}`);
+    emitAttention(this, { kind: 'error', message: `Request failed: ${msg}` });
   }
 
   onFallback(model: string): void {
@@ -1713,6 +1779,8 @@ export class MiniOutput implements Output {
     for (const tool of this.tools.values()) { tool.running = false; tool.ok = false; }
     this.tools.clear();
     this.tool = null;
+    this.titleState = 'idle';
+    this.refreshTerminalTitle();
     const skipCompletionTip = this.workingTipShown;
     this.workingTipShown = false;
     this.workingTipMemo = null;
@@ -1820,12 +1888,17 @@ export class MiniOutput implements Output {
   clearSessionApprovals(): void {
     this.sessionApprovals.clear();
   }
-  requestApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+  requestApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalResponse> {
     if (signal?.aborted) return Promise.resolve(false);
-    let resolveMe!: (b: boolean) => void;
-    const p = new Promise<boolean>((r) => (resolveMe = r));
-    const complete = (value: boolean) => {
+    emitAttention(this, { kind: 'permission', message: `Approval needed: ${req.tool} · ${req.summary}` });
+    this.titleState = 'action';
+    this.refreshTerminalTitle();
+    let resolveMe!: (r: ApprovalResponse) => void;
+    const p = new Promise<ApprovalResponse>((r) => (resolveMe = r));
+    const complete = (value: ApprovalResponse) => {
       signal?.removeEventListener('abort', onAbort);
+      this.titleState = this.turnStart !== null ? 'running' : 'idle';
+      this.refreshTerminalTitle();
       resolveMe(signal?.aborted ? false : value);
     };
     const onAbort = () => complete(false);
@@ -1840,7 +1913,7 @@ export class MiniOutput implements Output {
     return p;
   }
 
-  private async decideApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+  private async decideApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalResponse> {
     if (signal?.aborted) return false;
     const key = approvalSessionKey(req.tool, req.summary);
     if (this.sessionApprovals.has(key)) {
@@ -1854,16 +1927,25 @@ export class MiniOutput implements Output {
       if (this.opts.stream) this.print(`${PREFIX}${dim(`已记住：本会话内 ${req.tool} 同类操作自动放行`)}`);
       return true;
     }
-    return ans === 'once';
+    if (ans === 'once') return true;
+    if (typeof ans === 'object' && ans && 'feedback' in ans) {
+      return { allow: false, feedback: ans.feedback };
+    }
+    return false;
   }
 
-  private async promptApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<'once' | 'session' | 'deny'> {
+  private async promptApproval(
+    req: ApprovalRequest,
+    signal?: AbortSignal
+  ): Promise<'once' | 'session' | 'deny' | { feedback: string }> {
     if (!isTTY || !input.isTTY || signal?.aborted) return 'deny';
     const wasRaw = input.isRaw;
     this.yieldInput();
     this.stopWorking();
     this.live.clear();
     this.preparePicker();
+    let rl: ReturnType<typeof readline.createInterface> | undefined;
+    let composer: MiniComposer | null = null;
     try {
       this.print(`${PREFIX}${bold(req.tool)} · ${req.summary}`);
       for (const line of req.reason.split('\n')) this.print(`${PREFIX}${dim(line)}`);
@@ -1871,9 +1953,23 @@ export class MiniOutput implements Output {
         { label: '允许本次', value: 'once' },
         { label: '本会话记住此操作', value: 'session' },
         { label: '拒绝', value: 'deny' },
-      ], { placement: 'inline', title: '操作审批', selected: 2, signal, hotkeys: { y: 0, a: 1, n: 2 } });
-      return selected === 0 ? 'once' : selected === 1 ? 'session' : 'deny';
+        { label: '拒绝并说明…', value: 'feedback' },
+      ], { placement: 'inline', title: '操作审批', selected: 2, signal, hotkeys: { y: 0, a: 1, n: 2, d: 3 } });
+      if (selected === 0) return 'once';
+      if (selected === 1) return 'session';
+      if (selected !== 3) return 'deny';
+      if (signal?.aborted) return 'deny';
+      // 拒绝并给模型纠正说明（Codex「No, and tell Codex what to do differently」对等）：
+      // 复用自定义输入组件收一行反馈；空输入或取消 = 普通拒绝。
+      this.print(`${PREFIX}${dim('告诉 Omni 应该怎么做（空输入 = 直接拒绝，Esc 取消）')}`);
+      rl = readline.createInterface({ input, output: process.stdout });
+      composer = this.composerStatus ? installMiniComposer(rl, () => ({ ...this.composerStatus!(), running: false })) : null;
+      const ans = await rl.question('› ', { signal });
+      const feedback = ans.trim();
+      return feedback ? { feedback } : 'deny';
     } finally {
+      composer?.dispose();
+      rl?.close();
       if (!input.destroyed && !this.rl?.closed) input.setRawMode(wasRaw);
       this.finishPicker();
       this.resumeInput();
@@ -1883,10 +1979,15 @@ export class MiniOutput implements Output {
 
   askUser(question: string, options: string[], multiple: boolean, signal?: AbortSignal): Promise<AskResult | null> {
     if (signal?.aborted) return Promise.resolve(null);
+    emitAttention(this, { kind: 'question', message: `Input needed: ${question}` });
+    this.titleState = 'action';
+    this.refreshTerminalTitle();
     let resolveMe!: (r: AskResult | null) => void;
     const p = new Promise<AskResult | null>((r) => (resolveMe = r));
     const complete = (value: AskResult | null) => {
       signal?.removeEventListener('abort', onAbort);
+      this.titleState = this.turnStart !== null ? 'running' : 'idle';
+      this.refreshTerminalTitle();
       resolveMe(signal?.aborted ? null : value);
     };
     const onAbort = () => complete(null);
@@ -1902,7 +2003,50 @@ export class MiniOutput implements Output {
   }
 
 
-  private async promptAskUser(question: string, options: string[], multiple: boolean, signal?: AbortSignal): Promise<AskResult | null> {
+  /** 多问题批量提问（OpenCode question / Codex request_user_input 对等）：逐题菜单 + 进度 1/N */
+  askQuestions(questions: AskQuestion[], signal?: AbortSignal): Promise<AskResult | null> {
+    if (signal?.aborted) return Promise.resolve(null);
+    emitAttention(this, { kind: 'question', message: `Input needed: ${questions[0]?.question ?? ''}` });
+    this.titleState = 'action';
+    this.refreshTerminalTitle();
+    let resolveMe!: (r: AskResult | null) => void;
+    const p = new Promise<AskResult | null>((r) => (resolveMe = r));
+    const complete = (value: AskResult | null) => {
+      signal?.removeEventListener('abort', onAbort);
+      this.titleState = this.turnStart !== null ? 'running' : 'idle';
+      this.refreshTerminalTitle();
+      resolveMe(signal?.aborted ? null : value);
+    };
+    const onAbort = () => complete(null);
+    signal?.addEventListener('abort', onAbort, { once: true });
+    this.interactionTail = this.interactionTail.then(async () => {
+      try {
+        if (signal?.aborted) { complete(null); return; }
+        const answers: string[][] = [];
+        for (let i = 0; i < questions.length; i++) {
+          const q = questions[i]!;
+          const title = questions.length > 1
+            ? `[${i + 1}/${questions.length}${q.header ? ` · ${q.header}` : ''}] ${q.question}`
+            : q.question;
+          const r = await this.promptAskUser(
+            title, q.options.map((o) => o.label), q.multiple, signal,
+            q.options.map((o) => o.description)
+          );
+          if (!r) { complete(null); return; }
+          answers.push(Array.isArray(r.choices) ? r.choices.slice() : (r.choice ? [r.choice] : []));
+        }
+        complete(buildAskResult(questions, answers));
+      } catch {
+        complete(null);
+      }
+    });
+    return p;
+  }
+
+  private async promptAskUser(
+    question: string, options: string[], multiple: boolean, signal?: AbortSignal,
+    descriptions?: (string | undefined)[]
+  ): Promise<AskResult | null> {
     if (!isTTY || !input.isTTY || signal?.aborted) return null;
     const wasRaw = input.isRaw;
     this.yieldInput();
@@ -1915,7 +2059,7 @@ export class MiniOutput implements Output {
       if (options.length) {
         const marked = multiple ? new Set<number>() : undefined;
         const selected = await this.pickMenu(input, [
-          ...options.map(label => ({ label, value: label })),
+          ...options.map((label, i) => ({ label: descriptions?.[i] ? `${label} — ${descriptions[i]}` : label, value: label })),
           { label: '自定义回答…', value: '__custom__', markable: false },
         ], { placement: 'inline', title: question, selected: 0, marked, signal,
           hint: multiple ? '↑↓ 导航 · 空格勾选 · Enter 确认 · Esc 取消' : undefined });

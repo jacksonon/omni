@@ -198,9 +198,99 @@ export function persistStatuslineToConfig(
 }
 
 /**
+ * 把可配置 keymap 单动作绑定写入配置文件 `keybinds.<actionId>`（/keymap 捕获面板保存）。
+ * 应用已即时生效（state.keymap 重建），这里只落盘供下次会话加载；JSONC 不自动改写。
+ */
+export function persistKeybindToConfig(
+  actionId: string,
+  value: string | false,
+  cfg: OmniConfig
+): PersistModelResult {
+  const res = loadConfigObject(cfg);
+  if (!res.ok) {
+    return { ok: false, file: null, message: `「${res.message}」（keybinds.${actionId} 手动添加：${JSON.stringify(value)}）` };
+  }
+  const current = res.obj.keybinds && typeof res.obj.keybinds === 'object' && !Array.isArray(res.obj.keybinds)
+    ? { ...(res.obj.keybinds as Record<string, unknown>) }
+    : {};
+  current[actionId] = value;
+  res.obj.keybinds = current;
+  try {
+    writeConfigJson(res.file, res.obj);
+  } catch (err) {
+    return {
+      ok: false,
+      file: null,
+      message: `写入配置失败：${(err as Error)?.message ?? err}（keybinds.${actionId} 手动添加：${JSON.stringify(value)}）`,
+    };
+  }
+  return { ok: true, file: res.file, message: `已保存快捷键 → ${res.file}` };
+}
+
+/** TUI 底部状态行配置写入 `tui.statusLine`（/settings statusline 面板保存） */
+export function persistTuiStatusLineToConfig(items: string[], cfg: OmniConfig): PersistModelResult {
+  const res = loadConfigObject(cfg);
+  if (!res.ok) {
+    return { ok: false, file: null, message: `「${res.message}」（tui.statusLine 手动添加：${JSON.stringify(items)}）` };
+  }
+  const tui = res.obj.tui && typeof res.obj.tui === 'object' && !Array.isArray(res.obj.tui)
+    ? { ...(res.obj.tui as Record<string, unknown>) }
+    : {};
+  tui.statusLine = items;
+  res.obj.tui = tui;
+  try {
+    writeConfigJson(res.file, res.obj);
+  } catch (err) {
+    return { ok: false, file: null, message: `写入配置失败：${(err as Error)?.message ?? err}` };
+  }
+  return { ok: true, file: res.file, message: `已保存状态行配置 → ${res.file}` };
+}
+
+/** TUI 模型编程偏好写入顶层 favoriteModels / recentModels（OpenCode model-preference 对等） */
+export function persistModelPrefsToConfig(
+  favorites: string[],
+  recents: string[],
+  cfg: OmniConfig
+): PersistModelResult {
+  const res = loadConfigObject(cfg);
+  if (!res.ok) return { ok: false, file: null, message: res.message };
+  res.obj.favoriteModels = [...new Set(favorites)].slice(0, 50);
+  res.obj.recentModels = [...new Set(recents)].slice(0, 10);
+  try {
+    writeConfigJson(res.file, res.obj);
+  } catch (err) {
+    return { ok: false, file: null, message: `写入配置失败：${(err as Error)?.message ?? err}` };
+  }
+  return { ok: true, file: res.file, message: `已保存模型偏好 → ${res.file}` };
+}
+
+/**
  * 把界面语言写入配置文件的 language 字段（/settings 语言面板 Enter 保存持久化）。
  * 应用已即时生效（state.language 更新，界面 chrome 按新语言重绘），这里只落盘供下次会话加载。
  */
+/** 跨端主题选择写入顶层 `theme`（{ name, mode }；OpenCode theme.name/mode 对等） */
+export function persistThemeToConfig(
+  theme: { name?: string; mode?: 'system' | 'light' | 'dark' },
+  cfg: OmniConfig
+): PersistModelResult {
+  const res = loadConfigObject(cfg);
+  if (!res.ok) {
+    return { ok: false, file: null, message: `${res.message}（theme 字段手动添加：${JSON.stringify(theme)}）` };
+  }
+  const existing = res.obj.theme && typeof res.obj.theme === 'object' && !Array.isArray(res.obj.theme)
+    ? { ...(res.obj.theme as Record<string, unknown>) }
+    : {};
+  if (typeof theme.name === 'string' && theme.name.trim()) existing.name = theme.name.trim();
+  if (theme.mode === 'system' || theme.mode === 'light' || theme.mode === 'dark') existing.mode = theme.mode;
+  res.obj.theme = existing;
+  try {
+    writeConfigJson(res.file, res.obj);
+  } catch (err) {
+    return { ok: false, file: null, message: `写入配置失败：${(err as Error)?.message ?? err}` };
+  }
+  return { ok: true, file: res.file, message: `已保存主题配置 → ${res.file}（重启后同样生效）` };
+}
+
 export function persistLanguageToConfig(lang: string, cfg: OmniConfig): PersistModelResult {  const res = loadConfigObject(cfg);
   if (!res.ok) {
     return { ok: false, file: null, message: `${res.message}（language 字段手动添加："${lang}"）` };
@@ -801,7 +891,7 @@ function globalConfigFile(): string {
  * 通用全局布尔开关持久化（2026-09 补课：/auto、/vim）：写全局配置的指定字段
  * （JSONC 拒绝自动改；失败给出可手动添加的提示）。返回结构复用 PersistModelResult。
  */export function persistGlobalBoolToConfig(
-  field: 'autoReview' | 'vimMode' | 'redactSecrets' | 'showCost',
+  field: 'autoReview' | 'vimMode' | 'redactSecrets' | 'showCost' | 'webSearch',
   value: boolean,
   label: string
 ): PersistModelResult {

@@ -19,8 +19,12 @@ import type { OmniConfig } from '../config/index.js';
 import { persistContextLimitToConfig, parseMcpAddArgs, persistMcpServerToConfig, removeMcpServerFromConfig } from '../config/write.js';
 import { CONTEXT_K_TIERS, formatTokenCount, snapshotInfo } from '../config/model-context.js';
 import { copyTextToClipboard } from '../ui.js';
-import { pushCmdLine, pushToast, type TuiState, type TuiThemeMode } from './state.js';
+import { pushCmdLine, pushToast, type TuiMenu, type TuiState, type TuiThemeMode } from './state.js';
+import { actionLabel, resolveKeymap } from './keymap.js';
+import { buildModelPickerOptions, modelPrefKey, rememberRecentModel, toggleFavoriteModel, type ModelPickerOption } from './model-picker.js';
+import { DEFAULT_TUI_STATUS_ITEMS, TUI_STATUS_ITEMS, moveStatusLineItem, normalizeStatusLine, statusLineOptionRight, toggleStatusLineItem } from './statusline.js';
 import { t, tf, TUI_LANG_LABELS, TUI_LANGS } from './i18n.js';
+import { getThemeCatalog } from './theme.js';
 import type { TuiCommandContext } from './commands.js';
 
 /** 帮助文本输出到命令面板（/settings help 与菜单 help 项共用；顶层 /help 已移入 settings） */
@@ -39,11 +43,11 @@ export function pushModelsStatus(state: TuiState): void {
   pushCmdLine(state, { kind: 'meta', text: `模型能力快照：${info.source === 'user' ? '用户更新' : '内置快照'} · ${info.count} 模型 · 生成于 ${info.generatedAt.slice(0, 10)}（${info.ageDays} 天前）` });
   pushCmdLine(state, { kind: 'meta', text: '/settings models refresh 在线更新（models.dev → 用户配置目录，当前会话立即生效；默认不自动更新）' });
 }
-/** 主题选项（/settings theme 面板） */
-const THEME_OPTIONS: { label: string; value: TuiThemeMode }[] = [
-  { label: '跟随系统', value: 'system' },
-  { label: '亮色', value: 'light' },
-  { label: '深色', value: 'dark' },
+/** 主题选项（模式，/settings theme 面板；OpenCode 深浅模式 + 命名主题） */
+const THEME_OPTIONS: { label: string; labelEn: string; value: TuiThemeMode }[] = [
+  { label: '跟随系统', labelEn: 'Follow system', value: 'system' },
+  { label: '亮色', labelEn: 'Light', value: 'light' },
+  { label: '深色', labelEn: 'Dark', value: 'dark' },
 ];
 
 /** 权限选项（/permission 面板，放行程度升序，与 Web 输入区面板一致）：read 只读 / ask 请求批准（全部询问）/ safe 帮我批准（危险命令询问，默认）/ full 完全访问（直通） */
@@ -60,21 +64,72 @@ function menuLabel(state: TuiState, kind: string, opt: { label: string; value: s
   return s === `menu.${kind}.${opt.value}` ? opt.label : s;
 }
 
-/** 打开主题面板：高亮当前生效项，供 ↑/↓/数字 + Enter/Esc 操作 */
+function themeMenuOptions(state: TuiState, query: string): TuiMenu['options'] {
+  const lang = state.language;
+  const q = query.trim().toLowerCase();
+  const match = (s: string): boolean => !q || s.toLowerCase().includes(q);
+  const out: TuiMenu['options'] = [];
+  // 搜索非空时只过滤命名主题（OpenCode DialogThemeList 只列主题；避免误预览到亮/暗模式）
+  const modes = q ? [] : THEME_OPTIONS;
+  for (const o of modes) {
+    out.push({
+      label: lang === 'en' ? o.labelEn : o.label,
+      value: o.value,
+      ...(o.value === state.themeMode ? { right: lang === 'en' ? 'mode' : '模式' } : {}),
+    });
+  }
+  const themes = getThemeCatalog().filter((d) => match(d.name) || match(d.label));
+  if (themes.length > 0) {
+    out.push({ label: lang === 'en' ? 'Themes' : '命名主题', value: '__theme_group__', group: true });
+    for (const d of themes) {
+      out.push({
+        label: d.name === d.label ? d.name : `${d.name} · ${d.label}`,
+        value: `theme:${d.name}`,
+        ...(d.source !== 'builtin' ? { right: d.source === 'project' ? (lang === 'en' ? 'project' : '项目') : (lang === 'en' ? 'custom' : '自定义') } : {}),
+      });
+    }
+  }
+  if (!out.some((o) => !o.group)) {
+    out.push({ label: t(lang, 'menu.theme.noMatch'), value: '__no_match__', group: true });
+  }
+  return out;
+}
+
+function previewThemeOption(state: TuiState, value: string | undefined): void {
+  if (!value || value.startsWith('__')) return;
+  if (value.startsWith('theme:')) state.themeName = value.slice('theme:'.length);
+  else if (value === 'system' || value === 'light' || value === 'dark') state.themeMode = value;
+}
+
+function rebuildThemeMenu(menu: NonNullable<TuiState['menu']>, state: TuiState): void {
+  if (!menu.rebuildOptions) return;
+  const base = t(state.language, 'menu.theme.title');
+  menu.title = `${base}${menu.query ? ` /${menu.query}` : ''}`;
+  menu.options = menu.rebuildOptions(menu.query ?? '', state);
+  const first = menu.options.findIndex((o) => !o.group);
+  menu.selectedIndex = first >= 0 ? first : 0;
+  menu.scrollTop = 0;
+  menu.window = undefined;
+}
+
+/** 打开主题面板（OpenCode DialogThemeList 对等）：命名主题 + 模式，输入即时过滤、
+ * ↑/↓ 高亮即预览、Enter 确认持久化、Esc 还原初始主题。 */
 export function openThemeMenu(state: TuiState): void {
-  // 面板是绝对定位浮层（menuOverlay），不依赖内容滚动位置，无需调整 scrollTop
-  const current = state.themeMode;
-  const idx = Math.max(
-    0,
-    THEME_OPTIONS.findIndex((o) => o.value === current)
-  );
+  const initial = { name: state.themeName || 'opencode', mode: state.themeMode };
+  state.themeMenuInitial = initial;
+  const options = themeMenuOptions(state, '');
+  const activeValue = `theme:${initial.name}`;
+  let found = options.findIndex((o) => !o.group && o.value === activeValue);
+  if (found < 0) found = options.findIndex((o) => !o.group && o.value === initial.mode);
   state.menu = {
     id: 'theme',
     title: t(state.language, 'menu.theme.title'),
-    options: THEME_OPTIONS.map((o) => ({ label: menuLabel(state, 'theme', o), value: o.value })),
-    selectedIndex: idx,
-    currentValue: current,
+    options,
+    selectedIndex: Math.max(0, found),
+    currentValue: options.some((o) => !o.group && o.value === activeValue) ? activeValue : initial.mode,
     scrollTop: 0,
+    query: '',
+    rebuildOptions: (query, st) => themeMenuOptions(st, query),
   };
 }
 
@@ -87,6 +142,143 @@ export function openThemeMenu(state: TuiState): void {
 export function handleMenuKey(key: TuiKey, state: TuiState): boolean {
   const menu = state.menu;
   if (!menu) return false;
+  // 状态行配置面板（/settings statusline）：空格/Enter? 约定：
+  // ↑↓ 选择项 · 空格开关 · ←→ 调整启用项顺序 · Enter 保存关闭 · Esc 取消
+  if (menu.id === 'statusline') {
+    const draftNow = (): string[] => {
+      state.statusLineDraft ??= normalizeStatusLine(state.statusLine ?? DEFAULT_TUI_STATUS_ITEMS);
+      return state.statusLineDraft;
+    };
+    const refreshRights = (): void => {
+      const active = draftNow();
+      for (const opt of menu.options) opt.right = statusLineOptionRight(active, opt.value);
+    };
+    const name = key.name;
+    if (name === 'up' || name === 'down') {
+      const n = menu.options.length;
+      if (n > 0) menu.selectedIndex = (menu.selectedIndex + (name === 'up' ? -1 : 1) + n) % n;
+      return true;
+    }
+    if (name === 'escape' || name === 'esc') {
+      closeMenu(state);
+      return true;
+    }
+    if (name === 'return' || name === 'kpenter' || name === 'linefeed') {
+      const next = [...draftNow()];
+      state.statusLine = next;
+      state.statusLineSave = [...next];
+      state.statusLineDraft = null;
+      state.menu = null;
+      state.status = '';
+      return true;
+    }
+    if (name === 'left' || name === 'right') {
+      const id = menu.options[menu.selectedIndex]?.value;
+      if (id) state.statusLineDraft = moveStatusLineItem(draftNow(), id, name === 'left' ? -1 : 1);
+      refreshRights();
+      return true;
+    }
+    if (name === 'space' || name === ' ' || key.sequence === ' ') {
+      const id = menu.options[menu.selectedIndex]?.value;
+      if (id) state.statusLineDraft = toggleStatusLineItem(draftNow(), id);
+      refreshRights();
+      return true;
+    }
+    return true; // 模态面板消费其它按键，不泄漏到输入框
+  }
+  // 主题面板（OpenCode DialogThemeList 对等）：输入过滤（数字在空查询时保留直选）、
+  // Backspace 删除查询、↑/↓ 高亮即预览（立即切换 state.themeName/themeMode 由下一帧重绘）、
+  // Enter 确认持久化、Esc 还原初始主题（closeMenu）。
+  if (menu.id === 'theme') {
+    const lang = state.language;
+    if (key.name === 'backspace') {
+      menu.query = Array.from(menu.query ?? '').slice(0, -1).join('');
+      rebuildThemeMenu(menu, state);
+      const opt = menu.options[menu.selectedIndex];
+      previewThemeOption(state, opt?.value);
+      if (opt && !opt.group) menu.currentValue = opt.value;
+      return true;
+    }
+    const ch = modelSearchChar(key);
+    if (ch !== null && !(/^[1-9]$/.test(ch) && !(menu.query ?? ''))) {
+      menu.query = (menu.query ?? '') + ch;
+      rebuildThemeMenu(menu, state);
+      const opt = menu.options[menu.selectedIndex];
+      previewThemeOption(state, opt?.value);
+      if (opt && !opt.group) menu.currentValue = opt.value;
+      return true;
+    }
+    if (key.name === 'up' || key.name === 'down') {
+      const n = menu.options.length;
+      let i = menu.selectedIndex;
+      for (let k = 0; k < n; k++) {
+        i = (i + (key.name === 'up' ? -1 : 1) + n) % n;
+        if (!menu.options[i]!.group) break;
+      }
+      menu.selectedIndex = i;
+      const opt = menu.options[i];
+      previewThemeOption(state, opt?.value);
+      if (opt && !opt.group) menu.currentValue = opt.value;
+      return true;
+    }
+    if (key.name === 'return' || key.name === 'kpenter' || key.name === 'linefeed') {
+      confirmMenu(state);
+      return true;
+    }
+    if (key.name === 'escape' || key.name === 'esc') {
+      closeMenu(state);
+      return true;
+    }
+    // 数字键在空查询时保留直接确认（兼容既有键盘路径）：由通用 switch 处理；
+    // 其余按键（如 Ctrl+U）不泄漏给输入框
+    if (/^[1-9]$/.test(key.name || '') && !(menu.query ?? '')) {
+      // fallthrough below (switch handles digits)
+    } else {
+      return true;
+    }
+  }
+  // 模型面板搜索（OpenCode dialog-model 对等）：可打印字符过滤、Backspace 删除、
+  // Ctrl+F 切换收藏（写 state.favoriteModels 并重建收藏分组）；数字在 query 为空时保留直选。
+  if (menu.id === 'model') {
+    if (key.name === 'tab') {
+      // provider 切换（OpenCode DialogModel provider 维度）：Tab/Shift+Tab 循环 全部 → 各 provider
+      const providers = [...new Set((state.modelEndpoints ?? []).map((e) => e.provider).filter((p): p is string => !!p))].sort();
+      if (providers.length > 0) {
+        const cycle = ['', ...providers];
+        const cur = menu.providerFilter ?? '';
+        const idx = Math.max(0, cycle.indexOf(cur));
+        const next = cycle[(idx + (key.shift ? -1 : 1) + cycle.length) % cycle.length]!;
+        menu.providerFilter = next;
+        menu.title = `${t(state.language, 'menu.model.title')}${next ? ` · ${next}` : ''}`;
+        rebuildModelMenu(menu, state);
+      }
+      return true;
+    }
+    if (key.ctrl && (key.name === 'f' || key.name === 'F')) {
+      const opt = menu.options[menu.selectedIndex];
+      if (opt && !opt.group) {
+        const pref = modelPrefKey(opt.value);
+        state.favoriteModels = toggleFavoriteModel(state.favoriteModels, pref);
+        state.modelPrefsSave = true;
+        rebuildModelMenu(menu, state);
+        const idx = menu.options.findIndex((o) => !o.group && o.value === opt.value);
+        menu.selectedIndex = idx >= 0 ? idx : Math.max(0, menu.options.findIndex((o) => !o.group));
+        menu.scrollTop = 0;
+      }
+      return true;
+    }
+    if (key.name === 'backspace') {
+      menu.query = Array.from(menu.query ?? '').slice(0, -1).join('');
+      rebuildModelMenu(menu, state);
+      return true;
+    }
+    const ch = modelSearchChar(key);
+    if (ch !== null && !(/^[1-9]$/.test(ch) && !(menu.query ?? ''))) {
+      menu.query = (menu.query ?? '') + ch;
+      rebuildModelMenu(menu, state);
+      return true;
+    }
+  }
   switch (key.name) {
     case 'up': {
       let i = menu.selectedIndex;
@@ -469,6 +661,41 @@ export function applyContextLimitChoice(
     if (!res.ok) pushCmdLine(state, { kind: 'warn', text: res.message });
   }
 }
+/* ---------------- 模型 / 状态行面板辅助 ---------------- */
+function modelSearchChar(key: TuiKey): string | null {
+  if (key.ctrl || key.meta || key.super || key.option) return null;
+  if (key.name === 'space' || key.name === ' ') return ' ';
+  if (key.name && Array.from(key.name).length === 1 && key.name >= ' ' && key.name !== '\x7f') return key.name;
+  return null;
+}
+function rebuildModelMenu(menu: NonNullable<TuiState['menu']>, state: TuiState): void {
+  if (!menu.rebuildOptions) return;
+  menu.options = menu.rebuildOptions(menu.query ?? '', state);
+  const first = menu.options.findIndex((o) => !o.group);
+  menu.selectedIndex = first >= 0 ? first : 0;
+  menu.scrollTop = 0;
+  menu.window = undefined;
+}
+
+/** 打开状态行配置面板（/settings statusline）：空格开关 · ←→ 排序 · Enter 保存 · Esc 取消 */
+export function openStatuslineMenu(state: TuiState): void {
+  const active = normalizeStatusLine(state.statusLine ?? DEFAULT_TUI_STATUS_ITEMS);
+  state.statusLineDraft = [...active];
+  const lang = state.language;
+  state.menu = {
+    id: 'statusline',
+    title: t(lang, 'menu.statusline.title'),
+    options: TUI_STATUS_ITEMS.map((item) => ({
+      label: lang === 'en' ? item.labelEn : item.label,
+      value: item.id,
+      right: statusLineOptionRight(active, item.id),
+    })),
+    selectedIndex: 0,
+    currentValue: '',
+    scrollTop: 0,
+  };
+}
+
 /** 打开模型切换面板（/model）：列出可用模型（附元数据摘要），高亮当前；↑/↓/数字 + Enter/Esc 操作。
  *  endpoints 可选：存在 provider 分组时按 provider 插入组头行（dim、不可选中），
  *  全扁平（无 provider）时不插组头——面板形态与旧版完全一致。 */
@@ -481,33 +708,70 @@ export function openModelMenu(
   const base = (entries.length > 0 ? entries : [state.model || 'gpt-4o-mini']).map((m) =>
     typeof m === 'string' ? { label: m, value: m } : m
   );
-  const hasGroups = !!endpoints?.some((m) => m.provider);
-  const options: { label: string; value: string; group?: boolean }[] = [];
-  if (hasGroups) {
-    let prev: string | null = null;
-    for (const m of base) {
-      const ep = endpoints?.find((e) => e.name === m.value);
-      const g = ep?.provider ?? '';
-      if (g !== prev) {
-        options.push({ label: g ? `[${g}]` : t(state.language, 'menu.model.ungrouped'), value: '__group__', group: true });
-        prev = g;
-      }
-      options.push({ ...m, value: g ? `${g}\u0000${m.value}` : m.value });
-    }
-  } else {
-    options.push(...base);
-  }
-  let currentOption = options.findIndex((o) => !o.group &&
-    (o.value === current || o.value === `${state.provider}\u0000${current}`));
-  if (currentOption < 0) currentOption = options.findIndex(o => !o.group && o.value.split('\u0000').pop() === current);
+  const baseTitle = t(state.language, 'menu.model.title');
+  const optionsFor = (query: string, st: TuiState): ModelPickerOption[] => {
+    const filter = st.menu?.id === 'model' ? st.menu.providerFilter ?? '' : '';
+    const filtered = filter
+      ? base.filter((entry) => {
+          const name = entry.value.includes('\u0000') ? entry.value.split('\u0000').pop()! : entry.value;
+          const ep = endpoints?.find((e) => e.name === name || `${e.provider ?? ''}/${e.name}` === name || e.name === entry.value);
+          return (ep?.provider ?? '') === filter;
+        })
+      : base;
+    return buildModelPickerOptions(filtered, endpoints, st.favoriteModels ?? [], st.recentModels ?? [], query, st.language);
+  };
+  const options = optionsFor('', state);
+  const findCurrent = (list: typeof options): number => {
+    let idx = list.findIndex((o) => !o.group && (o.value === current || o.value === `${state.provider}\u0000${current}` || modelPrefKey(o.value) === current));
+    if (idx < 0) idx = list.findIndex((o) => !o.group && o.value.split('\u0000').pop() === current);
+    return idx;
+  };
+  const currentOption = findCurrent(options);
   let idx = Math.max(0, currentOption);
   if (options[idx]?.group) idx = Math.max(0, options.findIndex((o) => !o.group)); // 兜底：初始不在组头
   state.menu = {
     id: 'model',
-    title: t(state.language, 'menu.model.title'),
+    title: baseTitle,
     options,
     selectedIndex: idx,
     currentValue: currentOption >= 0 ? options[currentOption]!.value : current,
+    scrollTop: 0,
+    query: '',
+    providerFilter: '',
+    rebuildOptions: optionsFor,
+  };
+}
+
+/** 模型变体同选（OpenCode DialogModel → DialogVariant 对等）：选中模型后若当前变体无效
+ * 且模型提供命名 variants / 思考级别选项，则打开第二级变体选择面板。 */
+export function buildModelVariantMenu(state: TuiState, provider: string, model: string): TuiMenu | null {
+  const ep = (state.modelEndpoints ?? []).find((e) => e.name === model && (!provider || !e.provider || e.provider === provider))
+    ?? (state.modelEndpoints ?? []).find((e) => e.name === model);
+  if (!ep) return null; // 无端点元数据（旧快照/手工 state）不弹二级变体面板
+  const efforts = [...new Set((ep.reasoningEffortOptions ?? state.reasoningEffortOptions ?? []).filter((v): v is string => typeof v === 'string' && !!v))];
+  const named = Object.entries(ep?.variants ?? {});
+  const current = state.activeVariant ? `variant:${state.activeVariant}` : (state.reasoningEffort || '__default__');
+  const currentValid = current !== '__default__' && (current.startsWith('variant:')
+    ? named.some(([id]) => `variant:${id}` === current)
+    : efforts.includes(current));
+  if (currentValid) return null; // OpenCode：当前 variant 仍有效 → 直接关闭
+  if (efforts.length === 0 && named.length === 0) return null;
+  const lang = state.language;
+  const options: TuiMenu['options'] = [
+    { label: t(lang, 'menu.variants.default'), value: '__default__' },
+    ...efforts.map((v) => ({ label: v, value: v })),
+    ...named.map(([id, def]) => ({
+      label: `${id}${def.description ? ` · ${def.description}` : ''}${def.reasoningEffort ? ` · ${def.reasoningEffort}` : ''}`,
+      value: `variant:${id}`,
+    })),
+  ];
+  const idx = options.findIndex((o) => o.value === current);
+  return {
+    id: 'model-variant',
+    title: t(lang, 'menu.variants.subtitle'),
+    options,
+    selectedIndex: idx >= 0 ? idx : 0,
+    currentValue: current,
     scrollTop: 0,
   };
 }
@@ -634,6 +898,8 @@ export function openSettingsMenu(state: TuiState): void {
       { label: t(state.language, 'settings.doctor'), value: 'doctor' },
       { label: t(state.language, 'settings.help'), value: 'help' },
       { label: t(state.language, 'settings.models'), value: 'models' },
+      { label: t(state.language, 'settings.keymap'), value: 'keymap' },
+      { label: t(state.language, 'settings.statusline'), value: 'statusline' },
     ],
     selectedIndex: 0,
     currentValue: '',
@@ -653,6 +919,32 @@ export function openLanguageMenu(state: TuiState): void {
   };
 }
 
+/** 打开快捷键面板（/keymap 或 /settings → keymap）：列出动作与当前绑定，选中进入按键捕获 */
+export function openKeymapMenu(state: TuiState): void {
+  const km = state.keymap ?? resolveKeymap();
+  const lang = state.language;
+  const options: { label: string; value: string; right?: string }[] = [];
+  options.push({ label: actionLabel('leader', lang), value: 'leader', right: km.leader });
+  for (const def of km.defs) {
+    if (def.id === 'leader' || def.hidden) continue;
+    const list = km.actions[def.id] ?? [];
+    options.push({
+      label: actionLabel(def.id, lang),
+      value: def.id,
+      right: list.length > 0 ? list.join(', ') : t(lang, 'keymap.unboundLabel'),
+    });
+  }
+  const warn = km.conflicts.length + km.errors.length;
+  state.menu = {
+    id: 'keymap',
+    title: warn > 0 ? `${t(lang, 'menu.keymap.title')} (${warn})` : t(lang, 'menu.keymap.title'),
+    options,
+    selectedIndex: 0,
+    currentValue: '',
+    scrollTop: 0,
+  };
+}
+
 /** 确认当前选项：按面板 id 分发处理（theme → 切换 themeMode；permission → 切换权限档位；variants → 思考级别），然后关闭面板 */
 export function confirmMenu(state: TuiState): void {
   const menu = state.menu;
@@ -661,6 +953,16 @@ export function confirmMenu(state: TuiState): void {
   if (!opt || opt.group) return; // 组头行不可选中
   const copyTargets = menu.id === 'copy' ? state.copyTargets : null;
   state.copyTargets = null;
+  if (menu.id === 'statusline') {
+    // 状态行面板（鼠标/确认路径）：保存工作副本并关闭
+    const next = [...(state.statusLineDraft ?? normalizeStatusLine(state.statusLine ?? DEFAULT_TUI_STATUS_ITEMS))];
+    state.statusLine = next;
+    state.statusLineSave = [...next];
+    state.statusLineDraft = null;
+    state.menu = null;
+    state.status = '';
+    return;
+  }
   if (menu.resolve) {
     state.menu = null;
     state.status = '';
@@ -670,8 +972,11 @@ export function confirmMenu(state: TuiState): void {
   const lang = state.language;
   const label = opt.label; // 会话恢复等保留确认面板的菜单项用
   if (menu.id === 'theme') {
-    // 切换主题：只生效不弹提示面板（用户要求「做完设置不需要 pop 显示」）
-    state.themeMode = opt.value as TuiThemeMode;
+    // 切换主题：只生效不弹提示面板；记录持久化意图（config.theme.name/mode），清除 Esc 还原点
+    if (opt.value.startsWith('theme:')) state.themeName = opt.value.slice('theme:'.length);
+    else if (opt.value === 'system' || opt.value === 'light' || opt.value === 'dark') state.themeMode = opt.value;
+    state.themeMenuInitial = null;
+    state.themeSave = { name: state.themeName, mode: state.themeMode };
   } else if (menu.id === 'permission') {
     // 切换权限档位：interactive 每轮把 state.permission 同步进 runOpts.permission
     // 并 setTier 到共用闸门（子代理同步）；只生效不弹提示面板
@@ -701,9 +1006,35 @@ export function confirmMenu(state: TuiState): void {
     state.model = model;
     state.modelProvider = provider || null;
     state.modelSave = model;
+    // 最近使用（OpenCode recent 对等）：记录 provider/model 键并写回配置
+    state.recentModels = rememberRecentModel(state.recentModels, modelPrefKey(opt.value));
+    state.modelPrefsSave = true;
     // 即时应用（interactive 注入的 syncModel）：重建 client + footer 组名/思考级别/
     // 上下文上限/压缩预算随新模型刷新——此前只记录意图，要等下一次提交才生效
     state.applyModelSwitch?.();
+    // variant 同选（OpenCode select→DialogVariant）：当前变体无效且有可选变体时打开二级面板
+    const variantMenu = buildModelVariantMenu(state, provider, model);
+    if (variantMenu) {
+      state.menu = variantMenu;
+      state.status = '';
+      return;
+    }
+  } else if (menu.id === 'model-variant') {
+    // 模型 Picker 第二级：选择命名 variant / 思考级别 / 默认（清回模型默认）
+    if (opt.value === '__default__') {
+      const ep = (state.modelEndpoints ?? []).find((e) => e.name === state.model)
+        ?? (state.modelEndpoints ?? []).find((e) => e.name === state.model.split('/').pop());
+      state.activeVariant = null;
+      state.reasoningEffort = ep?.reasoningEffort ?? '';
+      state.variantsSave = null;
+    } else if (opt.value.startsWith('variant:')) {
+      state.activeVariant = opt.value.slice('variant:'.length);
+      state.variantsSave = opt.value;
+    } else {
+      state.activeVariant = null;
+      state.reasoningEffort = opt.value;
+      state.variantsSave = opt.value;
+    }
   } else if (menu.id === 'session') {
     // 恢复会话：confirmMenu 是纯 state 操作拿不到回调——这里只记录意图
     // （state.sessionPick = 会话 id），interactive 每轮异步加载并恢复（见 interactive.ts）。
@@ -749,6 +1080,10 @@ export function confirmMenu(state: TuiState): void {
       openLanguageMenu(state);
     } else if (opt.value === 'theme') {
       openThemeMenu(state);
+    } else if (opt.value === 'keymap') {
+      openKeymapMenu(state);
+    } else if (opt.value === 'statusline') {
+      openStatuslineMenu(state);
     } else if (opt.value === 'tokens') {
       // 当次 token 统计开关：无编辑器面板，选择即切换（静默，同原 /tokens 命令）——
       // 关闭菜单 + 清状态栏；内容流里 tokens 模块即时出现/消失
@@ -785,6 +1120,13 @@ export function confirmMenu(state: TuiState): void {
       pushCmdLine(state, { kind: 'meta', text: `已复制到剪贴板：${name}（${target.chars} 字符）` }, '/copy');
       pushToast(state, t(lang, 'toast.copied'), 'success');
     }
+  } else if (menu.id === 'keymap') {
+    // /keymap：选中动作 → 进入按键捕获态（interactive 按键 handler 捕获下一键并持久化）
+    state.menu = null;
+    state.status = '';
+    state.keymapCapture = opt.value;
+    pushToast(state, tf(state.language, 'keymap.capture', { name: actionLabel(opt.value, state.language) }), 'info');
+    return;
   } else if (menu.id === 'language') {
     // 切换界面语言：立即生效（state.language 驱动全部界面 chrome 重绘），
     // 记录待持久化意图（interactive 每轮写入配置文件 language 字段）；
@@ -803,8 +1145,15 @@ export function confirmMenu(state: TuiState): void {
 /** 取消面板：原样关闭（导出供测试/其它调用方复用） */
 export function closeMenu(state: TuiState): void {
   const resolve = state.menu?.resolve;
+  // 主题面板 Esc/关闭：还原打开时主题（OpenCode DialogThemeList onCleanup themes.set(initial) 对等）
+  if (state.menu?.id === 'theme' && state.themeMenuInitial) {
+    state.themeName = state.themeMenuInitial.name;
+    state.themeMode = state.themeMenuInitial.mode;
+    state.themeMenuInitial = null;
+  }
   state.menu = null;
   state.copyTargets = null;
+  state.statusLineDraft = null;
   state.status = '';
   resolve?.(null);
 }

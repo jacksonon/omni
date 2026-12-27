@@ -25,13 +25,56 @@ export interface ApprovalRequest {
   reason: string;
 }
 
+/**
+ * 审批拒绝并附带纠正说明（Codex「No, and tell Codex what to do differently」对等）：
+ * 调用方返回对象形式时，Safety 把 feedback 拼进拒绝原因回传模型（tool result 的
+ * 「已拦截：…」），模型据此调整方案；boolean 返回值保持兼容。
+ */
+export interface ApprovalRejection {
+  allow: false;
+  feedback?: string;
+}
+/** 允许本次或本会话记住（OpenCode permission once/always、Codex Approved/ApprovedForSession 对等） */
+export interface ApprovalAllowance {
+  allow: true;
+  /** true = 本会话内同工具 + 同摘要自动放行（Codex "Allow for session" / OpenCode "always"） */
+  remember?: boolean;
+}
+export type ApprovalResponse = boolean | ApprovalAllowance | ApprovalRejection;
+
+/** 归一化审批结果：仅 true/allow:true 表示放行（fail-safe，任何异常/对象均视为拒绝）。 */
+export function approvalAllowed(res: ApprovalResponse | null | undefined): boolean {
+  if (res === true) return true;
+  if (typeof res === 'object' && res !== null) return (res as { allow?: unknown }).allow === true;
+  return false;
+}
+
+/** 提取拒绝时用户给出的纠正说明（无则空串）。 */
+export function approvalFeedback(res: ApprovalResponse | null | undefined): string {
+  if (!res || typeof res !== 'object') return '';
+  const fb = (res as { feedback?: unknown }).feedback;
+  return typeof fb === 'string' ? fb.trim() : '';
+}
+
+/** 是否请求本会话记住该审批（allow:true + remember:true） */
+export function approvalRememberSession(res: ApprovalResponse | null | undefined): boolean {
+  if (!res || typeof res !== 'object' || res === null) return false;
+  if ((res as { allow?: unknown }).allow !== true) return false;
+  return (res as { remember?: unknown }).remember === true;
+}
+
+/** 会话记住键：工具 + 精确摘要（与 MiniOutput 的 codex allow-for-session 同口径） */
+export function approvalSessionKey(tool: string, summary: string): string {
+  return `${tool}::${summary.trim()}`;
+}
+
 export interface SafetyOptions {
   /** 权限分级（default full = 直通，兼容无配置调用） */
   tier: PermissionTier;
   /** 是否写审计日志 */
   audit: boolean;
-  /** 审批回调（返回 true = 允许执行；缺省 = 拒绝，fail-safe） */
-  requestApproval?: (req: ApprovalRequest) => Promise<boolean> | boolean;
+  /** 审批回调（返回 true = 允许执行；对象 = 拒绝并附纠正说明；缺省 = 拒绝，fail-safe） */
+  requestApproval?: (req: ApprovalRequest) => Promise<ApprovalResponse> | ApprovalResponse;
   /** 参数人类可读摘要（传 formatToolCall 复用；缺省用工具名） */
   summarize?: (tool: string, args: Record<string, unknown>) => string;
   /** 用户/项目级危险命令扩展正则（config dangerousPatterns；缺省无） */
@@ -118,13 +161,19 @@ export class Safety {
         return { allow: false, reason: `自动审阅拒绝：${verdict.reason || '判定为高风险操作'}` };
       }
     }
-    // 需要审批：交给 Output 层的回调（console readline / TUI 审批卡片）
-    const ok = await this.requestApproval({ tool: tool.name, summary, reason });
-    this.record(tool.name, summary, ok ? 'approved' : 'rejected');
-    return ok ? { allow: true } : { allow: false, reason: '用户拒绝了该操作' };
+    // 需要审批：交给 Output 层的回调（console readline / TUI 审批卡片 / mini 菜单）
+    const res = await this.requestApproval({ tool: tool.name, summary, reason });
+    const allowed = approvalAllowed(res);
+    const feedback = approvalFeedback(res);
+    this.record(tool.name, summary, allowed ? 'approved' : feedback ? 'rejected:feedback' : 'rejected');
+    if (allowed) return { allow: true };
+    return {
+      allow: false,
+      reason: feedback ? `用户拒绝了该操作，并说明：${feedback}` : '用户拒绝了该操作',
+    };
   }
 
-  private async requestApproval(req: ApprovalRequest): Promise<boolean> {
+  private async requestApproval(req: ApprovalRequest): Promise<ApprovalResponse> {
     try {
       return await withPetInteraction('approval', () => (this.opts.requestApproval ?? (() => false))(req));
     } catch {

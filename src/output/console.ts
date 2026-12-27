@@ -8,6 +8,7 @@
  * - 管道模式（非 TTY）：思考不内联，仅提示落盘路径；颜色自动禁用
  */
 import readline from 'node:readline/promises';
+import { emitAttention } from './terminal-notify.js';
 import type { Interface as ReadlineInterface } from 'node:readline';
 import { stdin as input, stderr as errOut } from 'node:process';
 import { printBanner } from '../cli/banner.js';
@@ -17,7 +18,7 @@ import type { HookEventName } from '../hooks/index.js';
 import type { ThinkingDisplay } from '../agent/types.js';
 import { createThinkingDisplay } from '../agent/thinking.js';
 import type { ApprovalRequest } from '../safety/index.js';
-import type { AskResult } from '../tools/ask.js';
+import { buildAskResult, type AskQuestion, type AskResult } from '../tools/ask.js';
 import { bold, createSpinner, cyan, dim, green, isTTY, red, useColor, yellow, type Spinner } from '../ui.js';
 import { inlineMathToText } from '../tui/markdown.js';
 import { cardBottomLine, cardContentLine, cardSepLine, countDiffLines, editToUnifiedDiff, isExitCodeZeroLine, prefixLines, unifiedDiff, wrapText } from './format.js';
@@ -146,7 +147,9 @@ export class ConsoleOutput implements Output {
     this.spinner?.stop(red('✗ 请求失败'));
     this.spinner = null;
     // 打印实际错误（401/网络/端点等），用户才能知道修什么（发消息闪退的排查线索）
-    console.log(red(`✗ ${(err as Error)?.message ?? String(err)}`));
+    const msg = String((err as Error)?.message ?? err);
+    console.log(red(`✗ ${msg}`));
+    emitAttention(this, { kind: 'error', message: `请求失败：${msg}` });
   }
 
   /** fallback 回退成功（P0）：dim 行提示（回退已生效，仅告知） */
@@ -525,6 +528,7 @@ export class ConsoleOutput implements Output {
   private interactionTail: Promise<void> = Promise.resolve();
   requestApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<boolean> {
     if (signal?.aborted) return Promise.resolve(false);
+    emitAttention(this, { kind: 'permission', message: `需要审批：${req.tool} · ${req.summary}` });
     let resolveMe!: (b: boolean) => void;
     const p = new Promise<boolean>((r) => (resolveMe = r));
     const cancel = () => resolveMe(false);
@@ -561,6 +565,7 @@ export class ConsoleOutput implements Output {
    */
   askUser(question: string, options: string[], multiple: boolean, signal?: AbortSignal): Promise<AskResult | null> {
     if (signal?.aborted) return Promise.resolve(null);
+    emitAttention(this, { kind: 'question', message: `需要回答：${question}` });
     let resolveMe!: (r: AskResult | null) => void;
     const p = new Promise<AskResult | null>((r) => (resolveMe = r));
     const cancel = () => resolveMe(null);
@@ -577,12 +582,49 @@ export class ConsoleOutput implements Output {
     return p;
   }
 
-  private async promptAskUser(question: string, options: string[], multiple: boolean, signal?: AbortSignal): Promise<AskResult | null> {
+  /** 多问题批量提问（OpenCode question / Codex request_user_input 对等）：逐题 readline，进度 1/N */
+  askQuestions(questions: AskQuestion[], signal?: AbortSignal): Promise<AskResult | null> {
+    if (signal?.aborted) return Promise.resolve(null);
+    emitAttention(this, { kind: 'question', message: `需要回答：${questions[0]?.question ?? ''}` });
+    let resolveMe!: (r: AskResult | null) => void;
+    const p = new Promise<AskResult | null>((r) => (resolveMe = r));
+    const cancel = () => resolveMe(null);
+    signal?.addEventListener('abort', cancel, { once: true });
+    this.interactionTail = this.interactionTail.then(async () => {
+      try {
+        if (signal?.aborted) { resolveMe(null); return; }
+        const answers: string[][] = [];
+        for (let i = 0; i < questions.length; i++) {
+          const q = questions[i]!;
+          const title = questions.length > 1
+            ? `[${i + 1}/${questions.length}${q.header ? ` · ${q.header}` : ''}] ${q.question}`
+            : q.question;
+          const r = await this.promptAskUser(
+            title, q.options.map((o) => o.label), q.multiple, signal,
+            q.options.map((o) => o.description)
+          );
+          if (!r) { resolveMe(null); return; }
+          answers.push(Array.isArray(r.choices) ? r.choices.slice() : (r.choice ? [r.choice] : []));
+        }
+        resolveMe(buildAskResult(questions, answers));
+      } catch {
+        resolveMe(null);
+      } finally {
+        signal?.removeEventListener('abort', cancel);
+      }
+    });
+    return p;
+  }
+
+  private async promptAskUser(
+    question: string, options: string[], multiple: boolean, signal?: AbortSignal,
+    descriptions?: (string | undefined)[]
+  ): Promise<AskResult | null> {
     if (signal?.aborted || !isTTY || !input.isTTY) return null; // 管道模式无法交互
     this.spinner?.stop();
     this.spinner = null;
     this.outSeq++;
-    const lines = options.map((o, i) => `  ${i + 1}. ${o}`);
+    const lines = options.map((o, i) => `  ${i + 1}. ${o}${descriptions?.[i] ? ` — ${descriptions[i]}` : ''}`);
     const ans = await this.question(
       `\n${cyan('?')} ${question}（${multiple ? '多选' : '单选'}）\n${lines.join('\n')}\n  ${dim('自定义：直接输入内容')}\n  输入选项序号${multiple ? '（逗号分隔可多选）' : ''}或自定义文本，回车确认；空输入取消：`,
       signal

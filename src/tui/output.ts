@@ -8,15 +8,17 @@ import { execSync } from 'node:child_process';
 import type { ThinkingDisplay } from '../agent/types.js';
 import type { OmniConfig } from '../config/index.js';
 import type { HookEventName } from '../hooks/index.js';import type { Output, StreamProgress, TokenUsage, ToolResultDetail } from '../output/types.js';
-import type { ApprovalRequest } from '../safety/index.js';
-import type { AskResult } from '../tools/ask.js';
+import { approvalSessionKey, type ApprovalRequest, type ApprovalResponse } from '../safety/index.js';
+import { legacyAskQuestions, type AskQuestion, type AskResult } from '../tools/ask.js';
 import { VERSION } from '../version.js';
 import type { TuiSession } from './render.js';
-import { appendLine, clearLines, DELEGATE_ITEM_MAX, openCmdPanel, pushCmdLine, pushLine, pushToast, SPINNER_FRAMES, type DelegateRun, type ToolCard, type TuiState, type ToolStatus, type TuiToastType } from './state.js';
+import { appendLine, clearLines, DELEGATE_ITEM_MAX, markNotificationRead, openCmdPanel, pushCmdLine, pushLine, pushNotification, pushNotificationEvent, pushToast, SPINNER_FRAMES, type DelegateRun, type ToolCard, type TuiState, type ToolStatus, type TuiToastType } from './state.js';
 import { closeMenu, pushHelpText } from './commands.js';
 import { t, tf } from './i18n.js';
 
 export class TuiOutput implements Output {
+  /** 终端 attention 通知钩子（interactive 注入：attention.notifications 开启时触发 OSC9/OSC777/BEL） */
+  onAttention?: (event: { kind: 'done' | 'permission' | 'question' | 'error'; message: string; title?: string }) => void;
   readonly exitOnCtrlC = true; // TUI 渲染器处理 Ctrl+C（有输入时清空输入框、空输入退出），main 不注册自己的 SIGINT
   readonly thinking: ThinkingDisplay;
 
@@ -375,8 +377,10 @@ export class TuiOutput implements Output {
     const lang = this.state.language;
     this.state.status = t(lang, 'status.requestFailed');
     pushLine(this.state, { kind: 'warn', text: `${t(lang, 'status.requestFailed')}：${(err as Error)?.message ?? String(err)}` });
-    // 请求失败 → 右上角错误 toast（对话流 warn 行保留，双通道提示）
-    this.pushToast(`${t(lang, 'status.requestFailed')}：${(err as Error)?.message ?? String(err)}`, 'error');
+    // 请求失败 → 通知中心（未读 error）+ 右上角错误 toast（对话流 warn 行保留，三通道提示）
+    const failMsg = `${t(lang, 'status.requestFailed')}：${(err as Error)?.message ?? String(err)}`;
+    pushNotificationEvent(this.state, 'error', failMsg, { type: 'error' });
+    this.onAttention?.({ kind: 'error', message: failMsg, title: this.state.sessionTitle || 'Omni' });
     this.schedulePaint();
   }
 
@@ -634,7 +638,12 @@ export class TuiOutput implements Output {
       kind: ok ? 'meta' : 'warn',
       text: `${ok ? '✓' : '✗'} 后台子代理「${r.name}」${ok ? '完成' : '失败'} · ${(r.durationMs / 1000).toFixed(1)}s（结果已注入对话）`,
     });
-    pushToast(this.state, `${ok ? '✓' : '✗'} 后台子代理「${r.name}」${ok ? '完成' : '失败'}`, ok ? 'success' : 'error');
+    pushNotificationEvent(
+      this.state,
+      ok ? 'subagent' : 'error',
+      `后台子代理「${r.name}」${ok ? '完成' : '失败'}`,
+      { type: ok ? 'success' : 'error' }
+    );
     this.schedulePaint();
   }
 
@@ -789,8 +798,14 @@ export class TuiOutput implements Output {
    * resolver 挂在 state.approvalResolve 上——startTui（鼠标）与 interactive（按键）
    * 无需反向依赖 TuiOutput 即可完成审批。
    */
-  private approvalQueue: { req: ApprovalRequest; resolve: (b: boolean) => void }[] = [];
-  private activeApproval: { req: ApprovalRequest; resolve: (b: boolean) => void } | null = null;
+  private approvalQueue: { req: ApprovalRequest; resolve: (res: ApprovalResponse) => void; noteId?: number }[] = [];
+  private activeApproval: { req: ApprovalRequest; resolve: (res: ApprovalResponse) => void; noteId?: number } | null = null;
+  /** 本会话记住的审批（Codex ApprovedForSession / OpenCode always）：工具 + 精确摘要 */
+  private sessionApprovals = new Set<string>();
+  /** 清掉会话记住（/new 切新会话时与 MiniOutput 对齐） */
+  clearSessionApprovals(): void {
+    this.sessionApprovals.clear();
+  }
   private interactionAdvanceQueued = false;
   /** 下一张交互卡片延后到当前按键广播结束，避免一次 Enter 同时消费两张卡片。 */
   private advanceInteractions(): void {
@@ -803,24 +818,33 @@ export class TuiOutput implements Output {
     });
   }
 
-  requestApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<boolean> {
+  requestApproval(req: ApprovalRequest, signal?: AbortSignal): Promise<ApprovalResponse> {
     return new Promise((resolve) => {
       if (signal?.aborted) { resolve(false); return; }
+      // 本会话已记住：同工具同摘要直接放行，不再弹卡
+      if (this.sessionApprovals.has(approvalSessionKey(req.tool, req.summary))) {
+        resolve({ allow: true, remember: true });
+        return;
+      }
       let settled = false;
       const cancel = () => entry.resolve(false);
-      const entry = { req, resolve: (allow: boolean) => {
+      const entry: { req: ApprovalRequest; resolve: (res: ApprovalResponse) => void; noteId?: number } = { req, resolve: (res: ApprovalResponse) => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', cancel);
         const index = this.approvalQueue.indexOf(entry);
         if (index >= 0) this.approvalQueue.splice(index, 1);
+        if (entry.noteId !== undefined) markNotificationRead(this.state, entry.noteId);
         if (this.activeApproval === entry) {
           this.activeApproval = null;
           this.state.approval = null;
           this.state.approvalResolve = null;
           this.state.status = '';
         }
-        resolve(allow);
+        if (typeof res === 'object' && res !== null && res.allow === true && res.remember === true) {
+          this.sessionApprovals.add(approvalSessionKey(req.tool, req.summary));
+        }
+        resolve(res);
         this.schedulePaint();
         this.advanceInteractions();
       } };
@@ -840,7 +864,15 @@ export class TuiOutput implements Output {
     this.state.mention = null;
     const next = this.approvalQueue.shift()!;
     this.activeApproval = next;
-    this.state.approval = { tool: next.req.tool, summary: next.req.summary, reason: next.req.reason };
+    const permMsg = tf(this.state.language, 'notify.permission', { tool: next.req.tool });
+    const note = pushNotification(
+      this.state,
+      'permission',
+      permMsg
+    );
+    this.onAttention?.({ kind: 'permission', message: permMsg, title: this.state.sessionTitle || 'Omni' });
+    next.noteId = note.id;
+    this.state.approval = { tool: next.req.tool, summary: next.req.summary, reason: next.req.reason, feedbackMode: false, feedback: '' };
     this.state.approvalResolve = next.resolve;
     this.state.status = tf(this.state.language, 'status.approval', { tool: next.req.tool });
     // 审批卡追加在内容流末尾：用户上滚阅读时必须回到跟随态，确保危险操作内容可见。
@@ -854,19 +886,20 @@ export class TuiOutput implements Output {
    * interactive（Enter 自定义提交）无需反向依赖 TuiOutput 即可完成提问。
    * 并行多个提问串行展示（与审批卡片同队列模式）。
    */
-  private askQueue: { question: string; options: string[]; multiple: boolean; resolve: (r: AskResult | null) => void }[] = [];
-  private activeAsk: { question: string; options: string[]; multiple: boolean; resolve: (r: AskResult | null) => void } | null = null;
-  askUser(question: string, options: string[], multiple: boolean, signal?: AbortSignal): Promise<AskResult | null> {
+  private askQueue: { questions: AskQuestion[]; batch: boolean; resolve: (r: AskResult | null) => void; noteId?: number }[] = [];
+  private activeAsk: { questions: AskQuestion[]; batch: boolean; resolve: (r: AskResult | null) => void; noteId?: number } | null = null;
+  private enqueueAsk(questions: AskQuestion[], batch: boolean, signal?: AbortSignal): Promise<AskResult | null> {
     return new Promise((resolve) => {
       if (signal?.aborted) { resolve(null); return; }
       let settled = false;
       const cancel = () => entry.resolve(null);
-      const entry = { question, options, multiple, resolve: (answer: AskResult | null) => {
+      const entry: { questions: AskQuestion[]; batch: boolean; resolve: (answer: AskResult | null) => void; noteId?: number } = { questions, batch, resolve: (answer: AskResult | null) => {
         if (settled) return;
         settled = true;
         signal?.removeEventListener('abort', cancel);
         const index = this.askQueue.indexOf(entry);
         if (index >= 0) this.askQueue.splice(index, 1);
+        if (entry.noteId !== undefined) markNotificationRead(this.state, entry.noteId);
         if (this.activeAsk === entry) {
           this.activeAsk = null;
           this.state.ask = null;
@@ -882,6 +915,12 @@ export class TuiOutput implements Output {
       this.showNextAsk();
     });
   }
+  askUser(question: string, options: string[], multiple: boolean, signal?: AbortSignal): Promise<AskResult | null> {
+    return this.enqueueAsk(legacyAskQuestions(question, options, multiple), false, signal);
+  }
+  askQuestions(questions: AskQuestion[], signal?: AbortSignal): Promise<AskResult | null> {
+    return this.enqueueAsk(questions, true, signal);
+  }
 
   private showNextAsk(): void {
     if (this.state.ask || this.state.approval || this.askQueue.length === 0) return;
@@ -894,17 +933,40 @@ export class TuiOutput implements Output {
     this.state.mention = null;
     const next = this.askQueue.shift()!;
     this.activeAsk = next;
+    const first = next.questions[0]!;
+    const askMsg = tf(this.state.language, 'notify.question', { question: first.question });
+    const note = pushNotification(
+      this.state,
+      'question',
+      askMsg
+    );
+    this.onAttention?.({ kind: 'question', message: askMsg, title: this.state.sessionTitle || 'Omni' });
+    next.noteId = note.id;
     this.state.ask = {
-      question: next.question,
-      options: next.options,
-      multiple: next.multiple,
+      question: first.question,
+      options: first.options.map((o) => o.label),
+      optionDescriptions: first.options.map((o) => o.description),
+      multiple: first.multiple,
       selected: new Set(),
       custom: '',
       cursor: 0,
+      questions: next.questions,
+      index: 0,
+      answers: next.questions.map(() => []),
+      header: first.header,
+      batch: next.batch,
     };
     this.state.askResolve = next.resolve;
     this.state.status = t(this.state.language, 'status.ask');
     if (this.state.scrollTop != null) this.state.scrollTop = null;
+    this.schedulePaint();
+  }
+
+  /** 回合完成通知（交互层在 runAgent 成功返回后调用；当前会话完成记入通知中心已读历史） */
+  notifyTurnDone(): void {
+    const msg = t(this.state.language, 'notify.turnDone');
+    pushNotification(this.state, 'done', msg, { read: true });
+    this.onAttention?.({ kind: 'done', message: msg, title: this.state.sessionTitle || 'Omni' });
     this.schedulePaint();
   }
 

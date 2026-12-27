@@ -6,6 +6,7 @@
  */
 import { spawn } from 'node:child_process';
 import { existsSync, statSync } from 'node:fs';
+import net from 'node:net';
 import os from 'node:os';
 import { createInterface } from 'node:readline/promises';
 import { attachRuntime, prepareRun } from '../main.js';
@@ -20,6 +21,8 @@ import qrTerminal from 'qrcode-terminal';
 
 export interface WebArgs {
   port: number;
+  /** 用户显式传了 --port；未显式指定时默认端口被占用可自动换用空闲端口 */
+  portExplicit?: boolean;
   host: string;
   open: boolean;
   help: boolean;
@@ -53,7 +56,7 @@ export function parseWebArgs(args: string[]): WebArgs {
       case '--port':
       case '-p': {
         const n = Number(val());
-        if (Number.isInteger(n) && n > 0 && n < 65536) out.port = n;
+        if (Number.isInteger(n) && n > 0 && n < 65536) { out.port = n; out.portExplicit = true; }
         break;
       }
       case '--host':
@@ -425,6 +428,7 @@ export async function runWeb(args: string[], overrides: ConfigOverrides): Promis
     ctx,
     host: parsed.host,
     port: parsed.port,
+    fallbackPortWhenBusy: local && !parsed.portExplicit && !parsed.tunnel && !parsed.pair,
     overrides,
     token: parsed.token,
     auth: internalWorker ? undefined : ctx.cfg.webAuth,
@@ -432,17 +436,22 @@ export async function runWeb(args: string[], overrides: ConfigOverrides): Promis
     pair: pairInfo,
     sharedProxy,
   });
+  // 默认端口被占用时可能已自动换用空闲端口（如 dev:tui 共享服务占着 3080）
+  const actualPort = (server.address() as net.AddressInfo | null)?.port ?? parsed.port;
   // 0.0.0.0 监听时浏览器/手机用具体地址；本机自动打开始终走回环
-  const localUrl = `http://127.0.0.1:${parsed.port}`;
+  const localUrl = `http://127.0.0.1:${actualPort}`;
   const tunnelTarget =
     parsed.host === '0.0.0.0' || parsed.host === '::' || parsed.host === '::1' ? '127.0.0.1' : parsed.host;
   const url = `${localUrl}${parsed.token ? `/?token=${encodeURIComponent(parsed.token)}` : ''}`;
-  const showUrl = parsed.host === '0.0.0.0' || parsed.host === '::' ? localUrl : `http://${parsed.host}:${parsed.port}`;
+  const showUrl = parsed.host === '0.0.0.0' || parsed.host === '::' ? localUrl : `http://${parsed.host}:${actualPort}`;
   console.log(`omni v${(await import('../version.js')).VERSION}`);
   console.log('');
   console.log(`  ◉ omni web 已启动：${showUrl}`);
+  if (actualPort !== parsed.port) {
+    console.log(`    （端口 ${parsed.port} 已被占用，已自动改用 ${actualPort}）`);
+  }
   if (!loopbackHost) {
-    const lan = lanUrls(parsed.port);
+    const lan = lanUrls(actualPort);
     if (lan.length > 0) {
       console.log('    局域网地址（同 Wi-Fi 的手机/电脑直接打开）：');
       for (const u of lan) console.log(`      ${u}`);
@@ -463,7 +472,7 @@ export async function runWeb(args: string[], overrides: ConfigOverrides): Promis
     console.log('');
     console.log('  … 正在建立 Cloudflare 快速隧道（首次可能需要几秒）');
     try {
-      tunnel = await startQuickTunnel(parsed.port, tunnelTarget);
+      tunnel = await startQuickTunnel(actualPort, tunnelTarget);
       process.once('exit', () => tunnel?.close());
       console.log(`  🌐 公网地址：${tunnel.url}`);
       console.log('     手机可直接打开（需登录）；此地址为临时地址，重启后变化。');
@@ -474,7 +483,7 @@ export async function runWeb(args: string[], overrides: ConfigOverrides): Promis
   }
   if (pairInfo) {
     const displayCode = `${pairInfo.code.slice(0, 4)}-${pairInfo.code.slice(4)}`;
-    const lanBase = loopbackHost ? null : lanUrls(parsed.port)[0];
+    const lanBase = loopbackHost ? null : lanUrls(actualPort)[0];
     const base = tunnel?.url ?? lanBase ?? showUrl;
     const link = `${base}/?pair=${encodeURIComponent(displayCode)}`;
     console.log('');

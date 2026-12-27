@@ -56,6 +56,28 @@ async function collectReplay(connection: ServerConnection, since: number): Promi
   return events;
 }
 
+async function waitForSseEvent(connection: ServerConnection, wantedType: string, timeout = 6000): Promise<any | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeout);
+  try {
+    const response = await fetch(`${connection.url}/api/events`, { headers: { authorization: `Bearer ${connection.token}` }, signal: controller.signal });
+    if (!response.ok || !response.body) return null;
+    const reader = response.body.getReader(); const decoder = new TextDecoder(); let buffered = '';
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buffered += decoder.decode(value, { stream: true });
+      let end: number;
+      while ((end = buffered.indexOf('\n\n')) >= 0) {
+        const frameStr = buffered.slice(0, end); buffered = buffered.slice(end + 2);
+        const type = /^event: (.+)$/m.exec(frameStr)?.[1];
+        const data = /^data: (.+)$/m.exec(frameStr)?.[1];
+        if (type === wantedType && data) return JSON.parse(data);
+      }
+    }
+    return null;
+  } catch { return null; } finally { clearTimeout(timer); controller.abort(); }
+}
+
 async function main(): Promise<void> {
   const mockPort = await reservePort();
   const xdg = path.join(TEMP, 'config'); const runtime = path.join(TEMP, 'runtime');
@@ -158,6 +180,24 @@ async function main(): Promise<void> {
     check('事件缓冲覆盖时明确返回 reset，客户端可转快照恢复', overflow.reset === true && overflow.events.length <= 1000 && overflow.seq > oldCursor);
     const future = await client.request<{ reset?: boolean }>('/api/events/poll?since=999999999&timeout=0');
     check('服务重启导致游标超前时明确要求重置', future.reset === true);
+
+    // 跨工作区通知同步：共享 Server 两个工作区 worker 共用落盘通知文件（XDG/omni/notifications.json）。
+    const authB = { authorization: `Bearer ${b.token}`, 'content-type': 'application/json' };
+    const notifFile = path.join(xdg, 'omni', 'notifications.json');
+    await until(async () => { try { return readFileSync(notifFile, 'utf8').includes(':done'); } catch { return false; } }, 'notifications file written');
+    const bNotifs = await (await fetch(`${b.url}/api/notifications`, { headers: { authorization: `Bearer ${b.token}` } })).json() as { notifications: any[] };
+    check('跨工作区通知：worker B 通过落盘文件读取 worker A 完成通知', bNotifs.notifications.some((n) => n.category === 'done' && n.sessionId === session.id && String(n.key || '').includes(':done')));
+    const bSyncEventPromise = waitForSseEvent(b, 'notifications.updated', 8000);
+    await sleep(300);
+    const crossReason = await session.run('跨工作区通知同步');
+    const bSyncEvent = await bSyncEventPromise;
+    check('跨工作区通知：worker A 新回合写入通知，worker B SSE 收到 notifications.updated(sync)', crossReason === 'completed'
+      && bSyncEvent?.reason === 'sync' && Array.isArray(bSyncEvent.notifications) && bSyncEvent.notifications.some((n: any) => n.sessionId === session.id && n.read === false));
+    const targetNotif = bSyncEvent.notifications.find((n: any) => n.sessionId === session.id && n.read === false);
+    const readOnB = await fetch(`${b.url}/api/notifications/read`, { method: 'POST', headers: authB, body: JSON.stringify({ key: targetNotif?.key }) });
+    check('跨工作区通知：worker B 标读成功', readOnB.status === 200 && targetNotif?.key);
+    const aNotifsAfterRead = await (await fetch(`${a.url}/api/notifications`, { headers: { authorization: `Bearer ${a.token}` } })).json() as { notifications: any[] };
+    check('跨工作区通知：worker B 标读落盘，worker A GET 同步已读状态', aNotifsAfterRead.notifications.find((n) => n.key === targetNotif?.key)?.read === true);
 
     // 远程认证代理没有第二套 Agent：同一会话可从认证前端读取并继续。
     const remotePort = await reservePort();

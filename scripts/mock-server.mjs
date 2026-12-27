@@ -27,6 +27,7 @@ const MOCK_SUBAGENT = process.env.MOCK_SUBAGENT === '1';
 let curWrite = MOCK_WRITE;
 let curDangerous = MOCK_DANGEROUS;
 let curAsk = MOCK_ASK;
+let curAskMulti = process.env.MOCK_ASK_MULTI === '1';
 let curMultiread = MOCK_MULTIREAD;
 let curSubagent = MOCK_SUBAGENT;
 // curStatus500：所有 chat 请求返回 500（复现「对话中 500 错误是否停止」）
@@ -38,6 +39,16 @@ let curInterleave = process.env.MOCK_INTERLEAVE === '1';
 let curThreeStep = process.env.MOCK_THREE_STEP === '1';
 // curSlow：第一轮工具调用 chunk 前延迟 2s（web 服务取消运行 e2e 用——让 run 停在流中可被 abort）
 let curSlow = process.env.MOCK_SLOW_TOOL === '1';
+// curEchoUser：不调用工具，直接把最后一条 user 文本作为最终回答回显（自定义命令 prompt 展开 e2e）
+let curEchoUser = false;
+// curCwdProbe：工具调用 read_file cwd-marker.txt，第二轮回显工具结果与命中的 REPO-MEMORY 标记（多会话 cwd 绑定 e2e）
+let curCwdProbe = false;
+// curFailModel：指定模型名的 chat 请求返回 503（retry-after-ms:1 加速 SDK 重试），用于 fallback 端点回退 e2e
+let curFailModel = '';
+// curAnthropicDelegate：anthropic 端点切到 delegate/subagent 协议场景（主代理 tool_use delegate → 子代理 anthropic → 主代理收 tool_result）
+let curAnthropicDelegate = false;
+// curMcpPing：第一轮调用 MCP mock 工具 mockmcp_ping（触发 MCP 通知 → automation event 自动订阅）
+let curMcpPing = false;
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 // 思考内容可配置：MOCK_REASONING=long 时输出一长段无换行文本（模拟 grok 等模型把
 // reasoning 一次性塞进一个 delta、且不带换行的真实场景，用于验证流式显示）
@@ -60,6 +71,175 @@ const MOCK_JSON = process.env.MOCK_JSON === '1';
 const JSON_ANSWER = '{"verdict":"safe","summary":"任务完成 ✅ mock 端到端验证通过。"}';
 const FINAL_ANSWER = MOCK_JSON ? JSON_ANSWER : MARKDOWN_ANSWER;
 
+// DeepSeek Anthropic 兼容扩展模式（/anthropic/v1/messages）mock：
+// 完整吐出 chat-demo 协议的思考 / server_tool_use + 结果块 / 引用 / 正文 / 用量 / 标题，
+// 并记录最近一次请求体供 probe 校验（模型切换 / 服务端工具声明 / read_link 历史回传）。
+let lastAnthropicRequest = null;
+let anthropicRequestCount = 0;
+const anthropicRequests = [];
+
+function flattenToolResults(messages) {
+  const out = [];
+  for (const m of Array.isArray(messages) ? messages : []) {
+    if (!m || !Array.isArray(m.content)) continue;
+    for (const b of m.content) {
+      if (b && b.type === 'tool_result') {
+        const c = typeof b.content === 'string' ? b.content : Array.isArray(b.content) ? b.content.map((x) => (x && typeof x.text === 'string' ? x.text : '')).join('\n') : '';
+        out.push(String(c || ''));
+      }
+    }
+  }
+  return out;
+}
+
+function anthropicSimpleEvents(text, stopReason = 'end_turn') {
+  const half = Math.max(1, Math.ceil(text.length / 2));
+  return [
+    { type: 'message_start', message: { id: 'mock-simple-msg', model: lastAnthropicRequest?.model || 'deepseek-v4-pro', usage: { input_tokens: 10, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } },
+    { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: text.slice(0, half) } },
+    { type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text: text.slice(half) } },
+    { type: 'content_block_stop', index: 0 },
+    { type: 'message_delta', delta: { stop_reason: stopReason, stop_sequence: null }, usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 5 } },
+    { type: 'message_stop' },
+  ];
+}
+
+function sendAnthropicSse(res, event) {
+  res.write(`event: ${event.type}\ndata: ${JSON.stringify(event)}\n\n`);
+}
+
+function handleAnthropicMessages(req, res) {
+  let body = '';
+  req.on('data', (c) => (body += c));
+  req.on('end', () => {
+    try {
+      lastAnthropicRequest = JSON.parse(body || '{}');
+    } catch {
+      lastAnthropicRequest = {};
+    }
+    anthropicRequestCount++;
+    if (lastAnthropicRequest && typeof lastAnthropicRequest === 'object') {
+      anthropicRequests.push({
+        system: lastAnthropicRequest.system,
+        model: lastAnthropicRequest.model,
+        messages: lastAnthropicRequest.messages,
+        tools: Array.isArray(lastAnthropicRequest.tools) ? lastAnthropicRequest.tools.map((t) => t.name || t.type) : [],
+      });
+      if (anthropicRequests.length > 20) anthropicRequests.splice(0, anthropicRequests.length - 20);
+    }
+    res.writeHead(200, {
+      'content-type': 'text/event-stream; charset=utf-8',
+      'cache-control': 'no-cache',
+      connection: 'keep-alive',
+    });
+    if (curAnthropicDelegate) {
+      const reqMessages = Array.isArray(lastAnthropicRequest?.messages) ? lastAnthropicRequest.messages : [];
+      const toolResults = flattenToolResults(reqMessages);
+      if (toolResults.length > 0) {
+        for (const ev of anthropicSimpleEvents('MAIN-DELEGATE-DONE:' + toolResults[0].slice(0, 80))) sendAnthropicSse(res, ev);
+      } else if (JSON.stringify(reqMessages).includes('你是 Omni 的子代理')) {
+        for (const ev of anthropicSimpleEvents('SUBAGENT-ANTHROPIC-OK')) sendAnthropicSse(res, ev);
+      } else {
+        const events = [
+          { type: 'message_start', message: { id: 'mock-delegate-main', model: lastAnthropicRequest?.model || 'deepseek-v4-pro', usage: { input_tokens: 12, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 0 } } },
+          { type: 'content_block_start', index: 0, content_block: { type: 'tool_use', id: 'toolu_del_1', name: 'delegate', input: {} } },
+          { type: 'content_block_delta', index: 0, delta: { type: 'input_json_delta', partial_json: '{"task":"通过 anthropic 子代理核对协议"}' } },
+          { type: 'content_block_stop', index: 0 },
+          { type: 'message_delta', delta: { stop_reason: 'tool_use', stop_sequence: null }, usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 7 } },
+          { type: 'message_stop' },
+        ];
+        for (const ev of events) sendAnthropicSse(res, ev);
+      }
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+    const searchUseId = 'srvtoolu_s_1_0123456789abcdef0123456789abcdef';
+    const deepUseId = 'srvtoolu_ds_2_0123456789abcdef0123456789abcdef';
+    const imageUseId = 'srvtoolu_is_3_0123456789abcdef0123456789abcdef';
+    const openUseId = 'srvtoolu_o_4_0123456789abcdef0123456789abcdef';
+    const findUseId = 'srvtoolu_f_5_0123456789abcdef0123456789abcdef';
+    const readUseId = 'srvtoolu_rl_6_0123456789abcdef0123456789abcdef';
+    const events = [
+      {
+        type: 'message_start',
+        message: { id: 'mock-msg-uuid', model: lastAnthropicRequest?.model || 'deepseek-v4-pro', usage: { input_tokens: 120, cache_creation_input_tokens: 0, cache_read_input_tokens: 20, output_tokens: 0 } },
+      },
+      { type: 'content_block_start', index: 0, content_block: { type: 'thinking', thinking: '', signature: '' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'thinking_delta', thinking: '先查资料再回答。' } },
+      { type: 'content_block_delta', index: 0, delta: { type: 'signature_delta', signature: 'mock-think-sig' } },
+      { type: 'content_block_stop', index: 0 },
+      { type: 'content_block_start', index: 1, content_block: { type: 'server_tool_use', id: searchUseId, name: 'deepseek_web_search', input: { action: 'search', queries: ['omni deepseek', 'server_tool_use'] }, kind: 'search', caller: { type: 'direct' } } },
+      {
+        type: 'content_block_start', index: 2,
+        content_block: {
+          type: 'web_search_tool_result', tool_use_id: searchUseId, kind: 'search',
+          content: [
+            { type: 'web_search_result', title: 'Omni 文档', url: 'https://omni.example/docs', snippet: 'Omni Agent 工程文档与对齐记录', site_icon: null, site_name: 'omni.example', encrypted_content: 'enc1', page_age: '2026-02-01T00:00:00Z' },
+            { type: 'web_search_result', title: 'DeepSeek 扩展模式', url: 'https://deepseek.example/anthropic', snippet: '服务端搜索与阅读链接协议说明', site_icon: null, site_name: 'deepseek.example', encrypted_content: 'enc2', page_age: '2026-01-15T00:00:00Z' },
+          ],
+        },
+      },
+      { type: 'content_block_start', index: 3, content_block: { type: 'server_tool_use', id: deepUseId, name: 'deepseek_web_search', input: { action: 'search', queries: ['omni alignment 2026'] }, kind: 'deep_search', caller: { type: 'direct' } } },
+      {
+        type: 'content_block_start', index: 4,
+        content_block: {
+          type: 'web_search_tool_result', tool_use_id: deepUseId, kind: 'deep_search',
+          content: [{ type: 'web_search_result', title: 'Deep Search 汇总', url: 'https://omni.example/deep', snippet: '深度搜索汇总结果', site_icon: null, site_name: 'omni.example', encrypted_content: 'enc3', page_age: '2026-03-01T00:00:00Z' }],
+        },
+      },
+      { type: 'content_block_start', index: 5, content_block: { type: 'server_tool_use', id: imageUseId, name: 'deepseek_web_search', input: { action: 'search', queries: [] }, kind: 'image_search', caller: { type: 'direct' } } },
+      {
+        type: 'content_block_start', index: 6,
+        content_block: {
+          type: 'web_search_tool_result', tool_use_id: imageUseId, kind: 'image_search',
+          content: [{ type: 'web_search_result', title: '图片结果', url: 'https://images.example/cat', snippet: '小猫图片', image_url: 'https://images.example/cat.png', site_icon: null, site_name: 'images.example', encrypted_content: 'enc4', page_age: null }],
+        },
+      },
+      { type: 'content_block_start', index: 7, content_block: { type: 'server_tool_use', id: openUseId, name: 'deepseek_web_search', input: { action: 'open_page', url: 'https://omni.example/docs' }, kind: 'search', caller: { type: 'direct' } } },
+      {
+        type: 'content_block_start', index: 8,
+        content_block: {
+          type: 'web_fetch_tool_result', tool_use_id: openUseId, kind: 'deep_search',
+          content: { type: 'web_fetch_result', url: 'https://omni.example/docs', published_at: '2026-02-01T00:00:00Z', content: { type: 'document', title: 'Omni 文档', source: { type: 'text', media_type: 'text/plain', data: '文档正文第一行' } } },
+        },
+      },
+      { type: 'content_block_start', index: 9, content_block: { type: 'server_tool_use', id: findUseId, name: 'deepseek_web_search', input: { action: 'find_in_page', url: 'https://omni.example/docs', pattern: 'Omni' }, kind: 'search', caller: { type: 'direct' } } },
+      {
+        type: 'content_block_start', index: 10,
+        content_block: {
+          type: 'web_fetch_tool_result', tool_use_id: findUseId, kind: 'deep_search',
+          content: { type: 'web_fetch_result', url: 'https://omni.example/docs', published_at: '2026-02-01T00:00:00Z', content: { type: 'document', title: 'Omni 文档', source: { type: 'text', media_type: 'text/plain', data: '文档正文第一行' } } },
+        },
+      },
+      { type: 'content_block_start', index: 11, content_block: { type: 'server_tool_use', id: readUseId, name: 'deepseek_read_url', input: { action: 'read_link', url: 'https://omni.example/read' }, kind: 'read_link', caller: { type: 'direct' } } },
+      {
+        type: 'content_block_start', index: 12,
+        content_block: {
+          type: 'web_fetch_tool_result', tool_use_id: readUseId, kind: 'read_link', signature: 'mock-read-sig',
+          content: { type: 'web_fetch_result', url: 'https://omni.example/read', published_at: '2026-02-02', content: { type: 'document', title: '阅读页', source: { type: 'text', media_type: 'text/plain', data: '阅读正文' } } },
+        },
+      },
+      { type: 'content_block_start', index: 13, content_block: { type: 'text', text: '' } },
+      { type: 'content_block_delta', index: 13, delta: { type: 'text_delta', text: '已完成搜索' } },
+      { type: 'content_block_delta', index: 13, delta: { type: 'text_delta', text: '与阅读。' } },
+      { type: 'content_block_delta', index: 13, delta: { type: 'citations_delta', citation: { type: 'web_search_result_location', url: 'https://omni.example/docs', title: 'Omni 文档', cited_text: '已完成搜索与阅读。', encrypted_index: '' } } },
+      { type: 'content_block_delta', index: 13, delta: { type: 'citations_delta', citation: { type: 'web_search_result_location', url: 'https://cite-only.example/page', title: '引用新页', cited_text: '已完成搜索与阅读。', encrypted_index: '' } } },
+      { type: 'content_block_stop', index: 13 },
+      {
+        type: 'message_delta',
+        delta: { stop_reason: 'end_turn', stop_sequence: null, title: 'DeepSeek 服务端工具测试' },
+        usage: { input_tokens: 0, cache_creation_input_tokens: 0, cache_read_input_tokens: 0, output_tokens: 42, server_tool_use: { web_search_requests: 3, tool_search: 0 } },
+      },
+      { type: 'message_stop' },
+    ];
+    for (const ev of events) sendAnthropicSse(res, ev);
+    res.write('data: [DONE]\n\n');
+    res.end();
+  });
+}
+
 const server = http.createServer((req, res) => {
   // 运行时调整 mock 行为（e2e 探针用）：POST /__mock/config { write|dangerous|ask|multiread|subagent: bool }
   // 让同一个 mock 进程可以连续跑多个场景（默认行为 / 审批 / 提问），无需重启
@@ -72,9 +252,16 @@ const server = http.createServer((req, res) => {
         if (typeof cfg.write === 'boolean') curWrite = cfg.write;
         if (typeof cfg.dangerous === 'boolean') curDangerous = cfg.dangerous;
         if (typeof cfg.ask === 'boolean') curAsk = cfg.ask;
+        if (typeof cfg.askMulti === 'boolean') curAskMulti = cfg.askMulti;
         if (typeof cfg.multiread === 'boolean') curMultiread = cfg.multiread;
         if (typeof cfg.subagent === 'boolean') curSubagent = cfg.subagent;
         if (typeof cfg.slow === 'boolean') curSlow = cfg.slow;
+        if (typeof cfg.echoUser === 'boolean') curEchoUser = cfg.echoUser;
+        if (typeof cfg.cwdProbe === 'boolean') curCwdProbe = cfg.cwdProbe;
+        if (typeof cfg.failModel === 'string') curFailModel = cfg.failModel;
+        else if (cfg.failModel === false) curFailModel = '';
+        if (typeof cfg.anthropicDelegate === 'boolean') curAnthropicDelegate = cfg.anthropicDelegate;
+        if (typeof cfg.mcpPing === 'boolean') curMcpPing = cfg.mcpPing;
         if (typeof cfg.status500 === 'boolean') curStatus500 = cfg.status500;
         if (typeof cfg.interleave === 'boolean') curInterleave = cfg.interleave;
         if (typeof cfg.threeStep === 'boolean') curThreeStep = cfg.threeStep;
@@ -87,6 +274,16 @@ const server = http.createServer((req, res) => {
     return;
   }
 
+  // DeepSeek Anthropic 兼容接口（protocol=anthropic 模型端点）：统一返回扩展模式 SSE
+  if (req.method === 'POST' && (req.url?.endsWith('/anthropic/v1/messages') ?? false)) {
+    handleAnthropicMessages(req, res);
+    return;
+  }
+  if (req.method === 'GET' && req.url?.endsWith('/__mock/last-anthropic')) {
+    res.writeHead(200, { 'content-type': 'application/json' });
+    res.end(JSON.stringify({ count: anthropicRequestCount, request: lastAnthropicRequest, requests: anthropicRequests }));
+    return;
+  }
   // 兼容 baseURL 带 /v1 与不带 /v1 两种情况
   const isChat = req.url?.endsWith('/chat/completions') ?? false;
   // GET {baseURL}/models（providers「获取模型列表」e2e：OpenAI 兼容模型发现）
@@ -122,6 +319,12 @@ const server = http.createServer((req, res) => {
     const messages = parsed.messages ?? [];
     // 请求里的模型名（/model 切换 e2e：非默认 mock 时在回答里带 [模型 X] 标记）
     const modelName = typeof parsed.model === 'string' ? parsed.model : 'mock';
+    // fallback 端点测试：指定模型名的 chat 请求持续 503；retry-after-ms:1 让 SDK 重试瞬时结束
+    if (curFailModel && modelName === curFailModel) {
+      res.writeHead(503, { 'content-type': 'application/json', 'retry-after-ms': '1' });
+      res.end(JSON.stringify({ error: { message: 'mock primary endpoint unavailable', type: 'server_error' } }));
+      return;
+    }
     const wantUsage = parsed.stream_options?.include_usage === true;
     // 上下文管理：长对话摘要压缩是独立请求（system 提示词以「把以下 Agent 对话压缩」开头）
     const wantSummary =
@@ -157,11 +360,38 @@ const server = http.createServer((req, res) => {
     // 第一轮的工具调用：默认 run_command；MOCK_WRITE=1 时改发 write_file（/undo e2e）；
     // MOCK_DANGEROUS=1 时发危险命令（full 直通 / safe 审批 e2e）。
     // 注意用 JSON.stringify 生成 arguments——单引号字符串里的 \n 是真实换行，会让 JSON 非法
-    const firstToolCall = curWrite
+    const firstToolCall = curMcpPing
+      ? { name: 'mockmcp_ping', arguments: '{}' }
+      : curWrite
       ? { name: 'write_file', arguments: JSON.stringify({ path: 'undo-test.txt', content: 'mock-write-content\n' }) }
-      : curDangerous
+      : curCwdProbe
+        ? { name: 'read_file', arguments: JSON.stringify({ path: 'cwd-marker.txt' }) }
+        : curDangerous
         ? { name: 'run_command', arguments: '{"command":"git push origin main"}' }
-        : curAsk
+        : curAskMulti
+          ? {
+              name: 'ask_user',
+              arguments: JSON.stringify({
+                questions: [
+                  {
+                    question: '选择执行环境',
+                    header: '环境',
+                    options: [
+                      { label: '本地', description: '在本机执行' },
+                      { label: '远程', description: '在远端执行' },
+                    ],
+                    multiple: false,
+                  },
+                  {
+                    question: '选择启用的检查',
+                    header: '检查',
+                    options: [{ label: '测试' }, { label: '类型检查' }, { label: 'Lint' }],
+                    multiple: true,
+                  },
+                ],
+              }),
+            }
+          : curAsk
           ? {
               name: 'ask_user',
               arguments: JSON.stringify({ question: '接下来怎么做？', options: ['继续执行', '先总结', '换个方案'] }),
@@ -370,6 +600,42 @@ const server = http.createServer((req, res) => {
         ],
       });
       sendChunk(usageChunk('mock-project-memory-done'));
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
+    if (curEchoUser && !hasToolResult) {
+      const rawContent = typeof last?.content === 'string'
+        ? last.content
+        : Array.isArray(last?.content)
+          ? last.content.map((part) => (typeof part === 'string' ? part : part?.text || '')).join('')
+          : '';
+      sendChunk({
+        id: 'mock-echo-user',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model: 'mock',
+        choices: [{ index: 0, delta: { role: 'assistant', content: `ECHO:${rawContent}` }, finish_reason: null }],
+      });
+      sendChunk(usageChunk('mock-echo-user-done'));
+      res.write('data: [DONE]\n\n');
+      res.end();
+      return;
+    }
+
+    if (curCwdProbe && hasToolResult) {
+      const toolContent = typeof last?.content === 'string' ? last.content : '';
+      const allText = messages.map((m) => (typeof m.content === 'string' ? m.content : '')).join('\n');
+      const mem = /REPO-MEMORY-[A-Z]+/.exec(allText);
+      sendChunk({
+        id: 'mock-cwd-probe',
+        object: 'chat.completion.chunk',
+        created: Date.now(),
+        model: 'mock',
+        choices: [{ index: 0, delta: { role: 'assistant', content: `CWD_RESULT:${toolContent}|MEM:${mem ? mem[0] : 'none'}` }, finish_reason: null }],
+      });
+      sendChunk(usageChunk('mock-cwd-probe-done'));
       res.write('data: [DONE]\n\n');
       res.end();
       return;

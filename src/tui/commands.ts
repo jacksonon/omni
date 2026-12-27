@@ -70,6 +70,17 @@ import {
   type SessionInfo,
 } from '../agent/session.js';
 import { resolveCdArg } from '../agent/workspace.js';
+import { executeCustomCommand, loadCustomCommands } from '../agent/custom-commands.js';
+import { createAutomation, deleteAutomation, emitAutomationEvent, formatAutomationLine, getAutomation, listAutomations, pauseAutomation, resumeAutomation, runAutomationNow, type AutomationTrigger } from '../agent/automations.js';
+import {
+  createManagedWorktree,
+  formatManagedWorktreeLine,
+  isPathInside,
+  listManagedWorktrees,
+  ManagedWorktreeDirtyError,
+  removeManagedWorktree,
+  resolveManagedWorktree,
+} from '../agent/worktree.js';
 import { forkSession, sendSessionMessage } from '../agent/session-fork.js';
 import { applyProjectMemoryPending } from '../agent/memory.js';
 import type { McpServerConfig, McpServerHandle } from '../tools/mcp.js';
@@ -80,8 +91,9 @@ import { autoFillLimit, CONTEXT_K_TIERS, describeModelContextWindow, formatToken
 import { describeModelIntelligence } from '../config/model-pricing.js';
 import type { ModelEndpoint } from '../client.js';
 import { EventRecorder } from '../agent/events.js';
-import { copyTextToClipboard, setTerminalTitle } from '../ui.js';
-import { openCmdPanel, pushCmdLine, pushLine, pushToast, type TuiLine, type TuiState, type TuiThemeMode } from './state.js';
+import { copyTextToClipboard } from '../ui.js';
+import { applyTuiTerminalTitle } from './terminal-title.js';
+import { clearNotifications, formatNotificationLine, markAllNotificationsRead, NOTIFICATION_CATEGORIES, openCmdPanel, pushCmdLine, pushLine, pushToast, unreadNotificationCount, type TuiLine, type TuiNotificationCategory, type TuiState, type TuiThemeMode } from './state.js';
 import { createPalette, type PaletteEntry, type TuiPalette } from './palette.js';
 import { formatSubagentLine, hydrateRegistryFromSession, subagentStatusLabel, type SubagentRecord } from '../agent/subagent-registry.js';
 import { t, tf, TUI_LANG_LABELS, TUI_LANGS, type TuiLang } from './i18n.js';
@@ -89,7 +101,9 @@ import {
   applyContextLimitChoice,
   openContextMenu,
   openLanguageMenu,
+  openKeymapMenu,
   openMcpMenu,
+  openStatuslineMenu,
   openModelMenu,
   openPermissionMenu,
   openRewindMenu,
@@ -112,13 +126,16 @@ import {
 // 菜单/浮层逻辑抽出到 commands-menus.ts：保持对外导出路径 './commands.js' 不变
 export {
   applyContextLimitChoice,
+  buildModelVariantMenu,
   closeMenu,
   confirmMenu,
   handleMenuKey,
   mcpServerDetailLines,
   openContextMenu,
   openLanguageMenu,
+  openKeymapMenu,
   openMcpMenu,
+  openStatuslineMenu,
   openModelMenu,
   openPermissionMenu,
   openRewindMenu,
@@ -228,7 +245,7 @@ export interface TuiCommandContext {
 }
 
 /** 命令执行结果：'exit' 表示退出交互循环（interactive.ts 据此 break） */
-export type TuiCommandResult = 'exit' | void;
+export type TuiCommandResult = 'exit' | { prompt: string } | void;
 
 export interface TuiCommand {
   name: string;
@@ -257,6 +274,31 @@ export async function runCommand(ctx: TuiCommandContext, raw: string): Promise<T
   const name = parts[0] ?? '';
   const cmd = findCommand(name);
   if (!cmd) {
+    // 自定义命令（OpenCode ConfigCommand / Codex reusable prompts）：Markdown / config / 可执行插件
+    const rawArgs = raw.slice(1).trim().slice(name.length).trim();
+    const loaded = await loadCustomCommands(process.cwd(), ctx.cfg ?? ctx.runOpts?.cfg);
+    const custom = loaded.commands.find((c) => c.name === name);
+    if (custom) {
+      const res = await executeCustomCommand(custom, rawArgs, {
+        cwd: process.cwd(),
+        sessionId: ctx.sessionPath ? sessionIdFromPath(ctx.sessionPath) : undefined,
+        allowShell: ctx.runOpts?.trusted !== false,
+      });
+      if (res.error) {
+        openCmdPanel(ctx.state, `/${name}`);
+        pushCmdLine(ctx.state, { kind: 'warn', text: `自定义命令 /${name} 失败：${res.error}` });
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      if (res.output) {
+        openCmdPanel(ctx.state, `/${name}`);
+        pushCmdLine(ctx.state, { kind: 'answer', text: res.output });
+        ctx.state.schedulePaint?.();
+      }
+      if (res.prompt) return { prompt: res.prompt };
+      if (!res.output) ctx.out.pushToast(`✓ /${name}`, 'success');
+      return;
+    }
     pushCmdLine(ctx.state, { kind: 'warn', text: `未知命令 /${name}（/settings help 查看可用命令）` });
     // 纯提示（单行、无事发生）：短暂停留后自动收起，无需 Esc
     scheduleCmdPanelAutoClose(ctx.state, ctx.session);
@@ -941,9 +983,17 @@ export const TUI_COMMANDS: TuiCommand[] = [
     },
   },
   {
+    name: 'keymap',
+    description: '查看/自定义快捷键（选择动作后按下新按键；Backspace 解绑；配置 keybinds/leader）',
+    descriptionEn: 'View/customize keybindings (pick action then press a key; Backspace unbinds; config keybinds/leader)',
+    run: (ctx) => {
+      openKeymapMenu(ctx.state);
+    },
+  },
+  {
     name: 'settings',
-    description: '设置（/settings language 界面语言；/settings theme 主题；/settings tokens 当次 token 统计；/settings doctor 环境诊断；/settings help 帮助；/settings models 模型能力快照）',
-    descriptionEn: 'Settings (/settings language · /settings theme · /settings tokens · /settings doctor · /settings help · /settings models)',
+    description: '设置（/settings language 界面语言；/settings theme 主题；/settings statusline 状态行；/settings keymap 快捷键；/settings tokens 当次 token 统计；/settings doctor 环境诊断；/settings help 帮助；/settings models 模型能力快照）',
+    descriptionEn: 'Settings (/settings language · /settings theme · /settings statusline · /settings keymap · /settings tokens · /settings doctor · /settings help · /settings models)',
     run: async (ctx) => {
       // /settings：列出可用设置项（面板选择后打开对应设置编辑器）；
       // /settings language：直接打开语言面板；/settings theme：直接打开主题面板；
@@ -959,6 +1009,14 @@ export const TUI_COMMANDS: TuiCommand[] = [
       }
       if (/^theme(?:\s|$)/.test(args)) {
         openThemeMenu(ctx.state);
+        return;
+      }
+      if (/^keymap(?:\s|$)/.test(args)) {
+        openKeymapMenu(ctx.state);
+        return;
+      }
+      if (/^statusline(?:\s|$)/.test(args)) {
+        openStatuslineMenu(ctx.state);
         return;
       }
       if (/^tokens(?:\s|$)/.test(args)) {
@@ -998,7 +1056,7 @@ export const TUI_COMMANDS: TuiCommand[] = [
         openSettingsMenu(ctx.state);
         return;
       }
-      pushCmdLine(ctx.state, { kind: 'warn', text: `未知设置「${args}」（可用：language 界面语言 · theme 主题 · tokens 当次 token 统计 · doctor 环境诊断 · help 帮助 · models 模型能力快照）` });
+      pushCmdLine(ctx.state, { kind: 'warn', text: `未知设置「${args}」（可用：language 界面语言 · theme 主题 · statusline 状态行 · keymap 快捷键 · tokens 当次 token 统计 · doctor 环境诊断 · help 帮助 · models 模型能力快照）` });
     },
   },
   {
@@ -1307,7 +1365,7 @@ export const TUI_COMMANDS: TuiCommand[] = [
         return;
       }
       ctx.state.sessionTitle = title;
-      setTerminalTitle(title);
+      applyTuiTerminalTitle(title, ctx.runOpts?.cfg);
       // 落盘到会话 meta（/resume 恢复时还原标题）
       if (ctx.sessionPath) void updateSessionTitle(ctx.sessionPath, title);
       pushCmdLine(ctx.state, { kind: 'meta', text: `会话标题已改为「${title}」（终端窗口标题）` });
@@ -1449,8 +1507,8 @@ export const TUI_COMMANDS: TuiCommand[] = [
       // 恢复会话标题（若有）→ 终端窗口标题（无标题已在 restoreSession 清空）
       if (loaded.meta.title) {
         ctx.state.sessionTitle = loaded.meta.title;
-        setTerminalTitle(loaded.meta.title);
       }
+      applyTuiTerminalTitle(ctx.state.sessionTitle, ctx.runOpts?.cfg);
       pushCmdLine(ctx.state, { kind: 'meta', text: `已恢复会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 模型 ${loaded.meta.model}${loaded.meta.title ? ` · 标题「${loaded.meta.title}」` : ''}）` });
       // 动作：恢复完成确认短暂停留后自动收起（无参列出会话不设）
       scheduleCmdPanelAutoClose(ctx.state, ctx.session);
@@ -1479,6 +1537,298 @@ export const TUI_COMMANDS: TuiCommand[] = [
           pushCmdLine(ctx.state, { kind: 'warn', text: `切换失败：${err instanceof Error ? err.message : String(err)}` });
         }
       }
+      ctx.state.schedulePaint?.();
+    },
+  },
+  {
+    name: 'worktree',
+    description: '托管 worktree：列出 / 新建并切换 / 切换 / 删除（/worktree new <name> · use <name> · remove <name> [--force]）',
+    descriptionEn: 'Managed worktrees: list / new <name> / use <name> / remove <name> [--force]',
+    group: 'system',
+    run: (ctx) => {
+      const tokens = (ctx.args ?? '').trim().split(/\s+/).filter(Boolean);
+      const sub = (tokens[0] ?? 'list').toLowerCase();
+      const cwd = process.cwd();
+      const done = (text: string, warn = false) => {
+        pushCmdLine(ctx.state, { kind: warn ? 'warn' : 'meta', text });
+        if (warn) ctx.out.pushToast(text, 'error');
+        else ctx.out.pushToast(`✓ ${text}`, 'success');
+        scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+        ctx.state.schedulePaint?.();
+      };
+      if (sub === 'list' || sub === 'ls') {
+        const info = listManagedWorktrees(cwd);
+        if (!info.root) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: '当前目录不在 git 仓库内' });
+        } else {
+          pushCmdLine(ctx.state, { kind: 'meta', text: `主仓库：${info.root}` });
+          pushCmdLine(ctx.state, { kind: 'meta', text: `托管目录：${info.managedRoot}` });
+          if (info.worktrees.length === 0) pushCmdLine(ctx.state, { kind: 'meta', text: '暂无托管 worktree（/worktree new <name> 创建，分支默认 omni/<name>）' });
+          for (const wt of info.worktrees) pushCmdLine(ctx.state, { kind: 'meta', text: formatManagedWorktreeLine(wt, cwd) });
+          pushCmdLine(ctx.state, { kind: 'meta', text: '用法：/worktree new <name> · /worktree use <name> · /worktree remove <name> [--force]' });
+        }
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      if (sub === 'new' || sub === 'create') {
+        const name = tokens[1] ?? '';
+        if (!name) { pushCmdLine(ctx.state, { kind: 'warn', text: '用法：/worktree new <name>' }); scheduleCmdPanelAutoClose(ctx.state, ctx.session); return; }
+        try {
+          const created = createManagedWorktree(cwd, name);
+          try {
+            process.chdir(created.path);
+            ctx.state.cwd = created.path;
+            done(`已创建并切换到 worktree ${created.name}（分支 ${created.branch}）`);
+          } catch (err) {
+            // 创建成功但切换失败：保留 checkout 并提示路径（Codex retained worktree 对等）
+            pushCmdLine(ctx.state, { kind: 'warn', text: `worktree 已创建但切换目录失败：${err instanceof Error ? err.message : String(err)}；路径：${created.path}` });
+            scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+            ctx.state.schedulePaint?.();
+          }
+        } catch (err) {
+          done(`创建 worktree 失败：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        return;
+      }
+      if (sub === 'use' || sub === 'switch') {
+        const name = tokens[1] ?? '';
+        if (!name) { pushCmdLine(ctx.state, { kind: 'warn', text: '用法：/worktree use <name>' }); scheduleCmdPanelAutoClose(ctx.state, ctx.session); return; }
+        try {
+          const wt = resolveManagedWorktree(cwd, name);
+          process.chdir(wt.path);
+          ctx.state.cwd = wt.path;
+          done(`已切换到 worktree ${wt.name}（${wt.branch}）`);
+        } catch (err) {
+          done(`切换 worktree 失败：${err instanceof Error ? err.message : String(err)}`, true);
+        }
+        return;
+      }
+      if (sub === 'remove' || sub === 'rm' || sub === 'delete') {
+        const force = tokens.includes('--force') || tokens.includes('-f');
+        const name = tokens.slice(1).find((x) => !x.startsWith('-')) ?? '';
+        if (!name) { pushCmdLine(ctx.state, { kind: 'warn', text: '用法：/worktree remove <name> [--force]' }); scheduleCmdPanelAutoClose(ctx.state, ctx.session); return; }
+        try {
+          const wt = resolveManagedWorktree(cwd, name);
+          if (isPathInside(cwd, wt.path)) {
+            process.chdir(wt.root);
+            ctx.state.cwd = wt.root;
+          }
+          const res = removeManagedWorktree(wt.root, wt.name, { force });
+          done(`已删除 worktree ${res.worktree.name}${res.branchRemoved ? `（分支 ${res.worktree.branch} 已清理）` : ''}`);
+        } catch (err) {
+          if (err instanceof ManagedWorktreeDirtyError) {
+            done(`${err.message}（/worktree remove ${name} --force 强制删除）`, true);
+          } else {
+            done(`删除 worktree 失败：${err instanceof Error ? err.message : String(err)}`, true);
+          }
+        }
+        return;
+      }
+      pushCmdLine(ctx.state, { kind: 'warn', text: `未知子命令 ${sub}（list/new/use/remove）` });
+      scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+      ctx.state.schedulePaint?.();
+    },
+  },
+  {
+    name: 'notifications',
+    aliases: ['notif'],
+    description: '通知中心：分类/未读（/notifications [unread|permission|question|done|error|subagent|read|clear]）',
+    descriptionEn: 'Notification center: categories/unread (/notifications [unread|permission|question|done|error|subagent|read|clear])',
+    group: 'system',
+    run: (ctx) => {
+      const lang = ctx.state.language;
+      const raw = (ctx.args ?? '').trim().toLowerCase();
+      if (raw === 'read' || raw === 'read-all') {
+        const n = markAllNotificationsRead(ctx.state);
+        const text = tf(lang, 'notify.allRead', { n });
+        pushCmdLine(ctx.state, { kind: 'meta', text });
+        ctx.out.pushToast(`✓ ${text}`, 'success');
+        scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      if (raw === 'clear') {
+        clearNotifications(ctx.state);
+        const text = t(lang, 'notify.cleared');
+        pushCmdLine(ctx.state, { kind: 'meta', text });
+        ctx.out.pushToast(`✓ ${text}`, 'success');
+        scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      const onlyUnread = raw === 'unread';
+      const category = NOTIFICATION_CATEGORIES.includes(raw as TuiNotificationCategory) ? (raw as TuiNotificationCategory) : null;
+      if (raw && !onlyUnread && !category && raw !== 'list' && raw !== 'all') {
+        pushCmdLine(ctx.state, { kind: 'warn', text: t(lang, 'notify.hint') });
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      const total = ctx.state.notifications.length;
+      const unread = unreadNotificationCount(ctx.state);
+      pushCmdLine(ctx.state, { kind: 'meta', text: tf(lang, 'notify.centerSummary', { unread, total }) });
+      const filtered = ctx.state.notifications.filter((n) => (!onlyUnread || !n.read) && (!category || n.category === category));
+      if (filtered.length === 0) {
+        pushCmdLine(ctx.state, { kind: 'meta', text: t(lang, total === 0 ? 'notify.empty' : 'notify.noneMatch') });
+      } else {
+        for (const n of [...filtered].reverse().slice(0, 60)) {
+          pushCmdLine(ctx.state, { kind: 'meta', text: formatNotificationLine(n, lang) });
+        }
+        if (filtered.length > 60) pushCmdLine(ctx.state, { kind: 'meta', text: `… +${filtered.length - 60}` });
+      }
+      pushCmdLine(ctx.state, { kind: 'meta', text: t(lang, 'notify.hint') });
+      ctx.state.schedulePaint?.();
+    },
+  },
+  {
+    name: 'automations',
+    aliases: ['automation'],
+    description: '定时自动化：/automations [list] · add <name> [shell|code] every/at/cron/event <...> <prompt|cmd|code> · pause|resume|run|emit|delete <id|name>',
+    descriptionEn: 'Automations: /automations [list] · add <name> [shell|code] every/at/cron/event <...> <prompt|cmd|code> · pause|resume|run|emit|delete <id|name>',
+    group: 'system',
+    run: async (ctx) => {
+      const raw = (ctx.args ?? '').trim();
+      const tokens = raw ? raw.split(/\s+/) : [];
+      const sub = (tokens[0] ?? 'list').toLowerCase();
+      if (sub === 'list' || sub === 'ls') {
+        const list = listAutomations(process.cwd());
+        if (list.length === 0) {
+          pushCmdLine(ctx.state, { kind: 'meta', text: '暂无自动化（本地 TUI 后台调度器 / Web 共享 Server 调度器执行到期任务；/automations add <name> every 5m <prompt> 创建）' });
+        } else {
+          pushCmdLine(ctx.state, { kind: 'meta', text: `自动化（${list.length} 个，本地 TUI 后台调度器 / Web 共享 Server 调度器自动执行；本命令可手动 run）：` });
+          for (const rec of list) pushCmdLine(ctx.state, { kind: 'meta', text: formatAutomationLine(rec) });
+        }
+        pushCmdLine(ctx.state, { kind: 'meta', text: '用法：/automations add <name> [shell|code] every <5m|1h>|at <when>|cron <5 段>|event <server> <event> <prompt|cmd|code> · pause|resume|run|emit|delete <id|name>' });
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      if (sub === 'add' || sub === 'new' || sub === 'create') {
+        try {
+          const rest = tokens.slice(1);
+          const name = rest.shift() ?? '';
+          if (!name) throw new Error('用法：/automations add <name> [shell|code] every <5m|1h>|at <when>|cron <5 段>|event <server> <event> <prompt|cmd|code>');
+          let actionType: 'prompt' | 'shell' | 'code' = 'prompt';
+          const maybeAction = (rest[0] ?? '').toLowerCase();
+          if (maybeAction === 'shell' || maybeAction === 'code') { actionType = maybeAction; rest.shift(); }
+          const triggerType = (rest.shift() ?? '').toLowerCase();
+          let trigger: AutomationTrigger;
+          if (triggerType === 'every') {
+            let dur = rest.shift() ?? '';
+            // 支持 "every 5 minutes"（数字+单位拆分 token）
+            if (/^\d+(?:\.\d+)?$/.test(dur) && rest[0] && /^(ms|milliseconds?|s|secs?|seconds?|m|mins?|minutes?|h|hrs?|hours?|d|days?)$/i.test(rest[0])) {
+              dur = `${dur} ${rest.shift()}`;
+            }
+            trigger = { type: 'every', every: dur };
+          } else if (triggerType === 'at') {
+            let when = rest.shift() ?? '';
+            if ((when ?? '').toLowerCase() === 'in') when = `in ${rest.shift() ?? ''} ${rest.shift() ?? ''}`.trim();
+            trigger = { type: 'at', at: when };
+          } else if (triggerType === 'cron') {
+            const expr = rest.splice(0, 5).join(' ');
+            trigger = { type: 'cron', cron: expr };
+          } else if (triggerType === 'event') {
+            const server = rest.shift() ?? '';
+            const event = rest.shift() ?? '';
+            if (!server || !event) throw new Error('event trigger 需要 <server> <event>');
+            trigger = { type: 'event', server, event };
+          } else {
+            throw new Error('trigger 须为 every <时长> / at <时间> / cron <5 段> / event <server> <event>');
+          }
+          const text = rest.join(' ').trim();
+          if (!name || !text) throw new Error('缺少名称或 prompt/command/code 内容');
+          const rec = createAutomation({
+            name,
+            directory: process.cwd(),
+            sessionId: ctx.sessionPath ? sessionIdFromPath(ctx.sessionPath) : undefined,
+            trigger,
+            action: actionType === 'shell'
+              ? { type: 'shell', command: text }
+              : actionType === 'code'
+                ? { type: 'code', code: text }
+                : { type: 'prompt', prompt: text },
+          }, { allowedMcpTools: (ctx.mcpHandles ?? []).flatMap((h) => h.tools.map((t) => t.name)) });
+          pushCmdLine(ctx.state, { kind: 'meta', text: `已创建自动化 ${rec.id} · ${formatAutomationLine(rec)}` });
+          ctx.out.pushToast(`✓ 已创建自动化 ${rec.name}`, 'success');
+          scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+        } catch (err) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `创建自动化失败：${err instanceof Error ? err.message : String(err)}` });
+        }
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      if (sub === 'emit') {
+        const server = tokens[1] ?? '';
+        const event = tokens[2] ?? '';
+        if (!server || !event) { pushCmdLine(ctx.state, { kind: 'warn', text: '用法：/automations emit <server> <event> [json 参数]' }); return; }
+        const argsRaw = tokens.slice(3).join(' ').trim();
+        let eventArgs: Record<string, unknown> | undefined;
+        if (argsRaw) {
+          try {
+            const parsed = JSON.parse(argsRaw) as unknown;
+            if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error('参数须为 JSON 对象');
+            eventArgs = parsed as Record<string, unknown>;
+          } catch (err) {
+            pushCmdLine(ctx.state, { kind: 'warn', text: `事件参数不是合法 JSON 对象：${err instanceof Error ? err.message : String(err)}` });
+            ctx.state.schedulePaint?.();
+            return;
+          }
+        }
+        try {
+          let promptToSend: string | null = null;
+          const fired = await emitAutomationEvent({ server, event, ...(eventArgs ? { args: eventArgs } : {}) }, {
+            prompt: async (action) => { promptToSend = action.prompt; return { output: '将发送到当前会话' }; },
+          });
+          if (fired.length === 0) pushCmdLine(ctx.state, { kind: 'meta', text: `未匹配到 event 自动化：${server}/${event}` });
+          else {
+            pushCmdLine(ctx.state, { kind: 'meta', text: `已触发 ${fired.length} 个自动化：` });
+            for (const rec of fired) pushCmdLine(ctx.state, { kind: 'meta', text: `${rec.id} · ${rec.name} · ${rec.lastOutcome ?? 'fired'}${rec.lastOutput ? ` · ${rec.lastOutput}` : ''}` });
+          }
+          ctx.state.schedulePaint?.();
+          if (promptToSend) return { prompt: promptToSend };
+        } catch (err) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `触发 event 自动化失败：${err instanceof Error ? err.message : String(err)}` });
+          ctx.state.schedulePaint?.();
+        }
+        return;
+      }
+      if (['pause', 'resume', 'run', 'delete', 'rm'].includes(sub)) {
+        const ref = tokens.slice(1).join(' ').trim();
+        if (!ref) { pushCmdLine(ctx.state, { kind: 'warn', text: `用法：/automations ${sub} <id|name>` }); return; }
+        try {
+          if (sub === 'pause') {
+            const rec = pauseAutomation(ref);
+            pushCmdLine(ctx.state, { kind: 'meta', text: `已暂停自动化 ${rec.name}（${rec.id}）` });
+            ctx.out.pushToast(`✓ 已暂停 ${rec.name}`, 'success');
+          } else if (sub === 'resume') {
+            const rec = resumeAutomation(ref);
+            pushCmdLine(ctx.state, { kind: 'meta', text: `已恢复自动化 ${rec.name}（${rec.id}）` });
+            ctx.out.pushToast(`✓ 已恢复 ${rec.name}`, 'success');
+          } else if (sub === 'delete' || sub === 'rm') {
+            const target = getAutomation(ref);
+            if (!target || !deleteAutomation(target.id)) throw new Error(`找不到自动化：${ref}`);
+            pushCmdLine(ctx.state, { kind: 'meta', text: `已删除自动化 ${target.name}（${target.id}）` });
+            ctx.out.pushToast(`✓ 已删除自动化 ${target.name}`, 'success');
+          } else {
+            const target = getAutomation(ref);
+            if (!target) throw new Error(`找不到自动化：${ref}`);
+            let promptToSend: string | null = null;
+            const rec = await runAutomationNow(target.id, {
+              prompt: async (action) => { promptToSend = action.prompt; return { output: '将发送到当前会话' }; },
+            });
+            pushCmdLine(ctx.state, { kind: 'meta', text: `已手动执行自动化 ${rec.name} → ${rec.lastOutcome}${rec.lastOutput ? ` · ${rec.lastOutput}` : ''}` });
+            ctx.out.pushToast(`✓ 已执行 ${rec.name}`, 'success');
+            scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+            ctx.state.schedulePaint?.();
+            if (promptToSend) return { prompt: promptToSend };
+            return;
+          }
+          scheduleCmdPanelAutoClose(ctx.state, ctx.session);
+        } catch (err) {
+          pushCmdLine(ctx.state, { kind: 'warn', text: `自动化操作失败：${err instanceof Error ? err.message : String(err)}` });
+        }
+        ctx.state.schedulePaint?.();
+        return;
+      }
+      pushCmdLine(ctx.state, { kind: 'warn', text: '用法：/automations [list] · add <name> [shell|code] every|at|cron|event <...> <prompt|cmd|code> · pause|resume|run|emit|delete <id|name>' });
       ctx.state.schedulePaint?.();
     },
   },
@@ -1799,8 +2149,8 @@ export const TUI_COMMANDS: TuiCommand[] = [
         // 恢复会话标题（若有）→ 终端窗口标题（无标题已在 restoreSession 清空）
         if (loaded.meta.title) {
           ctx.state.sessionTitle = loaded.meta.title;
-          setTerminalTitle(loaded.meta.title);
         }
+        applyTuiTerminalTitle(ctx.state.sessionTitle, ctx.runOpts?.cfg);
         pushCmdLine(ctx.state, {
           kind: 'meta',
           text: `已继续会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 模型 ${loaded.meta.model}${loaded.meta.title ? ` · 标题「${loaded.meta.title}」` : ''}）`,

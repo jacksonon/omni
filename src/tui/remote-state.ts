@@ -9,6 +9,7 @@ export function syncRemoteTuiState(remote: ServerSession, runOpts: RunOptions, s
   const status = remote.status;
   state.model = status.model ?? state.model;
   state.models = (runOpts.models ?? []).map(model => model.name);
+  state.modelEndpoints = runOpts.models ?? [];
   const model = runOpts.models?.find(model => model.name === state.model);
   state.provider = model?.provider ?? '';
   state.permission = runOpts.permission ?? 'safe';

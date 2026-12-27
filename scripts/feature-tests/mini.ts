@@ -2062,6 +2062,186 @@ export function miniSuite(): TestSuite {
     }
   });
 
+  suite.test('端到端：审批「拒绝并说明…」反馈回传模型（PTY 真终端，codex 拒绝并纠正对等）', async () => {
+    const xdg = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-mini-approve-fb-'));
+    fs.mkdirSync(path.join(xdg, 'omni'), { recursive: true });
+    const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-mini-approve-fbcwd-'));
+    fs.writeFileSync(path.join(xdg, 'omni', 'trusted-workspaces.json'), JSON.stringify({ workspaces: [ROOT, tmpCwd] }));
+    const port = MOCK_PORT + 91;
+    const mock = spawn('node', ['scripts/mock-server.mjs'], {
+      cwd: ROOT,
+      env: { ...process.env, PORT: String(port), MOCK_DANGEROUS: '1' },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitFor(async () => {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/models`).catch(() => null);
+        return r !== null;
+      }, 8000, 'mock server 启动');
+      const log = path.join(xdg, 'approval-feedback-pty.log');
+      const verdict = await new Promise<{ code: number | null; out: string }>((resolve) => {
+        const py = spawn('python3', ['scripts/feature-tests/mini-approval-feedback-pty.py'], {
+          cwd: ROOT,
+          env: { ...process.env, OMNI_FT_ROOT: ROOT, OMNI_FT_XDG: xdg, OMNI_FT_PORT: String(port), OMNI_FT_LOG: log, OMNI_FT_CWD: tmpCwd, OMNI_LOCAL: '1' },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let acc = '';
+        py.stdout.on('data', (d) => (acc += d));
+        py.stderr.on('data', (d) => (acc += d));
+        const timer = setTimeout(() => py.kill('SIGKILL'), 120_000);
+        py.on('close', (c) => {
+          clearTimeout(timer);
+          resolve({ code: c, out: acc });
+        });
+      });
+      const lastLine = verdict.out.split('\n').filter(Boolean).pop() ?? '{}';
+      let v: Record<string, unknown> = {};
+      try { v = JSON.parse(lastLine); } catch { /* 非 JSON 则断言失败 */ }
+      suite.assert(v.prompted === true, 'PTY 下看到 mini 提示符');
+      suite.assert(v.approvalAsked === true, 'safe 档位危险命令弹出审批选择器');
+      suite.assert(v.menuChoice === true, '↓ 选中「拒绝并说明…」进入反馈输入');
+      suite.assert(v.feedbackEntered === true, '反馈输入提交');
+      suite.assert(v.feedbackInResult === true, '工具结果回传「已拦截：用户拒绝了该操作，并说明：…」');
+      suite.assert(v.done === true, '拒绝后回合正常收尾（模型收到说明继续回应）');
+      suite.assert(v.quit0 === true, `干净退出（exit ${v.exitCode}）`);
+      suite.assert(verdict.code === 0, `pty 脚本退出码 0（实际 ${verdict.code}）`);
+    } finally {
+      mock.kill();
+      fs.rmSync(tmpCwd, { recursive: true, force: true });
+    }
+  });
+
+  suite.test('端到端：mini 自定义命令 Markdown/config/可执行插件与 shell 插值（PTY 真终端，OpenCode/Codex 对等）', async () => {
+    const xdg = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-mini-custom-'));
+    const tmpCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-mini-custom-cwd-'));
+    fs.mkdirSync(path.join(xdg, 'omni', 'plugins', 'mini-probe'), { recursive: true });
+    fs.mkdirSync(path.join(tmpCwd, '.omni', 'commands'), { recursive: true });
+    fs.writeFileSync(path.join(xdg, 'omni', 'trusted-workspaces.json'), JSON.stringify({ workspaces: [ROOT, tmpCwd] }));
+    fs.writeFileSync(path.join(tmpCwd, '.omni', 'commands', 'shell.md'), '!`printf PTY-SHELL-OK`\n');
+    fs.writeFileSync(path.join(xdg, 'omni', 'plugins', 'mini-probe', 'plugin.json'), JSON.stringify({
+      name: 'mini-probe', executable: 'index.mjs', description: 'mini custom command probe',
+    }));
+    fs.writeFileSync(path.join(xdg, 'omni', 'plugins', 'mini-probe', 'index.mjs'), `export default {
+  commands: {
+    pout: { description: 'plugin output', handler: ({ rawArgs }) => ({ output: 'PLUGIN-OUT:' + rawArgs }) },
+  },
+};
+`);
+    const configFile = path.join(xdg, 'mini-custom-config.json');
+    fs.writeFileSync(configFile, JSON.stringify({
+      commands: { greet: { template: 'GREET $ARGUMENTS', description: 'Probe greet' } },
+      plugins: ['mini-probe'],
+    }));
+    const port = MOCK_PORT + 94;
+    const mock = spawn('node', ['scripts/mock-server.mjs'], {
+      cwd: ROOT,
+      env: { ...process.env, PORT: String(port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitFor(async () => {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/models`).catch(() => null);
+        return r !== null;
+      }, 8000, 'mock server 启动');
+      await fetch(`http://127.0.0.1:${port}/__mock/config`, { method: 'POST', body: JSON.stringify({ echoUser: true }) });
+      const log = path.join(xdg, 'custom-command-pty.log');
+      const verdict = await new Promise<{ code: number | null; out: string }>((resolve) => {
+        const py = spawn('python3', ['scripts/feature-tests/mini-custom-command-pty.py'], {
+          cwd: ROOT,
+          env: {
+            ...process.env,
+            OMNI_FT_ROOT: ROOT,
+            OMNI_FT_XDG: xdg,
+            OMNI_FT_PORT: String(port),
+            OMNI_FT_LOG: log,
+            OMNI_FT_CWD: tmpCwd,
+            OMNI_FT_CONFIG: configFile,
+            OMNI_LOCAL: '1',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let acc = '';
+        py.stdout.on('data', (d) => (acc += d));
+        py.stderr.on('data', (d) => (acc += d));
+        const timer = setTimeout(() => py.kill('SIGKILL'), 120_000);
+        py.on('close', (c) => {
+          clearTimeout(timer);
+          resolve({ code: c, out: acc });
+        });
+      });
+      const lastLine = verdict.out.split('\n').filter(Boolean).pop() ?? '{}';
+      let v: Record<string, unknown> = {};
+      try { v = JSON.parse(lastLine); } catch { /* 非 JSON 则断言失败 */ }
+      suite.assert(v.prompted === true, 'PTY 下看到 mini 提示符');
+      suite.assert(v.greetEcho === true, '配置 commands 模板展开 GREET $ARGUMENTS 并进入模型回合（ECHO:GREET 世界）');
+      suite.assert(v.shellEcho === true, '项目 Markdown 命令 !`shell` 插值展开为 prompt（ECHO:PTY-SHELL-OK）');
+      suite.assert(v.pluginOut === true, '可执行插件 handler 返回 output 直接展示（PLUGIN-OUT:123）');
+      suite.assert(v.noUnknown === true, '全程无「未知命令」提示');
+      suite.assert(v.quit0 === true, `干净退出（exit ${v.exitCode}）`);
+      suite.assert(verdict.code === 0, `pty 脚本退出码 0（实际 ${verdict.code}）`);
+    } finally {
+      mock.kill();
+      fs.rmSync(tmpCwd, { recursive: true, force: true });
+      fs.rmSync(xdg, { recursive: true, force: true });
+    }
+  });
+
+  suite.test('端到端：mini 可配置状态行 + Codex 动态终端标题/退出清理（PTY 真终端）', async () => {
+    const xdg = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-mini-title-'));
+    fs.mkdirSync(path.join(xdg, 'omni'), { recursive: true });
+    fs.writeFileSync(path.join(xdg, 'omni', 'trusted-workspaces.json'), JSON.stringify({ workspaces: [ROOT] }));
+    const port = MOCK_PORT + 93;
+    const configFile = path.join(xdg, 'mini-title-config.json');
+    fs.writeFileSync(configFile, JSON.stringify({
+      autoMemory: false, skills: false, repoMap: false, agentsFile: false, globalAgentsFile: false,
+      model: 'mock-model',
+      providers: { mock: { baseURL: `http://127.0.0.1:${port}/v1`, apiKey: 'sk-mock', models: { 'mock-model': {} } } },
+      mini: {
+        statusLine: ['permissions', 'version', 'status'],
+        terminalTitle: ['project-name', 'activity', 'run-state'],
+      },
+    }));
+    const mock = spawn('node', ['scripts/mock-server.mjs'], {
+      cwd: ROOT,
+      env: { ...process.env, PORT: String(port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      await waitFor(async () => {
+        const r = await fetch(`http://127.0.0.1:${port}/v1/models`).catch(() => null);
+        return r !== null;
+      }, 8000, 'mock server 启动');
+      const log = path.join(xdg, 'title-status-pty.log');
+      const verdict = await new Promise<{ code: number | null; out: string }>((resolve) => {
+        const py = spawn('python3', ['scripts/feature-tests/mini-title-status-pty.py'], {
+          cwd: ROOT,
+          env: {
+            ...process.env, OMNI_FT_ROOT: ROOT, OMNI_FT_XDG: xdg, OMNI_FT_PORT: String(port),
+            OMNI_FT_CONFIG: configFile, OMNI_FT_LOG: log, OMNI_LOCAL: '1',
+          },
+          stdio: ['ignore', 'pipe', 'pipe'],
+        });
+        let acc = '';
+        py.stdout.on('data', (d) => (acc += d));
+        py.stderr.on('data', (d) => (acc += d));
+        const timer = setTimeout(() => py.kill('SIGKILL'), 120_000);
+        py.on('close', (c) => { clearTimeout(timer); resolve({ code: c, out: acc }); });
+      });
+      const lastLine = verdict.out.split('\n').filter(Boolean).pop() ?? '{}';
+      let v: Record<string, unknown> = {};
+      try { v = JSON.parse(lastLine); } catch { /* 非 JSON 则断言失败 */ }
+      suite.assert(v.prompted === true, 'PTY 下看到 mini 提示符');
+      suite.assert(v.idleTitle === true, '空闲 OSC 标题含 project-name 与 Ready');
+      suite.assert(v.idleStatus === true, '状态行渲染配置项 permissions/version/status（safe · v…）');
+      suite.assert(v.workingTitle === true, '运行中 OSC 标题含 activity 与 Working');
+      suite.assert(v.done === true, '任务正常完成');
+      suite.assert(v.cleared === true, '/quit 退出清理标题（空 OSC 0）');
+      suite.assert(v.quit0 === true && verdict.code === 0, `干净退出（exit ${v.exitCode}）`);
+    } finally {
+      mock.kill();
+    }
+  });
+
   suite.test('端到端：ask_user 提问往返 + 答案不泄漏（PTY 真终端）', async () => {
     const xdg = fs.mkdtempSync(path.join(os.tmpdir(), 'ft-mini-ask-'));
     fs.mkdirSync(path.join(xdg, 'omni'), { recursive: true });

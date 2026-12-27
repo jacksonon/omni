@@ -29,6 +29,7 @@
  *   title            —— 会话标题已生成（{ sessionId, title }）
  *   clear            —— 清空当前会话视图（{ sessionId }）
  *   workspace.changed—— 工作目录已切换（{ cwd }）
+ *   worktrees.updated—— 托管 worktree 列表变更（{ root }）
  *   session.deleted  —— 会话已删除（1.0 P0-2，{ sessionId }）
  */
 export type WebEventName =
@@ -47,6 +48,10 @@ export type WebEventName =
   | 'trajectory' // EventRecorder 原始事件，保持 exec stream-json 冻结协议
   | 'answer.chunk'
   | 'answer.end'
+  | 'citation' // Anthropic 流引用来源登记（{ sessionId, url, title }；早于正文 citation 标记）
+  | 'continue.start' // 继续生成：替换最后回答块并预填前缀（{ sessionId, messageIndex, prefix }）
+  | 'branch.changed' // 消息版本切换：当前分支路径已重建（{ sessionId }）
+  | 'inbox.updated' // 服务端持久队列变更（{ sessionId, items }；双端同步/消费一次）
   | 'stream.progress'
   | 'turn.step'
   | 'lap'
@@ -67,6 +72,11 @@ export type WebEventName =
   | 'title'
   | 'clear'
   | 'workspace.changed'
+  | 'worktrees.updated' // 托管 worktree 列表变更（{ root }）
+  | 'automations.updated' // Automation 创建/变更/执行（{ id?, ran? }）
+  | 'notifications.updated' // 服务端通知列表/已读状态变化（{ notifications, id?, reason? }）
+  | 'session.workspace' // 会话级 cwd/worktree 绑定变更（{ sessionId, cwd }）
+  | 'mcp.gap' // MCP 事件流缺口（truncated：服务器跳过事件；{ server, event, cursor, source }）
   | 'session.deleted';
 
 /** 广播函数：把（事件名, 数据）发给所有已连接客户端 */

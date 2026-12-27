@@ -11,11 +11,13 @@
  * CLI 需确认（--yes 跳过）；子代理/技能目录必须在插件根内（拒绝 `..` 逃逸）。
  */
 import { cpSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync } from 'node:fs';
+import { pathToFileURL } from 'node:url';
 import { execFileSync } from 'node:child_process';
 import os from 'node:os';
 import path from 'node:path';
 import type { HooksConfig } from '../hooks/index.js';
 import type { McpServerConfig } from '../tools/mcp.js';
+import type { Tool } from '../tools/types.js';
 
 /** 插件清单（plugin.json） */
 export interface PluginManifest {
@@ -31,6 +33,10 @@ export interface PluginManifest {
   hooks?: HooksConfig;
   /** MCP 服务器（与 config mcpServers 同格式；同名时用户配置优先） */
   mcpServers?: Record<string, McpServerConfig>;
+  /** 自定义命令 Markdown 目录（相对插件根；`commands/*.md`） */
+  commands?: string[];
+  /** 可执行插件入口（相对插件根，JS/MJS/CJS；导出 commands/hooks/tools） */
+  executable?: string;
 }
 
 export interface LoadedPlugin {
@@ -71,6 +77,8 @@ export function readPlugin(dir: string): LoadedPlugin | null {
       ...(raw.mcpServers && typeof raw.mcpServers === 'object' && !Array.isArray(raw.mcpServers)
         ? { mcpServers: raw.mcpServers as Record<string, McpServerConfig> }
         : {}),
+      ...(Array.isArray(raw.commands) ? { commands: raw.commands.filter((x): x is string => typeof x === 'string') } : {}),
+      ...(typeof raw.executable === 'string' && raw.executable.trim() ? { executable: raw.executable.trim() } : {}),
     };
     return { dir, manifest };
   } catch {
@@ -123,16 +131,21 @@ export function enabledPluginNames(): string[] {
   return [];
 }
 
-/** 已启用插件（按启用清单顺序；不存在/非法自动跳过） */
-export function enabledPlugins(): LoadedPlugin[] {
+/** 按插件名清单解析已安装插件（不存在/非法自动跳过） */
+export function pluginsByName(names: string[]): LoadedPlugin[] {
   const root = pluginsRootDir();
   const out: LoadedPlugin[] = [];
-  for (const name of enabledPluginNames()) {
+  for (const name of names) {
     if (!validPluginName(name)) continue;
     const p = readPlugin(path.join(root, name));
     if (p) out.push(p);
   }
   return out;
+}
+
+/** 已启用插件（按启用清单顺序；不存在/非法自动跳过） */
+export function enabledPlugins(): LoadedPlugin[] {
+  return pluginsByName(enabledPluginNames());
 }
 
 /** 插件技能目录（存在才返回；相对路径必须在插件根内） */
@@ -185,6 +198,20 @@ export function pluginMcpServers(): Record<string, McpServerConfig> {
   return out;
 }
 
+/** 插件自定义命令目录（commands 字段声明；缺省自动探测 command/commands） */
+export function pluginCommandDirs(): string[] {
+  const out: string[] = [];
+  for (const p of enabledPlugins()) {
+    const declared = p.manifest.commands ?? [];
+    const candidates = declared.length > 0 ? declared : ['command', 'commands'];
+    for (const rel of candidates) {
+      const abs = safeJoin(p.dir, rel);
+      if (abs && existsSync(abs) && statSync(abs).isDirectory()) out.push(abs);
+    }
+  }
+  return out;
+}
+
 /** 相对路径安全拼接：拒绝绝对路径与 `..` 逃逸（目录必须在插件根内） */
 export function safeJoin(root: string, rel: string): string | null {
   if (!rel || path.isAbsolute(rel)) return null;
@@ -204,6 +231,8 @@ export function describePlugin(p: LoadedPlugin): string {
   if (agents) parts.push(`${agents} 个子代理目录`);
   if (m.hooks && Object.keys(m.hooks).length) parts.push(`hooks（${Object.keys(m.hooks).join('/')}）`);
   if (m.mcpServers && Object.keys(m.mcpServers).length) parts.push(`MCP（${Object.keys(m.mcpServers).join('/')}）`);
+  if (m.commands && m.commands.length) parts.push(`命令目录（${m.commands.join('/')}）`);
+  if (m.executable) parts.push(`可执行入口（${m.executable}）`);
   return `${m.name}${m.version ? `@${m.version}` : ''}${m.description ? ` — ${m.description}` : ''}${parts.length ? `（${parts.join(' · ')}）` : ''}`;
 }
 
@@ -217,6 +246,136 @@ function pluginAgentDirsFor(p: LoadedPlugin): string[] {
   const declared = p.manifest.agents ?? [];
   const candidates = declared.length > 0 ? declared : ['.agents/subagents', 'agents'];
   return candidates.map((r) => safeJoin(p.dir, r)).filter((x): x is string => !!x && existsSync(x));
+}
+
+/** 可执行插件导出的自定义命令（template 或 handler） */
+export interface PluginCommandDef {
+  description?: string;
+  template?: string;
+  run?: (ctx: {
+    args: string;
+    rawArgs: string;
+    cwd: string;
+    sessionId?: string;
+    command: string;
+  }) => unknown | Promise<unknown>;
+}
+
+export interface PluginRuntime {
+  commands: Record<string, PluginCommandDef>;
+  hooks: HooksConfig;
+  tools: Tool[];
+  errors: string[];
+}
+
+function mergeHooksInto(out: HooksConfig, hooks: unknown): void {
+  if (!hooks || typeof hooks !== 'object' || Array.isArray(hooks)) return;
+  for (const [event, defs] of Object.entries(hooks as Record<string, unknown>)) {
+    if (!Array.isArray(defs)) continue;
+    const key = event as keyof HooksConfig;
+    out[key] = [...(out[key] ?? []), ...(defs as never[])] as never;
+  }
+}
+
+/**
+ * 加载启用插件的可执行入口（`plugin.json` 的 `executable` 字段）：
+ * 动态 import JS/MJS/CJS，读取导出/返回的 `commands`（自定义命令）、`hooks`、`tools`。
+ * 仅由调用方在可信工作区/已启用插件时调用（插件脚本可执行任意代码，同 hooks/MCP 信任边界）；
+ * 单个插件加载失败只记录 errors，不影响其它插件或应用启动。
+ */
+export async function loadPluginRuntime(opts: { cwd?: string; plugins?: string[] } = {}): Promise<PluginRuntime> {
+  const runtime: PluginRuntime = { commands: {}, hooks: {}, tools: [], errors: [] };
+  const cwd = opts.cwd ?? process.cwd();
+  const plugins = opts.plugins !== undefined ? pluginsByName(opts.plugins) : enabledPlugins();
+  for (const p of plugins) {
+    const rel = p.manifest.executable;
+    if (!rel) continue;
+    const abs = safeJoin(p.dir, rel);
+    if (!abs || !existsSync(abs) || !statSync(abs).isFile()) {
+      runtime.errors.push(`${p.manifest.name}: executable 不存在或越界（${rel}）`);
+      continue;
+    }
+    let mod: Record<string, unknown>;
+    try {
+      const mtime = statSync(abs).mtimeMs;
+      mod = await import(`${pathToFileURL(abs).href}?v=${mtime}`) as Record<string, unknown>;
+    } catch (err) {
+      runtime.errors.push(`${p.manifest.name}: 加载失败：${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    let exported: unknown = mod.default ?? mod;
+    try {
+      if (typeof exported === 'function') {
+        exported = await (exported as (ctx: Record<string, unknown>) => unknown)({ cwd, plugin: p.manifest, dir: p.dir });
+      }
+    } catch (err) {
+      runtime.errors.push(`${p.manifest.name}: setup 失败：${err instanceof Error ? err.message : String(err)}`);
+      continue;
+    }
+    const object = exported && typeof exported === 'object' ? exported as Record<string, unknown> : {};
+    const source: Record<string, unknown> = { ...mod, ...object };
+    delete source.default;
+    try {
+      const hooks = typeof source.hooks === 'function'
+        ? await (source.hooks as () => unknown)()
+        : source.hooks;
+      mergeHooksInto(runtime.hooks, hooks);
+    } catch (err) {
+      runtime.errors.push(`${p.manifest.name}: hooks 加载失败：${err instanceof Error ? err.message : String(err)}`);
+    }
+    const cmds = source.commands;
+    const entries: [string, unknown][] = Array.isArray(cmds)
+      ? cmds.map((item) => [String((item as { name?: unknown })?.name ?? ''), item])
+      : (cmds && typeof cmds === 'object' ? Object.entries(cmds as Record<string, unknown>) : []);
+    for (const [rawName, rawDef] of entries) {
+      const name = rawName.replace(/^\//, '').trim();
+      if (!name || !/^[A-Za-z0-9][A-Za-z0-9_.:/-]*$/.test(name)) {
+        runtime.errors.push(`${p.manifest.name}: 非法命令名 ${JSON.stringify(rawName)}`);
+        continue;
+      }
+      const def = rawDef && typeof rawDef === 'object' ? rawDef as Record<string, unknown> : {};
+      const fn = typeof def.run === 'function' ? def.run : typeof def.handler === 'function' ? def.handler : undefined;
+      const template = typeof def.template === 'string' ? def.template : undefined;
+      if (!fn && !template) continue;
+      runtime.commands[name] = {
+        ...(typeof def.description === 'string' ? { description: def.description } : {}),
+        ...(template ? { template } : {}),
+        ...(fn ? { run: fn as PluginCommandDef['run'] } : {}),
+      };
+    }
+    const toolsRaw = source.tools;
+    const toolEntries: [string, unknown][] = Array.isArray(toolsRaw)
+      ? toolsRaw.map((item) => [String((item as { name?: unknown })?.name ?? ''), item])
+      : (toolsRaw && typeof toolsRaw === 'object' ? Object.entries(toolsRaw as Record<string, unknown>) : []);
+    for (const [rawName, rawDef] of toolEntries) {
+      const name = rawName.trim();
+      if (!name || !/^[A-Za-z0-9][A-Za-z0-9_-]*$/.test(name) || name === 'ask_user' || name === 'delegate') {
+        runtime.errors.push(`${p.manifest.name}: 非法/保留工具名 ${JSON.stringify(rawName)}`);
+        continue;
+      }
+      const def = rawDef && typeof rawDef === 'object' ? rawDef as Record<string, unknown> : {};
+      const fn = typeof def.execute === 'function' ? def.execute : typeof def.run === 'function' ? def.run : undefined;
+      if (!fn) continue;
+      const parameters = def.parameters && typeof def.parameters === 'object' && !Array.isArray(def.parameters)
+        ? def.parameters as Record<string, unknown>
+        : { type: 'object', properties: {} };
+      runtime.tools.push({
+        name,
+        description: typeof def.description === 'string' && def.description ? def.description : `插件工具 ${name}`,
+        parameters,
+        execute: async (args, ctx) => {
+          try {
+            const result = await (fn as (a: unknown, c: unknown) => unknown)(args, ctx);
+            if (typeof result === 'string') return result;
+            return result === undefined ? '' : JSON.stringify(result);
+          } catch (err) {
+            return `插件工具执行失败：${err instanceof Error ? err.message : String(err)}`;
+          }
+        },
+      });
+    }
+  }
+  return runtime;
 }
 
 export interface PluginInstallResult {

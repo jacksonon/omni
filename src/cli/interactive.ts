@@ -13,6 +13,7 @@ import { parseModelAddArgs, persistContextLimitToConfig, persistGlobalBoolToConf
 import { autoFillLimit, CONTEXT_K_TIERS, describeModelContextWindow, formatTokenCount, parseContextSetArg, refreshModelContextSnapshot, resolveContextLimit, resolveReasoningEffortOptions, snapshotInfo } from '../config/model-context.js';
 import { describeModelIntelligence } from '../config/model-pricing.js';
 import { stdin as input, stdout as output } from 'node:process';
+import { createTerminalAttention, emitAttention, installTerminalFocusReporter, type TerminalAttentionEvent } from '../output/terminal-notify.js';
 import type OpenAI from 'openai';
 import type { ChatCompletionMessageParam } from 'openai/resources/chat/completions';
 import { collectImageAttachments, estimateContextTokens, loadImageAttachment, MAX_IMAGE_FILES, prepareContext, recapConversation, userMessageWithImages, type ImageAttachment } from '../agent/context.js';
@@ -24,6 +25,7 @@ import {
   writeGlobalAgentsFile,
 } from '../agent/init.js';
 import { runAgent } from '../agent/loop.js';
+import { executeCustomCommand, loadCustomCommands } from '../agent/custom-commands.js';
 import { maybeWriteGlobalMemory, maybeWriteProjectMemory } from '../agent/memory.js';
 import { appendSessionMessages, finalizeSession, persistableMessages } from '../agent/session.js';
 import { forkSession, sendSessionMessage } from '../agent/session-fork.js';
@@ -72,6 +74,8 @@ import {
 } from '../agent/rewind.js';
 import { runGoal, runOrchestrate } from '../agent/orchestrate.js';
 import { previewOutput, isExitCodeZeroLine } from '../output/format.js';
+import { listAutomations } from '../agent/automations.js';
+import { createLocalAutomationScheduler } from '../tui/local-automations.js';
 import { runCommandTool } from '../tools/run-command.js';
 import { MiniOutput, USER_SHELL_FLAG } from '../output/mini.js';
 import { runRemoteCommand, remoteAttachments } from '../server/terminal.js';
@@ -80,7 +84,9 @@ import { closeMcpClients, discoverMcpServers, buildMcpTools } from '../tools/mcp
 import { createClient, discoverModels } from '../client.js';
 import type { RunOptions } from '../agent/types.js';
 import type { Output } from '../output/types.js';
+import { execSync } from 'node:child_process';
 import { bold, copyTextToClipboard, cyan, dim, green, red, setTerminalTitle, yellow } from '../ui.js';
+import { VERSION } from '../version.js';
 import { printHelp } from './args.js';
 import { applyMentionInsert, commonPrefix, completeMiniLine, fuzzySlashMatch, formatModePrompt, isBangShellCommand, matchMention, pickFromList, installMentionSuggest, installSlashSuggest, stripBangPrefix, hasLineContinuation, stripLineContinuation, contPrompt, joinContinued, historySearchItems, formatModelPickLabel, isShortcutsHelpRequest, formatShortcutsHelp, PasteBurstTracker, ENABLE_BRACKETED_PASTE, DISABLE_BRACKETED_PASTE } from './picker.js';
 import type { PickerItem, PickerOptions, SlashSuggestHandle } from './picker.js';
@@ -227,6 +233,12 @@ export async function runInteractive(
   // CSI-u / modifyOtherKeys 规范化（console 与 mini 共用；mini 入口已装时幂等跳过）：
   // 先于一切 keypress 监听器重组被 Node 拆开的分片并解码，Shift+字母等组合键不再漏字符进输入框。
   let uninstallKeyNormalizer: () => void = () => {};
+  // 终端 attention 通知（mini/console）：失焦通知（DECSET 1004 焦点上报）或 always；默认关闭
+  let terminalFocused = true;
+  const terminalAttention = createTerminalAttention({ config: runOpts.cfg, isFocused: () => terminalFocused });
+  const attentionSink = out as unknown as { onAttention?: (event: TerminalAttentionEvent) => void };
+  attentionSink.onAttention = (event) => { terminalAttention.notify({ ...event, title: event.title || 'Omni' }); };
+  let uninstallFocusReporter: () => void = () => {};
   if (input.isTTY) {
     uninstallKeyNormalizer = installMiniKeyNormalizer(input);
     const pre = input as unknown as { __omniKeypressOn?: boolean };
@@ -247,6 +259,13 @@ export async function runInteractive(
         /* 拦截器永不打断输入 */
       }
     }) as (...args: unknown[]) => void);
+  }
+  if (input.isTTY && output.isTTY && runOpts.cfg?.attention?.notifications === true) {
+    uninstallFocusReporter = installTerminalFocusReporter({
+      input: input as unknown as Parameters<typeof installTerminalFocusReporter>[0]['input'],
+      output,
+      onChange: (focused) => { terminalFocused = focused; },
+    });
   }
   const rl = readline.createInterface({
     input,
@@ -703,19 +722,89 @@ export async function runInteractive(
   // 当前模型运行时（/model 切换，会话级）：切换时重建 client 并更新共享引用（子代理同步）
   let currentClient: OpenAI = client;
   let currentModel = runOpts.modelRuntime?.model ?? model;
+  // 会话标题（Codex thread-title / thread-name 项）与 git 分支（状态行/标题 git-branch 项）
+  let currentSessionTitle: string | null = null;
+  let cachedGitBranch: string | null | undefined;
+  const getGitBranch = (): string | null => {
+    if (cachedGitBranch !== undefined) return cachedGitBranch;
+    try {
+      cachedGitBranch = execSync('git rev-parse --abbrev-ref HEAD', {
+        cwd: process.cwd(), encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'], timeout: 1000,
+      }).trim() || null;
+    } catch {
+      cachedGitBranch = null;
+    }
+    return cachedGitBranch;
+  };
+  const applySessionTitle = (title: string | null): void => {
+    currentSessionTitle = title;
+    if (out instanceof MiniOutput) out.refreshTerminalTitle();
+    else if (title) setTerminalTitle(title);
+    else setTerminalTitle('');
+  };
+  const taskProgressText = (): string | undefined => {
+    const list = runOpts.todoList;
+    if (!list || list.length === 0) return undefined;
+    const done = list.filter((x) => x.status === 'completed').length;
+    return `Tasks ${done}/${list.length}`;
+  };
   if (out instanceof MiniOutput) {
-    out.setComposerStatus(() => {
+    const miniStatusBase = () => {
       const endpoint = (runOpts.models ?? []).find(m => m.name === currentModel);
       const window = describeModelContextWindow(
         resolveContextLimit(runOpts.cfg?.contextLimit, endpoint?.limit?.context), currentModel, endpoint?.apiModel
       );
+      const contextUsed = out.lastPromptTokens ?? estimateContextTokens(messages);
+      return { endpoint, window, contextUsed };
+    };
+    out.setComposerStatus(() => {
+      const { window, contextUsed } = miniStatusBase();
       return {
         model: currentModel,
         effort: runOpts.reasoningEffort,
         contextLimit: window.source === 'fallback' ? undefined : window.value,
-        contextUsed: out.lastPromptTokens ?? estimateContextTokens(messages),
+        contextUsed,
         estimated: out.lastPromptTokens === undefined,
         plan: runOpts.planMode ?? false,
+        cwd: process.cwd(),
+        gitBranch: getGitBranch(),
+        permission,
+        version: VERSION,
+        inputTokens: out.totalPromptTokens,
+        outputTokens: out.totalCompletionTokens,
+        costUsd: out.totalCostUsd,
+        sessionId: runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : undefined,
+        taskProgress: taskProgressText(),
+        statusLineItems: runOpts.cfg?.mini?.statusLine,
+      };
+    });
+    out.setTerminalTitleProvider(() => {
+      const { window, contextUsed } = miniStatusBase();
+      const cwd = process.cwd();
+      return {
+        items: runOpts.cfg?.mini?.terminalTitle,
+        data: {
+          appName: 'Omni',
+          cwd,
+          projectName: cwd.split('/').filter(Boolean).pop() ?? '/',
+          gitBranch: getGitBranch(),
+          threadName: currentSessionTitle ?? undefined,
+          threadTitle: currentSessionTitle ?? undefined,
+          sessionId: runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : undefined,
+          model: currentModel,
+          modelWithReasoning: `${currentModel}${runOpts.reasoningEffort ? ` ${runOpts.reasoningEffort}` : ''}`,
+          reasoning: runOpts.reasoningEffort,
+          contextLimit: window.source === 'fallback' ? undefined : window.value,
+          contextUsed,
+          estimated: out.lastPromptTokens === undefined,
+          version: VERSION,
+          usedTokens: out.totalPromptTokens + out.totalCompletionTokens,
+          inputTokens: out.totalPromptTokens,
+          outputTokens: out.totalCompletionTokens,
+          estimatedThreadCost: out.totalCostUsd,
+          permission,
+          taskProgress: taskProgressText(),
+        },
       };
     });
   }
@@ -785,7 +874,7 @@ export async function runInteractive(
     if (prevPath && prevPath !== file) await removeEmptySession(prevPath).catch(() => {});
     suggestPrint(green(`已${verb}会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 模型 ${loaded.meta.model}${loaded.meta.title ? ` · 标题「${loaded.meta.title}」` : ''}）`));
     reprintHeader();
-    if (loaded.meta.title) setTerminalTitle(loaded.meta.title);
+    applySessionTitle(loaded.meta.title ?? null);
   };
   if (opts.intro !== false) suggestPrint('输入任务开始；/exit 退出，/settings help 查看帮助。');
   safePrompt();
@@ -795,6 +884,8 @@ export async function runInteractive(
   const finishSession = async (): Promise<void> => {
     if (finished) return;
     finished = true;
+    if (out instanceof MiniOutput) out.clearTerminalTitle();
+    else setTerminalTitle('');
     if (input.isTTY) process.stdout.write(DISABLE_BRACKETED_PASTE);
     // 会话结束：把本轮新表达的偏好自动追加进全局记忆（autoMemory 开关；静默失败）
     if (runOpts.context?.autoMemory !== false && messages.some((m) => m.role === 'user')) {
@@ -826,6 +917,57 @@ export async function runInteractive(
       await removeEmptySession(runOpts.sessionPath).catch(() => {});
     }
   };
+  // 本地模式后台自动化调度（mini/console 与 TUI 本地模式对等；共享 Server 模式由服务端调度避免双发）。
+  // 仅当存在 active 自动化时启动，避免普通对话被无谓的后台轮询/真实用户自动化配置干扰。
+  let localMiniAutomationScheduler: { stop: () => void; emitMcpNotification?: (server: string, method: string, params: Record<string, unknown>) => Promise<unknown> } | null = null;
+  const pendingConsoleAutomationPrompts: string[] = [];
+  const flushConsoleAutomationPrompt = (): void => {
+    if (inTurn) { setTimeout(flushConsoleAutomationPrompt, 200); return; }
+    const text = pendingConsoleAutomationPrompts.shift();
+    if (!text) return;
+    try { safePrompt(); rl.write(`${text}\n`); } catch { /* ignore */ }
+  };
+  if (!runOpts.remote) {
+    try {
+      if (listAutomations().some((r) => r.status === 'active')) {
+        localMiniAutomationScheduler = createLocalAutomationScheduler({
+          getCurrentSessionId: () => (runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : null),
+          isBusy: () => inTurn || contBuf.length > 0,
+          enqueueCurrent: async (text) => {
+            if (miniBuffer) miniBuffer.enqueue(text, 'queue');
+            else {
+              pendingConsoleAutomationPrompts.push(text);
+              setTimeout(flushConsoleAutomationPrompt, 50);
+            }
+          },
+          injectIdle: (text) => {
+            if (inTurn || contBuf.length > 0) return false;
+            try { safePrompt(); rl.write(`${text}\n`); return true; } catch { return false; }
+          },
+          getMcpHandles: () => runOpts.mcpHandles ?? [],
+          getSafetyConfig: () => ({ ...(runOpts.cfg ?? {}), permission }),
+          ...(out.requestApproval ? { requestApproval: (req) => out.requestApproval!(req) } : {}),
+        }, {
+          intervalMs: 2000,
+          onRun: (ran) => {
+            for (const rec of ran) {
+              suggestPrint(dim(`自动化「${rec.name}」${rec.lastOutcome ?? 'fired'}${rec.lastOutput ? ` · ${rec.lastOutput.slice(0, 160)}` : ''}`));
+            }
+          },
+          onGap: (info) => {
+            const text = `MCP 事件流出现缺口：${info.server}/${info.event}（可能丢失事件${info.cursor ? ` · cursor=${info.cursor}` : ''}）`;
+            suggestPrint(yellow(`⚠ ${text}`));
+            emitAttention(out, { kind: 'error', message: text, title: 'Omni' });
+          },
+        });
+        runOpts.onMcpNotify = (serverName, method, params) => {
+          void localMiniAutomationScheduler?.emitMcpNotification?.(serverName, method, params).catch(() => {});
+        };
+      }
+    } catch {
+      /* 自动化调度初始化失败不影响交互会话 */
+    }
+  }
   const lineIterator = rl[Symbol.asyncIterator]();
   for (;;) {
     const queuedSubmission = miniBuffer?.shift();
@@ -862,6 +1004,7 @@ export async function runInteractive(
     // bang（`!`）保留反斜杠交 sh 原生续行；其余去标记拼接（见 joinContinued）
     const full = joinContinued(rawParts, isBangShellCommand(rawParts.join('\n')));
     const cmd = full.trim();
+    let customPrompt: string | null = null;
     if (cmd.startsWith('/') && out instanceof MiniOutput) out.clearCommandInput();
     // 回车后光标已在输入下一行；输出之前清掉下方的临时联想面板，不向上擦除回显。
     suggestRef?.confirmSubmit(cmd);
@@ -1071,19 +1214,33 @@ export async function runInteractive(
             });
             return selected >= 0 ? values[selected]! : null;
           });
+          const remotePrompt = remote.lastCommandPrompt;
+          remote.lastCommandPrompt = undefined;
           for (const text of lines) suggestPrint(text);
-          syncRemoteRunOptions(remote, runOpts);
-          currentModel = remote.status.model ?? currentModel;
-          permission = runOpts.permission ?? 'safe';
-          planMode = runOpts.planMode ?? false;
-          if (input.isTTY && !bangPrompt) applyPrompt();
-          if (out instanceof MiniOutput && ['/new', '/clear', '/model', '/compact', '/resume', '/session', '/cd'].includes(head)) {
-            out.lastPromptTokens = undefined;
-            if (runOpts.cfg && ['/new', '/clear', '/cd'].includes(head)) {
-              out.reprintHeader(runOpts.cfg, runOpts.permission);
+          if (remotePrompt) {
+            // 共享 Server 自定义命令展开的 prompt：按普通用户消息发送（复用同一 remote.run 链路）
+            inTurn = true;
+            rearmTurnAbort();
+            out.onUserMessage(cmd);
+            const attachments = await remoteAttachments(remotePrompt, runOpts.initialImages);
+            runOpts.initialImages = undefined;
+            const reason = await remote.run(remotePrompt, { runOpts, attachments, echoed: true });
+            messages.splice(0, messages.length, ...remote.messages);
+            out.onTurnEnd(reason);
+          } else {
+            syncRemoteRunOptions(remote, runOpts);
+            currentModel = remote.status.model ?? currentModel;
+            permission = runOpts.permission ?? 'safe';
+            planMode = runOpts.planMode ?? false;
+            if (input.isTTY && !bangPrompt) applyPrompt();
+            if (out instanceof MiniOutput && ['/new', '/clear', '/model', '/compact', '/resume', '/session', '/cd'].includes(head)) {
+              out.lastPromptTokens = undefined;
+              if (runOpts.cfg && ['/new', '/clear', '/cd'].includes(head)) {
+                out.reprintHeader(runOpts.cfg, runOpts.permission);
+              }
             }
+            messages.splice(0, messages.length, ...remote.messages);
           }
-          messages.splice(0, messages.length, ...remote.messages);
         } else {
           const shell = isBangShellCommand(cmd);
           if (shell && !stripBangPrefix(cmd)) {
@@ -2147,7 +2304,7 @@ export async function runInteractive(
       if (!title) {
         suggestPrint(dim('用法：/rename <标题>（当前：会话标题未设置）'));
       } else {
-        setTerminalTitle(title);
+        applySessionTitle(title);
         if (runOpts.sessionPath) await updateSessionTitle(runOpts.sessionPath, title);
         suggestPrint(green(`会话标题已改为「${title}」（终端窗口标题）`));
       }
@@ -2213,7 +2370,7 @@ export async function runInteractive(
       if (prevResumePath && prevResumePath !== forkFile) await removeEmptySession(prevResumePath).catch(() => {});
       suggestPrint(green(`已分叉新会话 ${loaded.meta.id}（${loaded.messages.length} 条消息 · 原会话保留）`));
       reprintHeader();
-      if (loaded.meta.title) setTerminalTitle(loaded.meta.title);
+      applySessionTitle(loaded.meta.title ?? null);
       safePrompt();
       continue;
     }
@@ -2745,20 +2902,51 @@ export async function runInteractive(
       continue;
     }
     if (cmd.startsWith('/')) {
-      // 未命中任何斜杠命令：报错而非送模型烧一轮（codex unknown command 对等；
-      // 位置在全部命令分支之后、消息提交之前——续行拼好后的全文同样受检）。
-      // 附模糊推荐（与联想面板同算法；无命中才提示 Tab 列表）
-      const head = cmd.split(/\s/)[0] ?? cmd;
-      const guesses = fuzzySlashMatch(head.startsWith('/') ? head.slice(1) : head).slice(0, 3);
-      suggestPrint(
-        red(
-          guesses.length > 0
-            ? `未知命令「${head}」（是不是想输入：${guesses.join(' / ')}？）`
-            : `未知命令「${head}」（输入 / 后 Tab 查看可用命令）`
-        )
-      );
-      safePrompt();
-      continue;
+      // 自定义命令（OpenCode ConfigCommand / Codex reusable prompts 对等）：Markdown/config/可执行插件
+      // 命中则执行：prompt 模板展开后作为本轮用户消息发送（不送 / 命令本身）；output 直接打印。
+      const rawSlash = cmd.slice(1).trim();
+      const customName = rawSlash.split(/\s+/, 1)[0] ?? '';
+      const customArgs = rawSlash.slice(customName.length).trim();
+      if (customName) {
+        const loaded = await loadCustomCommands(process.cwd(), runOpts.cfg);
+        const custom = loaded.commands.find((c) => c.name === customName);
+        if (custom) {
+          const res = await executeCustomCommand(custom, customArgs, {
+            cwd: process.cwd(),
+            sessionId: runOpts.sessionPath ? sessionIdFromPath(runOpts.sessionPath) : undefined,
+            allowShell: runOpts.trusted !== false,
+          });
+          if (res.error) {
+            suggestPrint(red(`自定义命令 /${customName} 失败：${res.error}`));
+            safePrompt();
+            continue;
+          }
+          if (res.output) suggestPrint(res.output);
+          if (res.prompt) {
+            customPrompt = res.prompt;
+          } else {
+            if (!res.output) suggestPrint(dim(`已执行自定义命令 /${customName}`));
+            safePrompt();
+            continue;
+          }
+        }
+      }
+      if (!customPrompt) {
+        // 未命中任何斜杠命令：报错而非送模型烧一轮（codex unknown command 对等；
+        // 位置在全部命令分支之后、消息提交之前——续行拼好后的全文同样受检）。
+        // 附模糊推荐（与联想面板同算法；无命中才提示 Tab 列表）
+        const head = cmd.split(/\s/)[0] ?? cmd;
+        const guesses = fuzzySlashMatch(head.startsWith('/') ? head.slice(1) : head).slice(0, 3);
+        suggestPrint(
+          red(
+            guesses.length > 0
+              ? `未知命令「${head}」（是不是想输入：${guesses.join(' / ')}？）`
+              : `未知命令「${head}」（输入 / 后 Tab 查看可用命令）`
+          )
+        );
+        safePrompt();
+        continue;
+      }
     }
     if (isBangShellCommand(cmd)) {
       // `!` shell 模式（codex bash mode：`!` 开头直跑 shell，不进 LLM）。
@@ -2825,7 +3013,7 @@ export async function runInteractive(
     rearmTurnAbort();
     try {
       // Hooks：UserPromptSubmit——hook 返回 updatedPrompt 可改写 prompt（补上下文/策略）
-      let userText = cmd;
+      let userText = customPrompt ?? cmd;
       if (runOpts.hooks?.has('UserPromptSubmit')) {
         userText = (await runOpts.hooks.userPromptSubmit(cmd)).prompt;
       }
@@ -2884,8 +3072,18 @@ export async function runInteractive(
     }
     const turnReason = runOpts.abortSignal?.aborted ? 'aborted' : 'completed';
     out.onTurnEnd(turnReason);
+    emitAttention(out, {
+      kind: 'done',
+      message: turnReason === 'aborted'
+        ? (runOpts.cfg?.language === 'en' ? 'Turn aborted' : '回合已取消')
+        : (runOpts.cfg?.language === 'en' ? 'Turn completed' : '回合完成'),
+    });
     safePrompt();
   }
+  localMiniAutomationScheduler?.stop();
+  localMiniAutomationScheduler = null;
+  uninstallFocusReporter();
+  attentionSink.onAttention = undefined;
   if (input.isTTY) process.stdout.write(DISABLE_BRACKETED_PASTE);
   uninstallKeyNormalizer();
   await finishSession(); // EOF（Ctrl+D）同样收尾（与 /exit 同一流程，幂等）

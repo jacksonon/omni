@@ -14,6 +14,7 @@ export function withCurrentOutput<T>(output: WebOutput, action: () => T): T { re
 export const routingOutput = {
   requestApproval: (req: ApprovalRequest) => getCurrentOutput()?.requestApproval(req) ?? Promise.resolve(false),
   askUser: (q: string, opts: string[], multi?: boolean) => getCurrentOutput()?.askUser(q, opts, multi ?? false) ?? Promise.resolve(null),
+  askQuestions: (questions: import('../tools/ask.js').AskQuestion[]) => getCurrentOutput()?.askQuestions(questions) ?? Promise.resolve(null),
   onHookOutput: (event: string, lines: string[]) => {
     emitEvent('hook.output', { sessionId: getCurrentOutput()?.sessionId ?? null, event, lines: lines.slice(0, 5) });
   },

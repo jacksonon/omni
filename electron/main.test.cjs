@@ -18,6 +18,7 @@ async function harness(argv = ['--bot', '--hidden'], platform = 'darwin') {
     requestSingleInstanceLock: () => true, whenReady: () => ({ then: fn => { ready = fn(); return ready; } }),
     getPath: () => dir, isPackaged: false, dock: { setIcon() {}, show() {} },
     setActivationPolicy(policy) { app.policy = policy; }, getLoginItemSettings: () => ({}),
+    badgeCount: 0, setBadgeCount(n) { this.badgeCount = n; },
     setAppUserModelId() {}, quit() { app.emit('before-quit'); app.emit('will-quit'); },
   });
   class Window extends EventEmitter {
@@ -50,6 +51,7 @@ async function harness(argv = ['--bot', '--hidden'], platform = 'darwin') {
     setMaximizable(value) { this.maximizable = value; }
     setMinimizable(value) { this.minimizable = value; }
     minimize() { this.minimized = true; }
+    setOverlayIcon(icon, description) { this.overlay = { icon, description }; }
     maximize() { this.maximized = true; }
     unmaximize() { this.maximized = false; }
   }
@@ -345,5 +347,31 @@ test('桌面注视只向受信宠物页发送变化坐标，隐藏/停用/退出
     await h.handlers.get('omni:pet-enable')(primary,true);assert.equal(h.intervals.filter(Boolean).length,2);
     await action('watch-pointer',{enabled:false});assert.equal(h.intervals.filter(Boolean).length,1);
     await action('watch-pointer',{enabled:true});h.app.quit();assert.equal(h.intervals.filter(Boolean).length,0);
+  } finally { h.cleanup(); }
+});
+
+test('原生任务栏徽标与桌面通知提示音设置', async () => {
+  const h = await harness();
+  try {
+    const sender = { sender: h.win.webContents, senderFrame: h.win.webContents.mainFrame };
+    assert.equal(h.handlers.get('omni:desktop-info')(sender).sound, false);
+    await assert.rejects(() => h.handlers.get('omni:bot-settings')(sender, { sound: 'yes' }), /提示音设置无效/);
+    const info = await h.handlers.get('omni:bot-settings')(sender, { sound: true, notifications: true });
+    assert.equal(info.sound, true);
+    assert.equal(h.handlers.get('omni:set-badge')(sender, 5).badge, 5);
+    assert.equal(h.app.badgeCount, 5);
+    assert.equal(h.win.overlay.description, '5 条未读');
+    assert.equal(h.handlers.get('omni:set-badge')(sender, 0).badge, 0);
+    assert.equal(h.app.badgeCount, 0);
+    assert.equal(h.win.overlay.description, '');
+    assert.throws(() => h.handlers.get('omni:set-badge')(sender, 1000), /徽标数量无效/);
+    assert.throws(() => h.handlers.get('omni:set-badge')({ sender: h.win.webContents, senderFrame: { url: 'https://evil.example' } }, 1), /不受信任/);
+    // 托盘跨工作区待处理数与 renderer 徽标合并（取大）；sound=true 时系统通知不静音
+    h.setAggregate({ workspaces: [
+      { url: 'http://127.0.0.1:3080/w/other', cwd: h.dir, status: { runningSessions: [] }, pending: { approvals: [{ sessionId: 's1', approvalId: 'a1', summary: '审批' }] } },
+    ] });
+    h.intervals[0](); await new Promise(resolve => setImmediate(resolve));
+    assert.equal(h.app.badgeCount, 1);
+    assert.equal(h.notifications.at(-1).options.silent, false);
   } finally { h.cleanup(); }
 });

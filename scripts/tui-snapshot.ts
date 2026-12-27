@@ -1420,12 +1420,12 @@ async function main(): Promise<void> {
   pushLine(s17, { kind: 'user', text: '你好' });
   s17.status = '任务完成';
   openThemeMenu(s17);
-  // a) 面板打开：3 个选项，高亮当前值（system）
-  if (!s17.menu || s17.menu.id !== 'theme' || s17.menu.options.length !== 3) {
+  // a) 面板打开：模式 3 项 + 命名主题分组（opencode + 内置命名主题），高亮当前命名主题
+  if (!s17.menu || s17.menu.id !== 'theme' || s17.menu.options.length !== 10 || s17.menu.options[3]?.group !== true) {
     console.error('✗ 场景 17 面板未正确打开');
     process.exit(1);
   }
-  if (s17.menu.selectedIndex !== 0 || s17.menu.currentValue !== 'system') {
+  if (s17.menu.selectedIndex !== 4 || s17.menu.currentValue !== 'theme:opencode' || s17.menu.options[4]?.value !== 'theme:opencode' || s17.menu.options[0]?.value !== 'system') {
     console.error(`✗ 场景 17 初始高亮/当前值错误: ${JSON.stringify(s17.menu)}`);
     process.exit(1);
   }
@@ -1436,7 +1436,7 @@ async function main(): Promise<void> {
     preventDefault: () => {},
     stopPropagation: () => {},
   });
-  if (!handleMenuKey(key('down'), s17) || s17.menu?.selectedIndex !== 1) {
+  if (!handleMenuKey(key('down'), s17) || s17.menu?.selectedIndex !== 5) {
     console.error('✗ 场景 17 ↓ 未移动高亮');
     process.exit(1);
   }
@@ -1472,7 +1472,7 @@ async function main(): Promise<void> {
   const r17 = { frame: t17e.captureCharFrame() };
   console.log('=== 场景 17：/settings theme 主题面板（alert 浮层）===');
   console.log(r17.frame);
-  const checks17 = ['主题', '跟随系统 ✓', '› 跟随系统', '亮色', '深色', 'Enter 确认', 'Esc 取消'];
+  const checks17 = ['主题', '跟随系统', '亮色', '深色', '命名主题', 'opencode · OpenCode', 'catppuccin · Catppuccin', '↓ 还有', 'Enter 确认', 'Esc 取消'];
   const missing17 = checks17.filter((c) => !r17.frame.includes(c));
   if (missing17.length) {
     console.error(`✗ 场景 17 面板渲染缺: ${missing17.join(', ')}`);
@@ -3733,7 +3733,9 @@ async function main(): Promise<void> {
     console.error(`✗ 场景 34 /context 成功不应弹确认面板: ${JSON.stringify(s34ctx.cmdPanel)}`);
     process.exit(1);
   }
-  // 数字键 1 直接选中第一个模型
+  // 数字键 1 直接选中第一个模型（清空最近分组以保持基础顺序：deepseek-chat 在首位）
+  s34.recentModels = [];
+  s34.favoriteModels = [];
   openModelMenu(s34);
   handleMenuKey34({ name: '1', ...key34 }, s34);
   if (s34.model !== 'deepseek-chat' || s34.menu !== null) {
@@ -5493,11 +5495,11 @@ async function main(): Promise<void> {
     console.error(`✗ 场景 43 英文模型行中部错误`);
     process.exit(1);
   }
-  // c) 设置菜单含语言/主题/tokens/doctor/help/models 项 + 打开语言面板：高亮当前语言
+  // c) 设置菜单含语言/主题/keymap/tokens/doctor/help/models 项 + 打开语言面板：高亮当前语言
   const s43 = createTuiState();
   openSettingsMenu(s43);
-  if (!s43.menu || s43.menu.id !== 'settings' || s43.menu.options.length !== 6 || s43.menu.options[0]?.value !== 'language' || s43.menu.options[1]?.value !== 'theme' || s43.menu.options[2]?.value !== 'tokens' || s43.menu.options[3]?.value !== 'doctor' || s43.menu.options[4]?.value !== 'help' || s43.menu.options[5]?.value !== 'models') {
-    console.error(`✗ 场景 43 设置菜单缺语言/主题/tokens/doctor/help/models 项: ${JSON.stringify(s43.menu)}`);
+  if (!s43.menu || s43.menu.id !== 'settings' || s43.menu.options.length !== 8 || s43.menu.options[0]?.value !== 'language' || s43.menu.options[1]?.value !== 'theme' || s43.menu.options[2]?.value !== 'tokens' || s43.menu.options[3]?.value !== 'doctor' || s43.menu.options[4]?.value !== 'help' || s43.menu.options[5]?.value !== 'models' || s43.menu.options[6]?.value !== 'keymap' || s43.menu.options[7]?.value !== 'statusline') {
+    console.error(`✗ 场景 43 设置菜单缺语言/主题/tokens/doctor/help/models/keymap/statusline 项: ${JSON.stringify(s43.menu)}`);
     process.exit(1);
   }
   openLanguageMenu(s43);
@@ -5561,7 +5563,7 @@ async function main(): Promise<void> {
   // g) 联想 descriptionEn：命令都配了英文描述（英文模式渲染层取 descriptionEn）
   //    /theme /tokens /doctor 已并入 /settings（二级菜单）——设置命令带完整英文描述
   const settingsCmd43 = findCommand43('settings');
-  if (!settingsCmd43?.descriptionEn || settingsCmd43.descriptionEn !== 'Settings (/settings language · /settings theme · /settings tokens · /settings doctor · /settings help · /settings models)') {
+  if (!settingsCmd43?.descriptionEn || settingsCmd43.descriptionEn !== 'Settings (/settings language · /settings theme · /settings statusline · /settings keymap · /settings tokens · /settings doctor · /settings help · /settings models)') {
     console.error('✗ 场景 43 settings 命令缺 descriptionEn');
     process.exit(1);
   }
@@ -5683,8 +5685,9 @@ async function main(): Promise<void> {
   repaintTree(t43.renderer, tree43, s43, { withInput: true });
   await t43.renderOnce();
   const top43c = (tree43.menuOverlay!.top ?? 0) as number;
-  // 主题菜单：留白 top、标题 top+1、跟随系统 top+2、亮色 top+3、深色 top+4、提示 top+5
-  if (JSON.stringify(tree43.menuRowMap) !== JSON.stringify([-1, -1, 0, 1, 2, -1])) {
+  // 主题菜单：留白 top、标题 top+1、跟随系统 top+2、亮色 top+3、深色 top+4、分组头 top+5、
+  // opencode/catppuccin/dracula 选项 top+6..8、下方还有提示 + 底部提示行
+  if (JSON.stringify(tree43.menuRowMap) !== JSON.stringify([-1, -1, 0, 1, 2, -1, 4, 5, 6, -1, -1])) {
     console.error(`✗ 场景 43 主题菜单行映射错误: ${JSON.stringify(tree43.menuRowMap)}`);
     process.exit(1);
   }
